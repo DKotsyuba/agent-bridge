@@ -412,6 +412,8 @@ pub struct Storage {
     pub(crate) producer_authorizer: Option<std::sync::Arc<crate::ProducerAuthorizer>>,
     /// Durable v1 identity admission capacities, never a product job TTL.
     pub(crate) universal_limits: crate::UniversalLimits,
+    /// Coalesced notification after durable acceptance.
+    pub(crate) accepted: Option<std::sync::mpsc::SyncSender<()>>,
     /// In-memory admission fences, serialized with publications by the owner.
     admission: Admission,
 }
@@ -503,6 +505,7 @@ impl Storage {
             limits,
             producer_authorizer: None,
             universal_limits: crate::UniversalLimits::default(),
+            accepted: None,
             admission: Admission::default(),
         }
         .init_schema()?;
@@ -525,9 +528,17 @@ impl Storage {
             limits,
             producer_authorizer: None,
             universal_limits: crate::UniversalLimits::default(),
+            accepted: None,
             admission: Admission::default(),
         }
         .init_schema()
+    }
+
+    /// Signals available work without waiting under the storage lock.
+    pub(crate) fn notify_accepted(&self) {
+        if let Some(sender) = &self.accepted {
+            let _ = sender.try_send(());
+        }
     }
 
     /// The admission limits this store enforces.
@@ -676,6 +687,9 @@ impl Storage {
         let (tx, admission) = self.begin_admission()?;
         let outcome = publish_in(&tx, envelope, now_ms, limits, "", admission)?;
         tx.commit()?;
+        if !outcome.receipt.replayed {
+            self.notify_accepted();
+        }
         Ok(outcome)
     }
 

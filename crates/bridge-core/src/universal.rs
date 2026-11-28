@@ -594,6 +594,7 @@ impl Storage {
             };
             tx.execute("INSERT INTO publication_intents(producer,event_id,intent_hash,receipt_json) VALUES(?1,?2,?3,?4)",params![grant.producer(),params.event_id,intent,encode(&receipt)?]).map_err(storage_error)?;
             commit(tx, reconciliation.clone())?;
+            self.notify_accepted();
             Ok(PublishResult {
                 receipt,
                 replayed: false,

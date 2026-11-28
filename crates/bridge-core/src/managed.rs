@@ -133,6 +133,9 @@ impl Storage {
                 address,sender.request_id,to_sql(deadline)?])?;
         }
         tx.commit()?;
+        if !result.receipt.replayed {
+            self.notify_accepted();
+        }
         Ok(result)
     }
 

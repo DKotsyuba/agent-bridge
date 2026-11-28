@@ -8,10 +8,12 @@ use std::io::{self, BufReader};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::system_ipc::{Event, Frame, Request, Response, read_frame, write_frame};
+use crate::system_ipc::{
+    Event, Frame, Request, Response, read_frame, write_frame, write_frame_progress,
+};
 
 /// Maximum simultaneous requests waiting for a reply on this connection.
 const MAX_PENDING: usize = 64;
@@ -63,6 +65,10 @@ struct State {
     pending: Mutex<Pending>,
     /// Bounded delivery queue owned by the connection's caller.
     incoming: mpsc::SyncSender<Incoming>,
+    /// Coalesced acceptance hint, independent of reliable inbound capacity.
+    work_hint: AtomicBool,
+    /// Coordinator scheduler to wake on acceptance.
+    scheduler: OnceLock<std::thread::Thread>,
     /// Permanent transport-failure flag.
     closed: AtomicBool,
     /// Required generation for every frame on this link.
@@ -150,6 +156,8 @@ impl Link {
                 calls: HashMap::new(),
             }),
             incoming,
+            work_hint: AtomicBool::new(false),
+            scheduler: OnceLock::new(),
             closed: AtomicBool::new(false),
             generation,
             peer_uid,
@@ -201,6 +209,17 @@ impl Link {
                                     request,
                                 })
                                 .is_ok()
+                        }
+                        Frame::Event {
+                            generation: actual,
+                            event: Event::WorkAccepted {},
+                        } if actual == generation => {
+                            if !state.work_hint.swap(true, Ordering::SeqCst)
+                                && let Some(thread) = state.scheduler.get()
+                            {
+                                thread.unpark();
+                            }
+                            true
                         }
                         Frame::Event {
                             generation: actual,
@@ -338,6 +357,39 @@ impl Link {
         )
     }
 
+    /// Tries to send an advisory hint, dropping it if the writer is busy.
+    pub(crate) fn send_work_hint(&self) {
+        let Ok(mut stream) = self.0.writer.try_lock() else {
+            return;
+        };
+        if self.is_closed() {
+            return;
+        }
+        let mut progressed = false;
+        let result = write_frame_progress(
+            &mut stream,
+            &Frame::Event {
+                generation: self.0.generation,
+                event: Event::WorkAccepted {},
+            },
+            Duration::from_millis(1),
+            &mut progressed,
+        );
+        if result.is_err() && progressed {
+            self.0.close();
+        }
+    }
+
+    /// Registers the coordinator scheduler before its first work pass.
+    pub(crate) fn set_scheduler(&self, thread: std::thread::Thread) {
+        let _ = self.0.scheduler.set(thread);
+    }
+
+    /// Consumes the link's current coalesced hint.
+    pub(crate) fn take_work_hint(&self) -> bool {
+        self.0.work_hint.swap(false, Ordering::SeqCst)
+    }
+
     /// Fails the link and wakes the peer and all pending callers.
     pub(crate) fn close(&self) {
         self.0.close();
@@ -431,6 +483,77 @@ mod tests {
         }
         assert!(link.is_closed());
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event { .. })));
+    }
+
+    /// A reliable callback behind a hint burst still fits an empty single-slot queue.
+    #[test]
+    fn work_hint_burst_does_not_displace_hook_finished() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let link = Link::new(socket, 5, 42, tx).unwrap();
+        for _ in 0..32 {
+            write_frame(
+                &mut peer,
+                &Frame::Event {
+                    generation: 5,
+                    event: Event::WorkAccepted {},
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        }
+        write_frame(
+            &mut peer,
+            &Frame::Event {
+                generation: 5,
+                event: Event::HookFinished {
+                    source_uid: 42,
+                    ticket: 1,
+                    fence: bridge_core::dispatch::AttemptFence {
+                        attempt_seq: 1,
+                        recipient: "fixture".into(),
+                        endpoint_epoch: 1,
+                        manifest_hash: "fixture".into(),
+                    },
+                    outcome: crate::system_ipc::WireOutcome::HookSubmitted {
+                        evidence: "fixture".into(),
+                    },
+                },
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(Incoming::Event {
+                event: Event::HookFinished { ticket: 1, .. },
+                ..
+            })
+        ));
+        assert!(link.take_work_hint());
+        assert!(!link.take_work_hint());
+        assert!(!link.is_closed());
+    }
+
+    /// A contended hint write leaves the next reliable frame intact.
+    #[test]
+    fn work_hint_drops_on_writer_contention() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let link = Link::new(socket, 5, 42, tx).unwrap();
+        let guard = link.0.writer.lock().unwrap();
+        link.send_work_hint();
+        drop(guard);
+        link.event(Event::Ready {}).unwrap();
+        let mut reader = BufReader::new(peer);
+        assert!(matches!(
+            read_frame(&mut reader, Duration::from_secs(2), Duration::from_secs(2)).unwrap(),
+            Some(Frame::Event {
+                event: Event::Ready {},
+                ..
+            })
+        ));
+        assert!(!link.is_closed());
     }
 
     /// A frame from another generation permanently closes the connection.

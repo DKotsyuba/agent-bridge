@@ -366,6 +366,103 @@ fn registered_carriers_deliver_over_the_message_path_and_respect_pause() {
     running.join();
 }
 
+/// Replaces the endpoint on the post-reservation probe and reports that probe.
+struct RebindingCarrier {
+    /// Counts attestations for the recipient across selection and reservation.
+    probes: u64,
+    /// Reports the first reservation recheck.
+    checked: std::sync::mpsc::Sender<()>,
+}
+
+impl DispatchCarrier for RebindingCarrier {
+    /// Attests the original endpoint once, then returns its replacement.
+    fn attest(&mut self, address: &NativeAddress) -> Result<Attestation, String> {
+        self.probes += 1;
+        match self.probes {
+            1 => Ok(attest(address, Lifecycle::Inactive, 1)),
+            2 => {
+                let _ = self.checked.send(());
+                Ok(attest(address, Lifecycle::Inactive, 2))
+            }
+            _ => Err("replacement is no longer available".into()),
+        }
+    }
+
+    /// Any write would violate the rebind fence.
+    fn send(&mut self, _attempt: &AttemptRecord) -> Outcome {
+        panic!("must not invoke a replaced endpoint");
+    }
+}
+
+/// A commit wakes a sleeping scheduler, and its selection probe only authorizes reservation.
+#[test]
+fn accepted_commit_wakes_dispatch_and_rechecks_rebound_endpoint() {
+    let dir = TempDir::new("commit-wake");
+    let (checked, recheck) = std::sync::mpsc::channel();
+    let running = service::start_with_carriers(
+        config(&dir, "wake"),
+        vec![Box::new(RebindingCarrier { probes: 0, checked })],
+    )
+    .unwrap();
+    let mut client = BridgeClient::connect(running.socket_path()).unwrap();
+    // Let the initial empty recovery pass enter its one-second wait.
+    std::thread::sleep(Duration::from_millis(100));
+    client.publish(RUN_TOKEN, &body("evt-commit-wake")).unwrap();
+    assert!(
+        recheck.recv_timeout(Duration::from_millis(650)).is_ok(),
+        "commit did not wake dispatch"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let attempt = running.with_storage(|storage| {
+            storage
+                .latest_attempt("agent-run", "evt-commit-wake")
+                .unwrap()
+        });
+        if let Some(attempt) = attempt
+            && attempt.state != AttemptState::Reserved
+        {
+            assert_eq!(attempt.state, AttemptState::Closed);
+            assert_eq!(attempt.fence.endpoint_epoch, 1);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the original reservation was not released"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    running.shutdown();
+    running.join();
+}
+
+/// Coordinated acceptance signals only after the source can read durable work.
+#[test]
+fn coordinated_custody_signals_new_commit_only() {
+    let dir = TempDir::new("coordinated-wake");
+    let running = service::start_coordinated(config(&dir, "coord-wake")).unwrap();
+    let commits = running.coordinated_acceptance().unwrap();
+    running.activate_ingress().unwrap();
+    let mut client = BridgeClient::connect(running.socket_path()).unwrap();
+    client.publish(RUN_TOKEN, &body("evt-coordinated")).unwrap();
+    commits.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        running.with_storage(|storage| storage
+            .recipients_with_work(service::current_unix_millis(), 16, None)
+            .unwrap()),
+        vec![recipient()]
+    );
+    assert!(
+        client
+            .publish(RUN_TOKEN, &body("evt-coordinated"))
+            .unwrap()
+            .replayed
+    );
+    assert!(commits.try_recv().is_err());
+    running.shutdown();
+    running.join();
+}
+
 /// A carrier whose attestation panics for the first few calls.
 struct Flaky {
     /// Remaining panicking attestations.

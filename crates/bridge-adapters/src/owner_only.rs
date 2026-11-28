@@ -119,6 +119,7 @@ impl DispatchCarrier for OwnerOnlyCarrier {
                 call_id: &call_id,
                 text: &attempt.manifest,
                 deadline_ms: attempt.deadline_ms,
+                dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
             },
         )
     }

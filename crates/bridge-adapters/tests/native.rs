@@ -803,6 +803,80 @@ fn claude_changed_executable_holds_before_write_and_rejects_late_receipt() {
     }
 }
 
+/// An exact transcript observation returns directly from a silent native send.
+#[test]
+fn claude_transcript_settles_inside_callback_window() {
+    let lab = Lab::new("early-transcript");
+    let session = "sess-early";
+    let address = lab.claude_address(session);
+    let timing = ClaudeTiming {
+        receipt_wait: Duration::from_secs(8),
+        close_interval: Duration::from_secs(30),
+        ..ClaudeTiming::default()
+    };
+    let mut carrier = ClaudeLaterCarrier::new(
+        Arc::clone(&lab.registry),
+        Arc::clone(&lab.storage) as Arc<dyn Custody>,
+        timing,
+    )
+    .unwrap();
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    harness.cmd(json!({"cmd":"inbox","session_id":session,"behavior":"none"}));
+    let path = lab.claude_store.join("early.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let mut start = hook("SessionStart", session);
+    start["transcript_path"] = json!(path);
+    harness.hook(&lab.socket, Harness::CLAUDE_CODE, start);
+    harness.hook(&lab.socket, Harness::CLAUDE_CODE, hook("Stop", session));
+    lab.publish("evt-early", &address, Mode::Message, "silent input");
+
+    let started = std::time::Instant::now();
+    let report = std::thread::scope(|scope| {
+        let send = scope.spawn(|| {
+            dispatch_message(
+                &lab.storage,
+                &mut carrier,
+                &address,
+                &now,
+                &DispatchTiming::default(),
+            )
+        });
+        let mut seen = serde_json::Value::Null;
+        assert!(eventually(2_000, || {
+            seen = harness.cmd(json!({"cmd":"frames"}));
+            seen["frames"][0]["from"].is_string()
+        }));
+        // The append comes after the initial check, well before the recovery scan.
+        std::thread::sleep(Duration::from_millis(120));
+        let frame = &seen["frames"][0];
+        let input = json!({"type":"user","sessionId":session,
+            "origin":{"kind":"peer","from":frame["from"]},
+            "message":{"content":frame["message"]["content"]}});
+        std::fs::write(&path, format!("{input}\n")).unwrap();
+        send.join().unwrap().unwrap()
+    });
+    assert!(started.elapsed() < timing.receipt_wait);
+    assert_eq!(
+        lab.attempt("evt-early").unwrap().state,
+        AttemptState::NativeAccepted,
+        "{report:?}"
+    );
+    let evidence = lab
+        .storage
+        .lock()
+        .unwrap()
+        .delivery_evidence(PUBLISHER, "evt-early")
+        .unwrap()
+        .unwrap();
+    assert!(
+        evidence
+            .tiers
+            .iter()
+            .any(|entry| entry.tier.as_str() == "context_observed")
+    );
+    harness.stop();
+}
+
 /// Claude later: held then released by the recipient, forged receipts ignored, silence closed only by the exact transcript marker.
 #[test]
 fn claude_later_held_release_receipts_and_transcript_closure() {

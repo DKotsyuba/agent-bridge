@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use bridge_core::dispatch::{
@@ -266,11 +266,28 @@ struct CoordinatorState {
     native_busy: HashSet<u32>,
     maintenance: HashSet<u32>,
     polling: HashSet<u32>,
+    /// Workers whose post-commit hint has not been picked up by a poll.
+    work_hints: HashSet<u32>,
     windows: BTreeMap<u32, VecDeque<NativeAddress>>,
     cursors: BTreeMap<u32, Option<NativeAddress>>,
     turns: HashMap<NativeAddress, u32>,
     tickets: HashMap<u64, Ticket>,
     next_ticket: u64,
+}
+
+impl CoordinatorState {
+    /// Claims a bounded source poll when the work window is empty.
+    fn take_poll(&mut self, uid: u32, periodic: bool) -> Option<Option<NativeAddress>> {
+        if (periodic || self.work_hints.contains(&uid))
+            && self.windows.get(&uid).is_none_or(VecDeque::is_empty)
+            && self.polling.insert(uid)
+        {
+            self.work_hints.remove(&uid);
+            Some(self.cursors.get(&uid).cloned().unwrap_or(None))
+        } else {
+            None
+        }
+    }
 }
 
 /// Shared immutable peer mapping and bounded, separately locked state.
@@ -279,6 +296,8 @@ struct Coordinator {
     links: BTreeMap<u32, Link>,
     state: Mutex<CoordinatorState>,
     changed: Condvar,
+    /// Scheduler thread, whose park token coalesces wakeups.
+    scheduler: OnceLock<std::thread::Thread>,
     fatal: AtomicBool,
     active: AtomicBool,
     starting: AtomicBool,
@@ -292,6 +311,13 @@ impl Coordinator {
         self.fatal.store(true, Ordering::SeqCst);
         self.active.store(false, Ordering::SeqCst);
         self.changed.notify_all();
+    }
+
+    /// Wakes the scheduler, including signals racing its next park.
+    fn wake_scheduler(&self) {
+        if let Some(thread) = self.scheduler.get() {
+            thread.unpark();
+        }
     }
 
     /// Looks up a validated native address using exact structured components.
@@ -1408,10 +1434,16 @@ fn poll_source(shared: &Coordinator, source: u32, after: Option<NativeAddress>) 
         }
         _ => shared.fail(),
     }
+    shared.wake_scheduler();
 }
 
 /// Schedules independent maintenance and fair source windows without waiting for carriers.
 fn schedule(shared: &Arc<Coordinator>) {
+    let thread = std::thread::current();
+    let _ = shared.scheduler.set(thread.clone());
+    for link in shared.links.values() {
+        link.set_scheduler(thread.clone());
+    }
     let mut maintenance_due = Instant::now();
     let mut poll_due = Instant::now();
     while !shared.fatal.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst) {
@@ -1452,32 +1484,31 @@ fn schedule(shared: &Arc<Coordinator>) {
                 }
             }
         }
-        if now >= poll_due {
+        let periodic_poll = now >= poll_due;
+        if periodic_poll {
             poll_due = now + Duration::from_millis(300);
-            for &uid in shared.links.keys() {
-                let cursor = match shared.state.lock() {
-                    Ok(mut state) => {
-                        if state.windows.get(&uid).is_none_or(VecDeque::is_empty)
-                            && state.polling.insert(uid)
-                        {
-                            Some(state.cursors.get(&uid).cloned().unwrap_or(None))
-                        } else {
-                            None
-                        }
+        }
+        for (&uid, link) in &shared.links {
+            let cursor = match shared.state.lock() {
+                Ok(mut state) => {
+                    if link.take_work_hint() {
+                        state.work_hints.insert(uid);
                     }
-                    Err(_) => {
-                        shared.fail();
-                        None
-                    }
-                };
-                if let Some(cursor) = cursor
-                    && !shared.spawn(move |shared| poll_source(&shared, uid, cursor))
-                {
-                    if let Ok(mut state) = shared.state.lock() {
-                        state.polling.remove(&uid);
-                    } else {
-                        shared.fail();
-                    }
+                    state.take_poll(uid, periodic_poll)
+                }
+
+                Err(_) => {
+                    shared.fail();
+                    None
+                }
+            };
+            if let Some(cursor) = cursor
+                && !shared.spawn(move |shared| poll_source(&shared, uid, cursor))
+            {
+                if let Ok(mut state) = shared.state.lock() {
+                    state.polling.remove(&uid);
+                } else {
+                    shared.fail();
                 }
             }
         }
@@ -1562,7 +1593,7 @@ fn schedule(shared: &Arc<Coordinator>) {
                 shared.release(&cleanup, Some(uid));
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::park_timeout(Duration::from_millis(100));
     }
 }
 
@@ -1657,6 +1688,7 @@ fn coordinate(config: SystemConfig, scopes: BTreeMap<Scope, u32>) -> Result<(), 
             native_busy: HashSet::new(),
             maintenance: HashSet::new(),
             polling: HashSet::new(),
+            work_hints: HashSet::new(),
             windows: BTreeMap::new(),
             cursors: BTreeMap::new(),
             turns: HashMap::new(),
@@ -1664,6 +1696,7 @@ fn coordinate(config: SystemConfig, scopes: BTreeMap<Scope, u32>) -> Result<(), 
             next_ticket: 1,
         }),
         changed: Condvar::new(),
+        scheduler: OnceLock::new(),
         fatal: AtomicBool::new(false),
         active: AtomicBool::new(false),
         starting: AtomicBool::new(true),
@@ -1955,6 +1988,7 @@ mod tests {
             recheck_ms: None,
             duplicate_risk: false,
             created_ms: 0,
+            accept_to_dispatch_ms: None,
             updated_ms: 0,
             note: None,
         })
@@ -1980,6 +2014,7 @@ mod tests {
                 native_busy: HashSet::new(),
                 maintenance: HashSet::new(),
                 polling: HashSet::new(),
+                work_hints: HashSet::new(),
                 windows: BTreeMap::new(),
                 cursors: BTreeMap::new(),
                 turns: HashMap::new(),
@@ -1987,12 +2022,50 @@ mod tests {
                 next_ticket: 1,
             }),
             changed: Condvar::new(),
+            scheduler: OnceLock::new(),
             fatal: AtomicBool::new(false),
             active: AtomicBool::new(true),
             starting: AtomicBool::new(false),
             stopping: Arc::new(AtomicBool::new(false)),
             jobs: AtomicUsize::new(0),
         })
+    }
+
+    /// An authenticated work hint admits a source poll ahead of its recovery timer.
+    #[test]
+    fn work_acceptance_hint_admits_poll_before_recovery() {
+        let (incoming_tx, _incoming_rx) = mpsc::sync_channel(8);
+        let (coordinator_socket, worker_socket) = UnixStream::pair().unwrap();
+        let link = Link::new(coordinator_socket, 7, 1000, incoming_tx).unwrap();
+        let (worker_tx, _worker_rx) = mpsc::sync_channel(8);
+        let worker = Link::new(worker_socket, 7, 0, worker_tx).unwrap();
+        let shared = coordinator(BTreeMap::from([(1000, link)]));
+        assert_eq!(shared.state.lock().unwrap().take_poll(1000, false), None);
+        worker.send_work_hint();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if shared.links[&1000].take_work_hint() {
+                shared.state.lock().unwrap().work_hints.insert(1000);
+            }
+            if shared
+                .state
+                .lock()
+                .unwrap()
+                .take_poll(1000, false)
+                .is_some()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "accepted work did not admit a poll"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shared.state.lock().unwrap().polling.remove(&1000);
+        assert_eq!(shared.state.lock().unwrap().take_poll(1000, false), None);
+        shared.fail();
+        worker.close();
     }
 
     /// Scope lookup and callbacks are fenced by the actual fixed peer and every fence field.

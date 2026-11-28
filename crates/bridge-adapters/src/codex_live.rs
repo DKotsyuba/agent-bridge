@@ -410,6 +410,8 @@ pub(crate) struct Handoff<'a> {
     pub cold_expected_turn: Option<&'a str>,
     /// Absolute core deadline in Unix milliseconds.
     pub deadline_ms: u64,
+    /// Dispatch reservation time for latency measurement.
+    pub dispatch_ms: Option<crate::timing::Dispatch>,
     /// Maximum duration of this exchange.
     pub timeout: Duration,
 }
@@ -594,7 +596,15 @@ pub(crate) fn deliver(
             reason: "native handoff write began without a receipt".into(),
         };
     }
-    match response(&mut ws, 3) {
+    let route = if handoff.allow_resume {
+        "codex_live_resume"
+    } else if handoff.require_idle {
+        "codex_live_idle"
+    } else {
+        "codex_live"
+    };
+    let written = crate::timing::write(route, handoff.dispatch_ms);
+    let outcome = match response(&mut ws, 3) {
         Ok(value) if valid_turn(&value) && endpoint.verify_peer(&ws.get_ref().stream).is_ok() => {
             Outcome::NativeAccepted {
                 evidence: "native turn/start accepted a turn (not processing confirmation)".into(),
@@ -603,7 +613,9 @@ pub(crate) fn deliver(
         _ => Outcome::OutcomeUnknown {
             reason: "native handoff has no valid correlated receipt".into(),
         },
-    }
+    };
+    written.receipt(&outcome);
+    outcome
 }
 
 /// Checks that a native identifier is nonempty, bounded, and free of controls.
@@ -754,6 +766,7 @@ mod tests {
             require_idle: false,
             cold_expected_turn: None,
             deadline_ms: current_unix_millis() + 3000,
+            dispatch_ms: None,
             timeout: Duration::from_secs(3),
         };
         let outcome = deliver(
@@ -899,6 +912,7 @@ mod tests {
             require_idle: false,
             cold_expected_turn: None,
             deadline_ms: current_unix_millis() + 3000,
+            dispatch_ms: None,
             timeout: Duration::from_secs(3),
         };
         let outcome = deliver(
@@ -1140,6 +1154,7 @@ mod tests {
                 require_idle: true,
                 cold_expected_turn: None,
                 deadline_ms: current_unix_millis() + 3000,
+                dispatch_ms: None,
                 timeout: Duration::from_secs(3),
             };
             let outcome = deliver(&endpoint, &handoff, || panic!("must not resume"), || Ok(()));
@@ -1227,6 +1242,7 @@ mod tests {
                 require_idle: false,
                 cold_expected_turn: None,
                 deadline_ms,
+                dispatch_ms: None,
                 timeout: Duration::from_secs(3),
             };
             let proofs = AtomicU64::new(0);
@@ -1479,6 +1495,7 @@ mod tests {
                     _ => Some("turn-1"),
                 },
                 deadline_ms,
+                dispatch_ms: None,
                 timeout: Duration::from_secs(3),
             };
             let outcome = deliver(
@@ -1581,6 +1598,7 @@ mod tests {
                 require_idle: false,
                 cold_expected_turn: None,
                 deadline_ms: current_unix_millis() + 1_000,
+                dispatch_ms: None,
                 timeout: Duration::from_secs(1),
             },
             || unreachable!(),

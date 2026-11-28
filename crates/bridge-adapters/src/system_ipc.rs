@@ -185,6 +185,8 @@ pub(crate) enum Event {
     Hello {},
     /// Worker has completed preparation and can accept requests.
     Ready {},
+    /// A source durably accepted new custody; poll its normal work window.
+    WorkAccepted {},
     /// Worker observed a target binding.
     BindingObserved { binding: BindingFacts },
     /// A source hook is ready to drain for the target.
@@ -230,6 +232,8 @@ pub(crate) enum Event {
 pub(crate) enum WireOutcome {
     /// Native acceptance evidence.
     NativeAccepted { evidence: String },
+    /// Exact hand-off was observed as conversation input.
+    ContextObserved { evidence: String },
     /// A nonterminal hold and its recheck deadline.
     NativeHeld { recheck_ms: u64 },
     /// A completed write without receipt and its deadline.
@@ -256,6 +260,7 @@ impl From<Outcome> for WireOutcome {
     fn from(value: Outcome) -> Self {
         match value {
             Outcome::NativeAccepted { evidence } => Self::NativeAccepted { evidence },
+            Outcome::ContextObserved { evidence } => Self::ContextObserved { evidence },
             Outcome::NativeHeld { recheck_ms } => Self::NativeHeld { recheck_ms },
             Outcome::WrittenNoReceipt {
                 evidence,
@@ -281,6 +286,7 @@ impl From<WireOutcome> for Outcome {
     fn from(value: WireOutcome) -> Self {
         match value {
             WireOutcome::NativeAccepted { evidence } => Self::NativeAccepted { evidence },
+            WireOutcome::ContextObserved { evidence } => Self::ContextObserved { evidence },
             WireOutcome::NativeHeld { recheck_ms } => Self::NativeHeld { recheck_ms },
             WireOutcome::WrittenNoReceipt {
                 evidence,
@@ -345,6 +351,16 @@ pub(crate) fn write_frame(
     frame: &Frame,
     timeout: Duration,
 ) -> io::Result<()> {
+    write_frame_progress(stream, frame, timeout, &mut false)
+}
+
+/// Writes one bounded frame and reports whether any prefix reached the socket.
+pub(crate) fn write_frame_progress(
+    stream: &mut UnixStream,
+    frame: &Frame,
+    timeout: Duration,
+    progressed: &mut bool,
+) -> io::Result<()> {
     let started = Instant::now();
     let mut buffer = BoundedBuffer(Vec::new());
     serde_json::to_writer(&mut buffer, frame)
@@ -366,7 +382,11 @@ pub(crate) fn write_frame(
                     "IPC socket closed",
                 ));
             }
-            Ok(n) => remaining = &remaining[n..],
+            Ok(n) => {
+                *progressed = true;
+                remaining = &remaining[n..];
+            }
+
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
                 if matches!(

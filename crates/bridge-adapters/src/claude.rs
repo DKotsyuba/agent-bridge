@@ -75,7 +75,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -158,7 +158,7 @@ impl Default for ClaudeTiming {
 #[derive(Debug)]
 enum Waiting {
     /// `send` is inside its receipt window.
-    First(Sender<String>),
+    First(Sender<FirstObservation>),
     /// Held natively; a later release or drop is expected until the
     /// recheck horizon `until_ms` (Unix epoch ms), after which the hub
     /// forgets it (core raises the overdue incident).
@@ -186,6 +186,32 @@ enum Waiting {
     },
 }
 
+/// Evidence returned to the active send for arbitration under the pending lock.
+enum FirstObservation {
+    /// Verified native callback status.
+    Receipt(String),
+    /// Exact transcript input was observed after the write.
+    Transcript,
+}
+
+/// Exact transcript target for the fast observation during the callback window.
+struct EarlyTranscript {
+    /// Owned transcript path.
+    path: PathBuf,
+    /// Attested session identity.
+    session: String,
+    /// Per-attempt peer origin.
+    from: String,
+    /// Frozen manifest.
+    manifest: String,
+}
+
+/// Transcript identity and change indicators used to skip unchanged tails.
+type TranscriptStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+/// Evidence detail shared by immediate and reconciled transcript observations.
+const TRANSCRIPT_EVIDENCE: &str = "native transcript of the attested session holds this attempt's peer message (origin from its own callback) containing the exact manifest as conversation input";
+
 /// Confirms that a transcript result still belongs to the same no-receipt state.
 fn same_no_receipt(waiting: &Waiting, manifest: &str, from: &str, deadline_ms: u64) -> bool {
     matches!(
@@ -208,6 +234,14 @@ struct Pending {
     recipient: Arc<MessageCandidate>,
     /// What it waits for.
     waiting: Waiting,
+    /// Populated only after the native write succeeded.
+    early: Option<Arc<EarlyTranscript>>,
+    /// File state before the last early scan. Refresh on append, replacement or truncation.
+    scanned: Option<TranscriptStamp>,
+    /// Immediate closure checks left after entering no-receipt reconciliation.
+    close_checks: u8,
+    /// Successful write time for receipt latency.
+    written: Option<crate::timing::Write>,
 }
 
 /// A bound callback socket path and its inode identity `(dev, ino)`.
@@ -218,6 +252,8 @@ type BoundCallback = (PathBuf, (u64, u64));
 struct Hub {
     /// Original-source routing for bindings and late outcomes.
     delivery: Arc<dyn DeliverySink>,
+    /// Coalesced work notification for the transcript closer.
+    wake: mpsc::SyncSender<()>,
     /// In-flight hand-offs by message id.
     pending: Mutex<HashMap<String, Pending>>,
     /// Per-attempt callback socket path and its bound inode `(dev, ino)`,
@@ -694,12 +730,17 @@ impl Hub {
                 entry.delivery == *delivery
                     && same_no_receipt(&entry.waiting, manifest, from, deadline_ms)
             });
-            unchanged && pending.remove(msg_id).is_some()
+            unchanged.then(|| pending.remove(msg_id)).flatten()
         };
-        if taken {
+        if let Some(entry) = taken {
             self.release(msg_id);
+            if let Some(written) = entry.written {
+                written.receipt_kind("context_observed");
+            }
+            true
+        } else {
+            false
         }
-        taken
     }
 
     /// Whether a callback slot is free for the next hand-off; when all
@@ -955,7 +996,7 @@ impl Hub {
                 && let Waiting::First(sender) = &entry.waiting
             {
                 for status in statuses {
-                    let _ = sender.send(status.clone());
+                    let _ = sender.send(FirstObservation::Receipt(status.clone()));
                 }
                 return;
             }
@@ -984,7 +1025,7 @@ impl Hub {
         }
         let late = match &entry.waiting {
             Waiting::First(sender) => {
-                let _ = sender.send(status.to_string());
+                let _ = sender.send(FirstObservation::Receipt(status.to_string()));
                 return;
             }
             Waiting::Held { .. } | Waiting::NoReceipt { .. } => match status {
@@ -1007,10 +1048,14 @@ impl Hub {
             },
         };
         let delivery = entry.delivery.clone();
+        let written = entry.written;
         let settled = !matches!(late, Outcome::NativeHeld { .. });
         drop(pending);
         if settled && !self.release(msg_id) {
             return;
+        }
+        if let Some(written) = written {
+            written.receipt(&late);
         }
         self.record(&delivery, late);
     }
@@ -1043,6 +1088,65 @@ impl Hub {
         }
     }
 
+    /// Checks active writes before bulk reconciliation and signals only the matching send.
+    ///
+    /// While a callback window is open, cheap metadata checks notice transcript appends.
+    /// A changed tail is parsed by the same bounded, exact-origin matcher as recovery.
+    fn observe_first(&self) -> bool {
+        let candidates: Vec<_> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|(id, entry)| {
+                entry
+                    .early
+                    .as_ref()
+                    .map(|proof| (id.clone(), Arc::clone(proof), entry.scanned))
+            })
+            .collect();
+        let mut follow_up = false;
+        for (id, proof, scanned) in candidates {
+            let stamp = std::fs::symlink_metadata(&proof.path).ok().map(|meta| {
+                (
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                )
+            });
+            let found = stamp.is_some()
+                && stamp != scanned
+                && transcript_has_handoff(
+                    &proof.path,
+                    &proof.manifest,
+                    self.uid,
+                    &proof.session,
+                    &proof.from,
+                );
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = pending.get_mut(&id)
+                && entry
+                    .early
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &proof))
+                && let Waiting::First(sender) = &entry.waiting
+            {
+                if found {
+                    entry.early = None;
+                    let _ = sender.send(FirstObservation::Transcript);
+                } else {
+                    entry.scanned = stamp;
+                    follow_up = true;
+                }
+            }
+        }
+        follow_up
+    }
+
     /// One reconciliation pass over this hub's hand-offs.
     ///
     /// A written-without-receipt hand-off settles as context evidence when
@@ -1053,7 +1157,7 @@ impl Hub {
     /// same event shares. Past its deadline a hand-off is forgotten (core
     /// holds the recheck and raises the incident), as is a held hand-off
     /// past its recheck horizon. Absence never causes a resend.
-    fn close_pass(&self) {
+    fn close_pass(&self, periodic: bool) -> bool {
         let now = current_unix_millis();
         /// One written-without-receipt hand-off copied out of the pending
         /// map, so transcripts are read without holding its lock: message
@@ -1074,9 +1178,9 @@ impl Hub {
         );
         let mut expired = Vec::new();
         let candidates: Vec<Candidate> = {
-            let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             pending
-                .iter()
+                .iter_mut()
                 .filter_map(|(id, entry)| match &entry.waiting {
                     Waiting::NoReceipt {
                         manifest,
@@ -1085,17 +1189,20 @@ impl Hub {
                         from,
                         member,
                         deadline_ms,
-                    } => Some((
-                        id.clone(),
-                        entry.delivery.clone(),
-                        manifest.clone(),
-                        transcript.clone(),
-                        session.clone(),
-                        from.clone(),
-                        member.clone(),
-                        *deadline_ms,
-                    )),
-                    Waiting::Held { until_ms } if now > *until_ms => {
+                    } if periodic || entry.close_checks > 0 => {
+                        entry.close_checks = entry.close_checks.saturating_sub(1);
+                        Some((
+                            id.clone(),
+                            entry.delivery.clone(),
+                            manifest.clone(),
+                            transcript.clone(),
+                            session.clone(),
+                            from.clone(),
+                            member.clone(),
+                            *deadline_ms,
+                        ))
+                    }
+                    Waiting::Held { until_ms } if periodic && now > *until_ms => {
                         expired.push(id.clone());
                         None
                     }
@@ -1106,23 +1213,47 @@ impl Hub {
         for id in expired {
             self.expire_callback(&id, now);
         }
+        let mut follow_up = false;
         for (id, delivery, manifest, transcript, session, from, member, deadline) in candidates {
             let found = transcript.as_deref().is_some_and(|path| {
                 transcript_has_handoff(path, &manifest, self.uid, &session, &from)
             });
-            if found && self.take_observed(&id, &delivery, &manifest, &from, deadline) {
+            if found && !self.delivery.transcript_closure_ready(&delivery) {
+                if now > deadline {
+                    self.expire_callback(&id, now);
+                } else {
+                    // Local dispatch may still be persisting its initial disposition.
+                    follow_up |= self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&id)
+                        .is_some_and(|entry| entry.close_checks > 0);
+                }
+            } else if found && self.take_observed(&id, &delivery, &manifest, &from, deadline) {
                 self.evidence(
                     &delivery,
                     &member,
                     EvidenceTier::ContextObserved,
-                    "native transcript of the attested session holds this attempt's peer message (origin from its own callback) containing the exact manifest as conversation input",
+                    TRANSCRIPT_EVIDENCE,
                 );
             } else if now > deadline {
                 self.expire_callback(&id, now);
             }
         }
+        follow_up
     }
 }
+
+/// O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC on Linux x86_64.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const TRANSCRIPT_OPEN_FLAGS: i32 = 0x20000 | 0x800 | 0x80000;
+/// O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC on Linux ARM64.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const TRANSCRIPT_OPEN_FLAGS: i32 = 0x8000 | 0x800 | 0x80000;
+/// O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC on macOS.
+#[cfg(target_os = "macos")]
+const TRANSCRIPT_OPEN_FLAGS: i32 = 0x100 | 0x4 | 0x01000000;
 
 /// Whether the bounded tail of an owned transcript file holds positive
 /// evidence of one hand-off, using the entry shape Claude 2.1.296 writes for
@@ -1139,7 +1270,7 @@ impl Hub {
 /// At most the last `MAX_TRANSCRIPT_TAIL` bytes are read. When the file is
 /// longer, the first (possibly partial, possibly split inside a multibyte
 /// character) line of that window is skipped, so only whole lines are
-/// parsed and a large non-ASCII transcript still closes; a window with no
+/// parsed, including only newline-terminated records. A window with no
 /// line break yields none. A line that is exactly at the cut (the byte
 /// before the window is a line break) is whole and kept. Each whole line is
 /// parsed as strict UTF-8 JSON bytes: a line with malformed UTF-8 is not
@@ -1152,15 +1283,22 @@ pub fn transcript_has_handoff(
     session: &str,
     from: &str,
 ) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() || metadata.uid() != uid || manifest.is_empty() {
+    if manifest.is_empty() {
         return false;
     }
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(TRANSCRIPT_OPEN_FLAGS)
+        .open(path)
+    else {
         return false;
     };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.uid() != uid {
+        return false;
+    }
     // Read one byte before the tail so a cut exactly on a line start is
     // told from a cut inside a line; everything up to the first newline of
     // that window is a possibly partial line (and possibly a split
@@ -1181,7 +1319,10 @@ pub fn transcript_has_handoff(
         };
         bytes.drain(..=newline);
     }
-    bytes.split(|&byte| byte == b'\n').any(|line| {
+    bytes.split_inclusive(|&byte| byte == b'\n').any(|line| {
+        let Some(line) = line.strip_suffix(b"\n") else {
+            return false;
+        };
         // Strict: a line with any invalid UTF-8 is not JSON, so no byte
         // sequence is ever repaired into manifest text.
         let Ok(entry) = serde_json::from_slice::<Value>(line) else {
@@ -1213,10 +1354,9 @@ pub fn transcript_has_handoff(
 impl ClaudeLaterCarrier {
     /// A carrier over `registry` whose late outcomes go to `custody`.
     ///
-    /// Starts one background thread that, every
-    /// [`ClaudeTiming::close_interval`] (2 s by default) while the carrier
-    /// lives, closes written-without-receipt and expired hand-offs and
-    /// re-checks withdrawn message capabilities (`Hub::refresh_withdrawn`).
+    /// Starts a background thread that wakes for fresh writes and new
+    /// no-receipt attempts. Every [`ClaudeTiming::close_interval`] it also
+    /// recovers outstanding work and re-checks withdrawn message capabilities.
     pub fn new(
         registry: Arc<Mutex<Registry>>,
         custody: Arc<dyn Custody>,
@@ -1234,7 +1374,9 @@ impl ClaudeLaterCarrier {
         let uid = os::process_facts(std::process::id())
             .and_then(|facts| facts.uid)
             .ok_or_else(|| std::io::Error::other("own uid unreadable"))?;
+        let (wake, work) = mpsc::sync_channel(1);
         let hub = Arc::new(Hub {
+            wake,
             delivery,
             pending: Mutex::new(HashMap::new()),
             callbacks: Mutex::new(HashMap::new()),
@@ -1250,11 +1392,27 @@ impl ClaudeLaterCarrier {
         std::thread::Builder::new()
             .name("bridge-claude-closure".into())
             .spawn(move || {
+                let mut sweep_due = Instant::now();
                 while let Some(hub) = closer.upgrade() {
-                    hub.close_pass();
-                    hub.refresh_withdrawn(&swept);
+                    let periodic = Instant::now() >= sweep_due;
+                    let follow_up = hub.observe_first() | hub.close_pass(periodic);
+                    if periodic {
+                        hub.refresh_withdrawn(&swept);
+                        sweep_due = Instant::now() + interval;
+                    }
                     drop(hub);
-                    std::thread::sleep(interval);
+                    let until_sweep = sweep_due.saturating_duration_since(Instant::now());
+                    let wait = if follow_up {
+                        until_sweep.min(Duration::from_millis(50))
+                    } else {
+                        until_sweep
+                    };
+                    if work
+                        .recv_timeout(wait)
+                        .is_err_and(|error| error == mpsc::RecvTimeoutError::Disconnected)
+                    {
+                        break;
+                    }
                 }
             })?;
         Ok(ClaudeLaterCarrier {
@@ -1327,6 +1485,7 @@ impl ClaudeLaterCarrier {
                 call_id: &owner_call_id(attempt, source_uid),
                 text: &attempt.manifest,
                 deadline_ms: attempt.deadline_ms,
+                dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
             },
         )
     }
@@ -1508,7 +1667,8 @@ impl ClaudeLaterCarrier {
             Ok(path) => path,
             Err(error) => return unsent(format!("callback socket unavailable: {error}")),
         };
-        let (sender, first): (Sender<String>, Receiver<String>) = mpsc::channel();
+        let (sender, first): (Sender<FirstObservation>, Receiver<FirstObservation>) =
+            mpsc::channel();
         self.hub
             .pending
             .lock()
@@ -1519,6 +1679,10 @@ impl ClaudeLaterCarrier {
                     delivery,
                     recipient: Arc::clone(&candidate),
                     waiting: Waiting::First(sender),
+                    early: None,
+                    scanned: None,
+                    close_checks: 0,
+                    written: None,
                 },
             );
         let frame = Frame {
@@ -1535,17 +1699,47 @@ impl ClaudeLaterCarrier {
             self.hub.release(&msg_id);
             return outcome;
         }
-        let mut receipts: Vec<String> = first
-            .recv_timeout(self.timing.receipt_wait)
-            .ok()
-            .into_iter()
-            .collect();
+        let written =
+            crate::timing::write("claude_inbox", Some(crate::timing::Dispatch::from(attempt)));
+        let from = format!("uds:{}", callback.display());
+        if let Some(entry) = self
+            .hub
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&msg_id)
+        {
+            entry.written = Some(written);
+            entry.early = binding.transcript.clone().map(|path| {
+                Arc::new(EarlyTranscript {
+                    path,
+                    session: session.clone(),
+                    from: from.clone(),
+                    manifest: attempt.manifest.clone(),
+                })
+            });
+        }
+        let _ = self.hub.wake.try_send(());
+        let first_observation = first.recv_timeout(self.timing.receipt_wait).ok();
         let now = current_unix_millis();
         let mut pending = self.hub.pending.lock().unwrap_or_else(|p| p.into_inner());
-        // `Hub::route` sends under this lock, so receipts that raced the
-        // first one (a `held` followed at once by its release) are all in
-        // the channel now, and every later one sees the state set below.
-        receipts.extend(first.try_iter());
+        if let Some(entry) = pending.get_mut(&msg_id) {
+            entry.early = None;
+        }
+        // Verified callbacks already queued under the pending lock retain precedence,
+        // including all statuses of one connection and contradictory terminal receipts.
+        let mut observed = false;
+        let receipts: Vec<_> = first_observation
+            .into_iter()
+            .chain(first.try_iter())
+            .filter_map(|item| match item {
+                FirstObservation::Receipt(status) => Some(status),
+                FirstObservation::Transcript => {
+                    observed = true;
+                    None
+                }
+            })
+            .collect();
         // After the first terminal receipt, any different receipt (another
         // terminal status, or a `held`) contradicts it: a possible effect
         // was reported next to a refusal, so it cannot be a known non-send.
@@ -1565,7 +1759,7 @@ impl ClaudeLaterCarrier {
             self.hub.release(&msg_id);
             outcome
         };
-        match status {
+        let outcome = match status {
             Some(_) if contradictory => settled(
                 pending,
                 Outcome::OutcomeUnknown {
@@ -1606,14 +1800,18 @@ impl ClaudeLaterCarrier {
                     ),
                 },
             ),
+            None if observed => settled(pending, Outcome::ContextObserved {
+                evidence: TRANSCRIPT_EVIDENCE.into(),
+            }),
             None => {
                 let deadline_ms = now.saturating_add(self.timing.receipt_deadline_ms);
                 if let Some(entry) = pending.get_mut(&msg_id) {
+                    entry.close_checks = 2;
                     entry.waiting = Waiting::NoReceipt {
                         manifest: attempt.manifest.clone(),
                         transcript: binding.transcript.clone(),
                         session: session.clone(),
-                        from: format!("uds:{}", callback.display()),
+                        from,
                         member: attempt
                             .members
                             .first()
@@ -1622,6 +1820,7 @@ impl ClaudeLaterCarrier {
                         deadline_ms,
                     };
                 }
+                let _ = self.hub.wake.try_send(());
                 Outcome::WrittenNoReceipt {
                     evidence: format!(
                         "later frame {msg_id} written; no receipt yet (ordinary for an idle recipient)"
@@ -1629,7 +1828,9 @@ impl ClaudeLaterCarrier {
                     receipt_deadline_ms: deadline_ms,
                 }
             }
-        }
+        };
+        written.receipt(&outcome);
+        outcome
     }
 }
 
@@ -1794,15 +1995,17 @@ impl DispatchCarrier for ClaudeLaterCarrier {
 
     /// One `later` hand-off of the frozen manifest.
     ///
-    /// Waits up to [`ClaudeTiming::receipt_wait`] for the first receipt,
+    /// Waits up to [`ClaudeTiming::receipt_wait`] for a receipt or an exact
+    /// transcript observation,
     /// then, under the pending lock that `Hub::route` also holds while it
     /// queues a receipt, collects every receipt that raced it. The first
     /// terminal receipt decides (`delivered` is accepted; any negative is
     /// an unknown outcome, since it follows the write), unless a later
     /// receipt of the window contradicts it (another status, or a `held`
     /// after it), which is unknown; `held` alone
-    /// holds until [`ClaudeTiming::held_recheck_ms`]; silence is written
-    /// without receipt. A hand-off is never repeated here. A manifest over
+    /// holds until [`ClaudeTiming::held_recheck_ms`]. An exact observation
+    /// settles a silent write at the context tier. Other silence is recorded
+    /// as written without receipt. A hand-off is never repeated here. A manifest over
     /// [`MAX_MESSAGE_BYTES`] is a permanent refusal before the inbox is
     /// touched (core never frames one that large).
     ///
@@ -1980,6 +2183,89 @@ mod transcript_tests {
     /// This process's uid.
     fn own_uid() -> u32 {
         os::process_facts(std::process::id()).unwrap().uid.unwrap()
+    }
+
+    /// A path swapped to a symlink after a metadata sample cannot attest its target.
+    #[test]
+    fn transcript_symlink_swap_is_refused() {
+        let dir = std::env::temp_dir().join(format!("bridge-symlink-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("transcript");
+        let target = dir.join("target");
+        std::fs::write(&path, "").unwrap();
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        std::fs::write(
+            &target,
+            format!("{}\n", entry_line("sess", "uds:/cb", "manifest")),
+        )
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(!transcript_has_handoff(
+            &path,
+            "manifest",
+            own_uid(),
+            "sess",
+            "uds:/cb"
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A FIFO replacing a sampled regular file cannot block the closer.
+    #[test]
+    fn transcript_fifo_replacement_returns_without_a_writer() {
+        let dir = std::env::temp_dir().join(format!("bridge-fifo-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("transcript");
+        std::fs::write(&path, "").unwrap();
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (done, result) = mpsc::channel();
+        let scan = std::thread::spawn(move || {
+            done.send(transcript_has_handoff(
+                &path,
+                "manifest",
+                own_uid(),
+                "sess",
+                "uds:/cb",
+            ))
+            .unwrap();
+        });
+        assert!(
+            !result
+                .recv_timeout(Duration::from_secs(2))
+                .expect("FIFO blocked transcript scan")
+        );
+        scan.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A syntactically valid partial record remains pending until its line ends.
+    #[test]
+    fn transcript_does_not_parse_an_unterminated_object() {
+        let dir = std::env::temp_dir().join(format!("bridge-line-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("transcript");
+        let entry = entry_line("sess", "uds:/cb", "manifest");
+        std::fs::write(&path, &entry).unwrap();
+        let observed = || transcript_has_handoff(&path, "manifest", own_uid(), "sess", "uds:/cb");
+        assert!(!observed());
+        let mut append = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(append, "more bytes on the same line").unwrap();
+        assert!(!observed());
+        writeln!(append, "{entry}").unwrap();
+        assert!(observed());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A line with malformed UTF-8 is never repaired into manifest text: a
