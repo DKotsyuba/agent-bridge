@@ -235,6 +235,7 @@ pub trait DeliverySink: Send + Sync {
         attestation: &Attestation,
         now_ms: u64,
         timing: &DispatchTiming,
+        tool_boundary: bool,
     ) -> Result<HookSelection, String>;
 
     /// Records an outcome only against its original source and fence.
@@ -290,9 +291,10 @@ impl DeliverySink for LocalDelivery {
         attestation: &Attestation,
         now_ms: u64,
         timing: &DispatchTiming,
+        tool_boundary: bool,
     ) -> Result<HookSelection, String> {
         let selected = with_custody(self.custody.as_ref(), |storage| {
-            storage.drain_inject(attestation, now_ms, timing)
+            storage.drain_hook(attestation, now_ms, timing, tool_boundary)
         })
         .ok_or_else(|| "custody unavailable".to_string())?
         .map_err(|error| error.to_string())?;
@@ -1236,9 +1238,12 @@ fn serve_hook(
     };
     // Reserve + invoking + frozen manifest commit in one core transaction,
     // before any payload byte can leave.
-    let drained = state
-        .delivery
-        .drain_hook(&attestation, current_unix_millis(), &state.timing);
+    let drained = state.delivery.drain_hook(
+        &attestation,
+        current_unix_millis(),
+        &state.timing,
+        admission.kind == crate::registry::HookKind::PostToolUse,
+    );
     let (delivery, record) = match drained {
         Ok(HookSelection::Attempt { delivery, record }) => (delivery, record),
         Ok(HookSelection::Idle) => {

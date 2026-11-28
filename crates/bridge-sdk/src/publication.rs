@@ -2,4 +2,5 @@
 pub use bridge_protocol::{
     Destination, EventReceipt, FrozenDestination, Metadata, Mode, Payload, Policy, PublishParams,
     PublishResult, RetireDeliveryScopeParams, RetireReceipt, RetireResult, RetirementAction,
+    URGENT_PUBLICATION_CAPABILITY,
 };

@@ -980,7 +980,12 @@ fn initial_outcome(shared: &Coordinator, ticket: u64, outcome: WireOutcome) {
 }
 
 /// Selects at most one source for a genuine hook, never continuing after an uncertain RPC.
-fn drain_hook(shared: &Coordinator, peer: u32, binding: BindingFacts) -> Result<Response, ()> {
+fn drain_hook(
+    shared: &Coordinator,
+    peer: u32,
+    binding: BindingFacts,
+    tool_boundary: bool,
+) -> Result<Response, ()> {
     if !shared.valid_binding(peer, &binding) {
         shared.fail();
         return Err(());
@@ -1025,6 +1030,7 @@ fn drain_hook(shared: &Coordinator, peer: u32, binding: BindingFacts) -> Result<
             source,
             Request::DrainInject {
                 binding: binding.clone(),
+                tool_boundary,
                 now_ms: current_unix_millis(),
                 lease_ms: timing.lease_ms,
                 handoff_ms: timing.handoff_ms,
@@ -1301,7 +1307,10 @@ fn dispatch_incoming(shared: Arc<Coordinator>, incoming: mpsc::Receiver<Incoming
                         Request::ApplyBinding { binding, .. } => {
                             apply_binding(&shared, peer_uid, binding).map(|()| Response::Ok {})
                         }
-                        Request::HookDrain { binding } => drain_hook(&shared, peer_uid, binding),
+                        Request::HookDrain {
+                            binding,
+                            tool_boundary,
+                        } => drain_hook(&shared, peer_uid, binding, tool_boundary),
                         _ => {
                             shared.fail();
                             Err(())

@@ -99,8 +99,13 @@ impl Client {
         request_id: impl Into<String>,
         params: PublishParams,
     ) -> Result<PublishResult, ClientError> {
-        match self.execute(request_id, Operation::Publish(params))? {
-            OperationResult::Publish(r) => Ok(r),
+        let operation = if params.urgent {
+            Operation::PublishUrgent(params)
+        } else {
+            Operation::Publish(params)
+        };
+        match self.execute(request_id, operation)? {
+            OperationResult::Publish(r) | OperationResult::PublishUrgent(r) => Ok(r),
             _ => unreachable!("validated result operation"),
         }
     }

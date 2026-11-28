@@ -238,10 +238,12 @@ impl DeliverySink for RemoteDelivery {
         attestation: &Attestation,
         _now_ms: u64,
         _timing: &DispatchTiming,
+        tool_boundary: bool,
     ) -> Result<HookSelection, String> {
         match self.link.call(
             Request::HookDrain {
                 binding: facts(attestation),
+                tool_boundary,
             },
             Duration::from_secs(3),
         ) {
@@ -648,18 +650,20 @@ impl Worker {
             },
             Request::DrainInject {
                 binding,
+                tool_boundary,
                 now_ms,
                 lease_ms,
                 handoff_ms,
             } => match verified(binding) {
                 Ok(attestation) => selection(self.running.with_storage(|storage| {
-                    storage.drain_inject(
+                    storage.drain_hook(
                         &attestation,
                         now_ms,
                         &DispatchTiming {
                             lease_ms,
                             handoff_ms,
                         },
+                        tool_boundary,
                     )
                 })),
                 Err(_) => Response::Failed {},

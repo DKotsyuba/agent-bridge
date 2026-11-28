@@ -2,6 +2,8 @@
 //!
 //! ```text
 //! bridge version
+//! bridge send --socket PATH --token-file PATH --event-id ID --recipient ADDR --kind KIND [--urgent]
+//!     (UTF-8 body on stdin)
 //! bridge observe [--config ABS_PATH]    (one bounded JSON stdin line and EOF)
 //! bridge operator <config> incidents [--all] [--limit N]
 //! bridge operator <config> holds [--limit N]
@@ -33,6 +35,7 @@
 //! none is accepted as an argument or printed.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -45,7 +48,7 @@ use bridge_interfaces::{doctor, install, lifecycle, notify, telegram};
 use serde_json::{Value, json};
 
 /// Boolean flags (no value).
-const SWITCHES: [&str; 2] = ["--all", "--accept-duplicate-risk"];
+const SWITCHES: [&str; 3] = ["--all", "--accept-duplicate-risk", "--urgent"];
 
 /// Parsed arguments: positionals and `--flag [value]` pairs.
 struct Args {
@@ -190,6 +193,7 @@ fn dispatch(args: &Args) -> Result<(Value, u8), Failure> {
                 0,
             ))
         }
+        "send" => send(args).map(|value| (value, 0)),
         "operator" => operator(args).map(|value| (value, 0)),
         "notify" => notify_command(args).map(|value| (value, 0)),
         "package" => {
@@ -263,6 +267,52 @@ fn dispatch(args: &Args) -> Result<(Value, u8), Failure> {
         }
         other => Err(Failure::Usage(format!("unknown command {other:?}"))),
     }
+}
+
+/// Publishes a bounded stdin body using a configured core publisher grant.
+fn send(args: &Args) -> Result<Value, Failure> {
+    use bridge_core::{EventId, Kind, MAX_PAYLOAD_BYTES, Mode, Payload, Policy};
+    args.closed(
+        1,
+        &[
+            "--socket",
+            "--token-file",
+            "--event-id",
+            "--recipient",
+            "--kind",
+            "--urgent",
+        ],
+    )?;
+    let value = |name| args.value(name).map_err(Failure::Usage);
+    let socket = PathBuf::from(value("--socket")?);
+    let token_file = PathBuf::from(value("--token-file")?);
+    let invalid = |error: bridge_core::CoreError| Failure::Usage(error.to_string());
+    let event = EventId::new(value("--event-id")?).map_err(invalid)?;
+    let recipient = NativeAddress::parse(&value("--recipient")?).map_err(invalid)?;
+    let kind = Kind::new(value("--kind")?).map_err(invalid)?;
+    let mut payload = String::new();
+    std::io::stdin()
+        .lock()
+        .take((MAX_PAYLOAD_BYTES + 1) as u64)
+        .read_to_string(&mut payload)
+        .map_err(|_| Failure::Usage("could not read a UTF-8 message body from stdin".into()))?;
+    let request = bridge_client::PublishRequest::new(
+        event,
+        recipient,
+        kind,
+        Mode::Message,
+        Policy::KeepAll,
+        Payload::new(payload).map_err(invalid)?,
+    )
+    .with_urgent(args.switch("--urgent"))
+    .into_body()
+    .map_err(invalid)?;
+    let token = read_secret(&token_file)?;
+    let mut client = BridgeClient::connect(socket).map_err(|error| error.to_string())?;
+    let receipt = client
+        .publish(&token, &request)
+        .map_err(|error| error.to_string())?;
+    Ok(json!({"custody": receipt}))
 }
 
 /// A read-only operator query.

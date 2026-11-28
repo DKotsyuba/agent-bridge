@@ -36,6 +36,7 @@ fn opencode_plugin_metadata_requires_a_complete_separate_contract() {
 /// Synthetic publication fixture, deliberately unrelated to any consumer product.
 fn publication() -> PublishParams {
     PublishParams {
+        urgent: false,
         destination: Destination::Address {
             address: "local/codex/store/session".into(),
         },
@@ -52,7 +53,7 @@ fn publication() -> PublishParams {
 /// Correlated contract response; this substitute owns no store/native business logic.
 fn acknowledge(request: &Request) -> Vec<u8> {
     let p = match &request.operation {
-        Operation::Publish(p) => p,
+        Operation::Publish(p) | Operation::PublishUrgent(p) => p,
         _ => panic!("fixture expected publication"),
     };
     let receipt = EventReceipt {
@@ -69,14 +70,16 @@ fn acknowledge(request: &Request) -> Vec<u8> {
             destination_scope: None,
         },
     };
-    let mut bytes = encode_response(&Response::ok(
-        &request.request_id,
-        OperationResult::Publish(PublishResult {
-            receipt,
-            replayed: true,
-        }),
-    ))
-    .unwrap();
+    let result = PublishResult {
+        receipt,
+        replayed: true,
+    };
+    let operation = if matches!(request.operation, Operation::PublishUrgent(_)) {
+        OperationResult::PublishUrgent(result)
+    } else {
+        OperationResult::Publish(result)
+    };
+    let mut bytes = encode_response(&Response::ok(&request.request_id, operation)).unwrap();
     bytes.push(b'\n');
     bytes
 }
@@ -417,4 +420,54 @@ fn immediate_close_after_answer_is_not_retried() {
     assert!(received.replayed);
     worker.join().unwrap();
     fs::remove_file(&socket).unwrap();
+}
+
+/// Pre-urgency wire intent and an explicit false flag have the same stable hash.
+#[test]
+fn urgent_publication_is_additive_and_part_of_immutable_intent() {
+    let original = publication();
+    let mut wire = serde_json::to_value(&original).unwrap();
+    assert!(wire.get("urgent").is_none());
+    let legacy: PublishParams = serde_json::from_value(wire.clone()).unwrap();
+    wire["urgent"] = false.into();
+    let normal: PublishParams = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(legacy, normal);
+    wire["urgent"] = true.into();
+    let urgent: PublishParams = serde_json::from_value(wire).unwrap();
+    let fingerprint = bridge_protocol::publication_intent_fingerprint;
+    assert_eq!(fingerprint(&legacy).unwrap(), fingerprint(&normal).unwrap());
+    assert_ne!(fingerprint(&normal).unwrap(), fingerprint(&urgent).unwrap());
+}
+
+/// The SDK uses the negotiated urgent operation and binds its typed result.
+#[test]
+fn urgent_sdk_publish_uses_callable_operation() {
+    let socket = path("urgent");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let worker = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let request = decode_request(line.trim_end().as_bytes()).unwrap();
+        assert!(matches!(&request.operation, Operation::PublishUrgent(params) if params.urgent));
+        stream.write_all(&acknowledge(&request)).unwrap();
+    });
+    let client = Client::new(
+        Config::new(
+            &socket,
+            &socket,
+            Secret::new("fixture-credential"),
+            Duration::from_secs(1),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut params = publication();
+    params.urgent = true;
+    let receipt = client.publish("urgent-request", params).unwrap().receipt;
+    assert_eq!(receipt.event_id, "independent-event");
+    worker.join().unwrap();
+    fs::remove_file(socket).unwrap();
 }

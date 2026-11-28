@@ -1142,8 +1142,13 @@ fn codex_owner_reconciles_missed_idle_observation() {
     let mut rig = Rig::new("owner-idle", Harness::CODEX);
     rig.hook("UserPromptSubmit");
     rig.script("known_unsent:not_idle");
-    rig.lab
-        .publish("first", &rig.address, Mode::Auto, "first held marker");
+    rig.lab.publish_class(
+        "first",
+        &rig.address,
+        Mode::Message,
+        "first held marker",
+        true,
+    );
     rig.lab
         .publish("second", &rig.address, Mode::Message, "second held marker");
     let start = now();
@@ -1172,6 +1177,11 @@ fn codex_owner_reconciles_missed_idle_observation() {
             .unwrap()
             .unwrap();
         assert_eq!(evidence.attempts_made, 0);
+        assert_eq!(evidence.attempt.unwrap().requested_mode, Mode::Auto);
+        assert_eq!(
+            evidence.delivery,
+            bridge_core::recovery::DeliveryState::Unhanded
+        );
         assert_eq!(evidence.hold_reason.as_deref(), Some(busy));
     }
 

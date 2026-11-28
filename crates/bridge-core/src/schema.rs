@@ -28,7 +28,8 @@ use crate::types::{CoreError, Envelope};
 /// Version 7 adds opt-in bounded delivery/report associations without enrolling old events.
 /// Version 8 adds the separate, per-effect managed owner v2 custody ledger.
 /// Version 9 removes message bytes from managed-owner custody rows.
-pub const SCHEMA_VERSION: u32 = 9;
+/// Version 10 adds per-event urgency, defaulting historical events to normal.
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// Backfills each migrated `latest` event's lineage key.
 ///
@@ -167,6 +168,7 @@ CREATE TABLE IF NOT EXISTS events (
     duplicate_risk INTEGER NOT NULL DEFAULT 0,
     lineage_key TEXT NOT NULL DEFAULT '',
     delivery_scope_key TEXT NOT NULL DEFAULT '',
+    urgent INTEGER NOT NULL DEFAULT 0 CHECK (urgent IN (0,1)),
     PRIMARY KEY (publisher_id, event_id)
 );
 CREATE TABLE IF NOT EXISTS managed_deliveries (
@@ -361,6 +363,22 @@ CREATE INDEX IF NOT EXISTS events_lifetime
 /// re-applied; every other version is refused with
 /// [`CoreError::Integrity`].
 pub fn ensure(tx: &Transaction<'_>) -> Result<(), CoreError> {
+    let upgrading = ensure_schema(tx)?;
+    if upgrading {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='urgent')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !present {
+            tx.execute_batch("ALTER TABLE events ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0 CHECK (urgent IN (0,1));")?;
+        }
+    }
+    Ok(())
+}
+
+/// Ensures the base tables and reports whether an existing schema was upgraded.
+fn ensure_schema(tx: &Transaction<'_>) -> Result<bool, CoreError> {
     let has_meta: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta')",
         [],
@@ -382,7 +400,7 @@ pub fn ensure(tx: &Transaction<'_>) -> Result<(), CoreError> {
             "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
         )?;
-        return Ok(());
+        return Ok(false);
     }
     let stored: Option<String> = tx
         .query_row(
@@ -394,7 +412,7 @@ pub fn ensure(tx: &Transaction<'_>) -> Result<(), CoreError> {
     match stored.as_deref().map(str::parse::<u32>) {
         Some(Ok(SCHEMA_VERSION)) => {
             tx.execute_batch(CURRENT_DDL)?;
-            Ok(())
+            Ok(false)
         }
         Some(Ok(8)) => {
             // The unreleased v8 owner ledger retained text redundantly. The
@@ -405,15 +423,15 @@ pub fn ensure(tx: &Transaction<'_>) -> Result<(), CoreError> {
                 "UPDATE schema_meta SET value=?1 WHERE key='schema_version'",
                 params![SCHEMA_VERSION.to_string()],
             )?;
-            Ok(())
+            Ok(true)
         }
-        Some(Ok(6 | 7)) => {
+        Some(Ok(6 | 7 | 9)) => {
             tx.execute_batch(CURRENT_DDL)?;
             tx.execute(
                 "UPDATE schema_meta SET value=?1 WHERE key='schema_version'",
                 params![SCHEMA_VERSION.to_string()],
             )?;
-            Ok(())
+            Ok(true)
         }
         Some(Ok(5)) => {
             add_delivery_scope(tx)?;
@@ -422,7 +440,7 @@ pub fn ensure(tx: &Transaction<'_>) -> Result<(), CoreError> {
                 "UPDATE schema_meta SET value = ?1 WHERE key = 'schema_version'",
                 params![SCHEMA_VERSION.to_string()],
             )?;
-            Ok(())
+            Ok(true)
         }
         // Version 4 databases lack the additive `events.lineage_key` column
         // and the stream_lineages table. The column is added before the
@@ -448,9 +466,9 @@ pub fn ensure(tx: &Transaction<'_>) -> Result<(), CoreError> {
                 "UPDATE schema_meta SET value = ?1 WHERE key = 'schema_version'",
                 params![SCHEMA_VERSION.to_string()],
             )?;
-            Ok(())
+            Ok(true)
         }
-        Some(Ok(version @ (2 | 3))) => migrate(tx, version),
+        Some(Ok(version @ (2 | 3))) => migrate(tx, version).map(|()| true),
         other => Err(corrupt(format!(
             "refusing database with schema version {other:?}; no migration path"
         ))),

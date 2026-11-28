@@ -95,8 +95,9 @@ changed identity-content conflicts. Acceptance order is monotonic.
   indistinguishable from stale input and stays superseded; the supported declared
   signals are a new stream id or an audited transfer to a different publisher
   identity.
-- **Schema.** The database is versioned (current: 6). The additive 5-to-6 migration
+- **Schema.** The database is versioned (current: 10). The additive 5-to-6 migration
   preserves accepted bytes, hashes, identifiers and uncertain attempt history.
+  Version 10 adds urgency, defaulting existing rows to normal without rehashing.
   Versions 2, 3 and 4 migrate forward in one transaction without touching accepted
   bytes, hashes or identifiers: lineage owners are backfilled from retained events
   and watermarks, and a lineage with several historical producers migrates as
@@ -106,6 +107,21 @@ changed identity-content conflicts. Acceptance order is monotonic.
   carried into the live table with its number, kind, reason and dates; open ones stay
   open whatever their kind, and the old rows stay in `incidents_v3`. Unknown, newer
   and foreign databases are refused before any Bridge schema or journal-mode change.
+
+### Database upgrade and rollback
+
+1. Stop every process that can write to the database, including any daemon
+   using another socket, and let in-flight transactions settle. A schema 9
+   daemon already running on a different socket may continue to write because
+   it checked the database version only when opening it. A socket lock is
+   local to that socket. The schema 10 migration cannot fence that old process.
+2. Take a consistent SQLite backup after quiescing the writers. Keep it
+   separate from the database that the new binary will migrate.
+3. Start schema 10 writers only. Schema 9 binaries refuse to open the upgraded
+   database. To roll back, stop the new writers, restore the pre-upgrade
+   backup and reopen it with the old binary. Reconcile later custody and
+   possible native effects against retained evidence before re-publishing.
+   In particular, restoring a backup does not undo native delivery.
 
 ## Dispatch contract
 
@@ -174,10 +190,13 @@ Rules enforced by core:
   or an audited disposition or waiver, never for time. A predecessor that expired
   raises a `predecessor_expired` incident on the dependent, which stays blocked until a
   waiver or disposition; cycles are refused.
-- Selection is `keep_all` first with age-based anti-starvation of snapshots. Independent
-  traffic is never blocked behind a dependent. Batch siblings are frozen together in
-  acceptance order only inside one scope (publisher, recipient, kind, mode, project,
-  task, group), and an in-flight manifest is immutable. A late outcome of a batch keeps
+- Urgent work takes precedence over fresh normal work on the same eligible
+  recipient path. Normal events waiting at least 30 seconds are selected
+  before all urgent events, in acceptance order. Younger normal work keeps
+  the `keep_all` boost. Independent traffic is never blocked behind a dependent.
+  Batch siblings are frozen in acceptance order only within one scope
+  (publisher, recipient, kind, mode, project, task, group, producer lifetime
+  and urgency), and an in-flight manifest is immutable. A late outcome of a batch keeps
   its evidence for every frozen member but changes state and incidents only for members
   still owned by that exact attempt; disposed or newer siblings are unchanged.
 

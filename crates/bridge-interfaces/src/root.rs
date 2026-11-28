@@ -178,6 +178,9 @@ struct SendArgs {
     /// Requested delivery mode; defaults to visible native message delivery.
     #[serde(default = "default_mode")]
     mode: String,
+    /// Requests tool-boundary delivery when available.
+    #[serde(default)]
+    urgent: bool,
     /// Plain-text body (`message` is the concise public spelling).
     #[serde(alias = "message")]
     body: String,
@@ -539,6 +542,12 @@ impl RootRelay {
         if !policy.modes.contains(&args.mode) {
             return Err(RelayResponse::error("forbidden", "mode is not allowed"));
         }
+        if args.urgent && !policy.modes.iter().any(|mode| mode == "inject") {
+            return Err(RelayResponse::error(
+                "forbidden",
+                "urgent injection is not allowed",
+            ));
+        }
         if !policy.kinds.contains(&args.kind) {
             return Err(RelayResponse::error("forbidden", "kind is not allowed"));
         }
@@ -569,6 +578,7 @@ impl RootRelay {
             Policy::KeepAll,
             Payload::new(args.body).map_err(invalid)?,
         )
+        .with_urgent(args.urgent)
         .with_metadata("request_id", args.request_id.clone())
         .with_metadata("sender_harness", caller.address().harness.as_str())
         .with_metadata("sender_session", caller.address().native_session_id.clone());
@@ -1027,6 +1037,8 @@ pub fn status_view(delivery: Option<&DeliveryEvidence>) -> Value {
         "delivery": {
             "state": serde_json::to_value(delivery.delivery).unwrap_or(Value::Null),
             "effective_mode": delivery.effective_mode,
+            "urgent": delivery.urgent,
+            "urgent_fallback": delivery.urgent_fallback,
             "attempts_made": delivery.attempts_made,
             "hold_reason": hold_reason,
             "blocked_by": delivery.blocked_by,

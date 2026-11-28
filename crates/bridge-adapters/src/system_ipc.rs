@@ -105,12 +105,16 @@ pub(crate) enum Request {
     /// Atomically reserve and mark the inject path invoking.
     DrainInject {
         binding: BindingFacts,
+        tool_boundary: bool,
         now_ms: u64,
         lease_ms: u64,
         handoff_ms: u64,
     },
     /// Ask the coordinator to select a source for a hook drain.
-    HookDrain { binding: BindingFacts },
+    HookDrain {
+        binding: BindingFacts,
+        tool_boundary: bool,
+    },
     /// Read an attempt by its source-store sequence.
     ReadAttempt { attempt_seq: u64 },
     /// Release a reservation that is proven not to have been invoked.

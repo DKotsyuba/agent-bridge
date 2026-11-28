@@ -12,10 +12,16 @@ automatically.
 |---|---|
 | Version | 0.8.0 (not published to crates.io; build from source) |
 | Producer API | v1 (`bridge-protocol` / `bridge-sdk`), plus the legacy publisher and operator socket API |
-| Database | storage schema 9, forward migration only |
+| Database | storage schema 10, forward migration only |
 | Platform | macOS Apple silicon; Linux x86_64 and ARM64 candidates (see qualification limits below) |
 | Toolchain | Rust 1.98.1, pinned by `rust-toolchain.toml` |
 | License | [MIT](LICENSE) |
+
+Schema 10 is a one-way upgrade. Stop and quiesce every writer to the
+database, including daemons on other sockets, and take a consistent backup
+before starting the upgraded daemon. Roll back by restoring that backup with
+the old binary and reconciling custody and native effects since the backup.
+See [database upgrade and rollback](docs/architecture.md#database-upgrade-and-rollback).
 
 ## What it does
 

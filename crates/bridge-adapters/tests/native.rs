@@ -5826,3 +5826,75 @@ fn exact_test(name: &str) -> String {
         None => name.to_owned(),
     }
 }
+
+/// Claude and Codex fixtures inject urgent work only from their own PostToolUse hooks.
+#[test]
+fn urgent_messages_reach_claude_and_codex_at_post_tool_use() {
+    let lab = Lab::new("urg");
+    for (kind, store, address, id) in [
+        (
+            Harness::CLAUDE_CODE,
+            &lab.claude_store,
+            lab.claude_address("urgent-claude"),
+            "claude",
+        ),
+        (
+            Harness::CODEX,
+            &lab.codex_store,
+            lab.codex_address("urgent-codex"),
+            "codex",
+        ),
+    ] {
+        let session = &address.native_session_id;
+        let mut harness = Harnessed::start(kind, store);
+        assert_eq!(
+            harness.hook(&lab.socket, kind, hook("SessionStart", session))["status"],
+            0
+        );
+        let normal_id = format!("normal-{id}");
+        let urgent_id = format!("urgent-{id}");
+        lab.publish(&normal_id, &address, Mode::Message, "normal backlog");
+        lab.publish_class(
+            &urgent_id,
+            &address,
+            Mode::Message,
+            "urgent correction",
+            true,
+        );
+        for event in [
+            hook("UserPromptSubmit", session),
+            tool_hook("PreToolUse", session, "urgent-call", None),
+        ] {
+            let reply = harness.hook(&lab.socket, kind, event);
+            assert_eq!(reply["stdout"], "", "{reply}");
+            assert!(lab.attempt(&urgent_id).is_none());
+        }
+        let reply = harness.hook(
+            &lab.socket,
+            kind,
+            tool_hook("PostToolUse", session, "urgent-call", None),
+        );
+        assert!(
+            reply["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("urgent correction"),
+            "{reply}"
+        );
+        assert!(
+            !reply["stdout"].as_str().unwrap().contains("normal backlog"),
+            "{reply}"
+        );
+        assert!(lab.attempt(&normal_id).is_none());
+        assert!(eventually(10_000, || lab.attempt(&urgent_id).is_some_and(
+            |attempt| attempt.state == AttemptState::HookSubmitted
+        )));
+        let again = harness.hook(
+            &lab.socket,
+            kind,
+            tool_hook("PostToolUse", session, "next-call", None),
+        );
+        assert_eq!(again["stdout"], "");
+        harness.stop();
+    }
+}

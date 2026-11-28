@@ -1430,6 +1430,7 @@ fn publish(
         &bridge_core::Request::Publish {
             token: bridge_core::service::Token::new(token),
             event: Box::new(bridge_core::PublishBody {
+                urgent: false,
                 event_id: event_id.into(),
                 recipient,
                 kind: "bridge.probe".into(),
@@ -1768,6 +1769,7 @@ fn universal_probe(
         format!("publish-{}", config.request_id),
         Secret::new(token),
         Operation::Publish(PublishParams {
+            urgent: false,
             destination: Destination::Route {
                 route_key: registration.receipt.route_key.clone(),
             },

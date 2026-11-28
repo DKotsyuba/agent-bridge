@@ -96,7 +96,6 @@ impl Storage {
                 "managed delivery requires keep_all".into(),
             ));
         }
-        crate::framing::check_renderable(envelope)?;
         sender.address.validate()?;
         if sender.request_id.is_empty()
             || sender.request_id.len() > 128

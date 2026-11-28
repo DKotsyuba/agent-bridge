@@ -4,6 +4,18 @@ All notable changes to Agent Bridge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions describe the
 source, and the crates are not published to crates.io.
 
+## [0.9.0] - Unreleased
+
+### Added
+
+- Root MCP, the publisher CLI, and the producer API accept urgent messages.
+  Qualified active Claude Code and Codex sessions receive them at PostToolUse.
+  Idle sessions use the native message queue. Delivery status records when
+  injection was unavailable and the native queue was selected.
+- Scoped batch dispatch prioritizes urgent messages and freezes them in
+  acceptance order without mixing them with normal messages or waiting for
+  future batch members.
+
 ## [0.8.0] - 2026-11-27
 
 ### Changed

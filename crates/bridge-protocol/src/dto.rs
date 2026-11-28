@@ -159,6 +159,9 @@ dto!(RouteConstraints,"Immutable first effective route limits; current grants st
 dto!(RegistrationReceipt,"Durable immutable route association; never fresh invocation authority.",{producer:String=>"Authenticated configured producer identity.",request_id:String=>"Original committed registration identity.",operation_key:String=>"Immutable producer operation incarnation.",route_key:String=>"Opaque issuer return route reference.",caller_scope:String=>"Stable actual actor scope, distinct from destination.",destination_scope:String=>"Stable frozen return destination scope.",reply_policy:ReplyPolicy=>"Original return policy.",constraints:RouteConstraints=>"First effective immutable constraints.",state:RouteState=>"Original route state; current state lives in RouteStatus.",created_at_ms:u64=>"Original durable creation Unix milliseconds.",route_expires_at_ms:Option<u64> =>"Absolute expiry, absent for no imposed job lifetime."});
 dto!(FreshAssertion,"Separate short-lived audience assertion; Debug redacts its secret key.",{assertion_key:Secret=>"Protected issuer assertion reference.",invocation_key:String=>"Frozen frontend RPC incarnation key.",audience:String=>"Configured authenticated detached backend audience.",observed_at_ms:u64=>"Actual protected source observation time.",expires_at_ms:u64=>"Original bounded expiry, never renewed.",issuer_boot:String=>"Opaque per-boot issuer fence.",endpoint_incarnation:String=>"Opaque source process/endpoint revocation fence."});
 dto!(RegistrationResult,"Registration receipt plus explicit actual evidence/cache freshness.",{receipt:RegistrationReceipt=>"Immutable durable receipt, never permission.",evidence_state:CallerEvidenceState=>"Historical/current/actually available assertion distinction.",assertion:Option<FreshAssertion> =>"Present only for actual current separately issued assertion."});
+/// Capability marker in the authenticated v1 operations list for urgent publication.
+pub const URGENT_PUBLICATION_CAPABILITY: &str = "publish_urgent";
+
 /// Immutable publication intent; no payload schema or producer-specific fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,6 +177,9 @@ pub struct PublishParams {
     /// Requested mode; defaults to message.
     #[serde(default)]
     pub mode: Mode,
+    /// Requests delivery at the recipient’s next tool boundary when available.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     /// Generic compaction policy; defaults keep_all.
     #[serde(default)]
     pub policy: Policy,
@@ -316,6 +322,8 @@ pub enum Operation {
     RegisterCall(RegisterCallParams),
     /// Immutable event custody admission/recovery.
     Publish(PublishParams),
+    /// Immutable urgent custody admission/recovery; requires urgent=true.
+    PublishUrgent(PublishParams),
     /// Scoped historical state read.
     Status(StatusParams),
     /// Fence new custody against an own route.
@@ -344,6 +352,8 @@ pub enum OperationResult {
     RegisterCall(RegistrationResult),
     /// Custody receipt, never inferred delivery.
     Publish(PublishResult),
+    /// Custody receipt for the urgent publication operation.
+    PublishUrgent(PublishResult),
     /// Historical scoped record observation.
     Status(StatusResult),
     /// Immutable route-close acknowledgement.

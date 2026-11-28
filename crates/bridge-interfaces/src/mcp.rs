@@ -184,7 +184,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": TOOLS[1],
-            "description": "Send with address and message. Native message delivery is the default. New sessions need no manual admission when policy is *. An omitted request_id is generated from this authenticated host call and returned. Reuse that id to reconcile uncertain delivery; never resend an uncertain message with a new id. Legacy recipient/body/kind/mode fields remain supported.",
+            "description": "Send with address and message. Normal messages are delivered through the native message queue. Set urgent only for a decision or correction that changes current work, a cancel or stop request, or an answer to a blocking question. New sessions need no manual admission when policy is *. An omitted request_id is generated from this authenticated host call and returned. Reuse that id to reconcile uncertain delivery; never resend an uncertain message with a new id. Legacy recipient/body/kind/mode fields remain supported.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -199,6 +199,7 @@ pub fn tool_list() -> Value {
                     "priority": {"type": "string", "enum": ["urgent", "normal", "fyi"], "description": "Display label only. Defaults to normal."},
                     "recipient": {"oneOf": [{"type": "string"}, address]},
                     "kind": {"type": "string"},
+                    "urgent": {"type": "boolean", "default": false, "description": "Deliver at the next tool boundary when supported, or use normal message delivery when idle or injection is unavailable."},
                     "mode": {"type": "string", "enum": ["inject", "message", "auto"]},
                     "body": {"type": "string"},
                     "expires_at_ms": {"type": "integer", "minimum": 1},

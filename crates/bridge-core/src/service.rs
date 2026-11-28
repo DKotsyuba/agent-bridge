@@ -255,6 +255,9 @@ pub struct PublishBody {
     pub kind: String,
     /// Requested delivery mode.
     pub mode: Mode,
+    /// Requests delivery at the recipient’s next tool boundary when available.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     /// Coalescing policy.
     pub policy: Policy,
     /// Bounded payload text.
@@ -358,6 +361,15 @@ pub enum Request {
         event: Box<PublishBody>,
         /// Trusted relay origin, never inferred from metadata.
         sender: crate::managed::ManagedSender,
+    },
+    /// Publish urgent custody; old daemons reject this operation before acceptance.
+    PublishUrgent {
+        /// Publisher grant credential.
+        token: Token,
+        /// Exact immutable urgent event.
+        event: Box<PublishBody>,
+        /// Optional grant-authorized relay origin.
+        sender: Option<crate::managed::ManagedSender>,
     },
     /// Read retained reports for an exact sender through a trusted relay grant.
     SenderReports {
@@ -1347,6 +1359,9 @@ fn serve_v1_line(state: &ServiceState, line: &str) -> Option<Vec<u8>> {
                     Op::Publish(body) => storage
                         .publish_v1(credential, body, &current_unix_millis)
                         .map(Out::Publish),
+                    Op::PublishUrgent(body) => storage
+                        .publish_v1(credential, body, &current_unix_millis)
+                        .map(Out::PublishUrgent),
                     Op::Status(body) => storage
                         .status_v1(credential, &body.selector, current_unix_millis())
                         .map(Out::Status),
@@ -1432,6 +1447,19 @@ fn serve(state: &ServiceState, request: Request) -> Result<Response, Refusal> {
             event,
             sender,
         } => serve_publish(state, &token, &event, Some(&sender)),
+        Request::PublishUrgent {
+            token,
+            event,
+            sender,
+        } => {
+            if !event.urgent {
+                return Err(Refusal::new(
+                    "invalid",
+                    "urgent publication requires urgent=true",
+                ));
+            }
+            serve_publish(state, &token, &event, sender.as_ref())
+        }
         Request::SenderReports {
             token,
             sender,
@@ -1802,8 +1830,15 @@ fn serve_publish(
         "this policy",
     )?;
 
+    if body.urgent {
+        authorize(
+            grant.modes.iter().any(|allowed| allowed == "inject"),
+            "urgent injection",
+        )?;
+    }
+
     // Bridge stamps the authenticated publisher; the body never carries one.
-    let envelope = Envelope::new(
+    let mut envelope = Envelope::new(
         PublisherId::new(grant.publisher.clone())?,
         EventId::new(body.event_id.clone())?,
         body.recipient.clone(),
@@ -1814,6 +1849,7 @@ fn serve_publish(
         body.metadata.clone(),
         body.expires_at,
     )?;
+    envelope.urgent = body.urgent;
 
     let mut storage = lock_storage(&state.storage);
     // The stop flag is read under the storage lock: `stop` flips it under

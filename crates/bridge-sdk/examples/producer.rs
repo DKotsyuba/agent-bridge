@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some("ping") => json!({}),
             Some("tools/list") => {
-                json!({"tools":[{"name":args[5],"description":"Register the actual native call and publish an opaque result via Bridge","inputSchema":{"type":"object","properties":{"operation_key":{"type":"string"},"registration_request_id":{"type":"string"},"publication_request_id":{"type":"string"},"event_id":{"type":"string"},"kind":{"type":"string"},"payload":{"type":"string"},"mode":{"type":"string","enum":["message","inject","auto"]}},"required":["operation_key","registration_request_id","publication_request_id","event_id","kind","payload"],"additionalProperties":false}}]})
+                json!({"tools":[{"name":args[5],"description":"Register the actual native call and publish an opaque result via Bridge","inputSchema":{"type":"object","properties":{"operation_key":{"type":"string"},"registration_request_id":{"type":"string"},"publication_request_id":{"type":"string"},"event_id":{"type":"string"},"kind":{"type":"string"},"payload":{"type":"string"},"mode":{"type":"string","enum":["message","inject","auto"]},"urgent":{"type":"boolean","default":false}},"required":["operation_key","registration_request_id","publication_request_id","event_id","kind","payload"],"additionalProperties":false}}]})
             }
             Some("tools/call") => {
                 let p = rpc.get("params").ok_or("missing MCP params")?;
@@ -73,13 +73,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let mode: Mode =
                     serde_json::from_value(a.get("mode").cloned().unwrap_or(json!("message")))?;
+                let urgent: bool =
+                    serde_json::from_value(a.get("urgent").cloned().unwrap_or(json!(false)))?;
+                let allowed_modes = if urgent {
+                    if mode != Mode::Message {
+                        return Err("urgent publication requires message mode".into());
+                    }
+                    let capabilities = client.capabilities(get("publication_request_id")?)?;
+                    if !capabilities
+                        .operations
+                        .iter()
+                        .any(|op| op == bridge_sdk::publication::URGENT_PUBLICATION_CAPABILITY)
+                    {
+                        return Err("urgent publication is not available for this producer".into());
+                    }
+                    vec![Mode::Message, Mode::Inject]
+                } else {
+                    vec![mode]
+                };
                 let registration = client.register_call(
                     get("registration_request_id")?,
                     RegisterCallParams {
                         operation_key: get("operation_key")?.into(),
                         evidence: Some(evidence),
                         reply_policy: ReplyPolicy::SelfActor,
-                        allowed_modes: Some(vec![mode]),
+                        allowed_modes: Some(allowed_modes),
                         allowed_kinds: Some(vec![get("kind")?.into()]),
                         max_payload_bytes: None,
                         route_expires_at_ms: None,
@@ -91,6 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(r) => match client.publish(
                         get("publication_request_id")?,
                         PublishParams {
+                            urgent,
                             destination: Destination::Route {
                                 route_key: r.receipt.route_key.clone(),
                             },

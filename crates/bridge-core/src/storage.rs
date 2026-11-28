@@ -17,7 +17,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::framing::{self, check_renderable};
+use crate::framing;
 use crate::schema;
 use crate::types::{
     CoreError, Envelope, EnvelopeHash, EventId, MAX_SQLITE_INT, Policy, PublisherId,
@@ -671,7 +671,6 @@ impl Storage {
         now_ms: u64,
     ) -> Result<PublishOutcome, CoreError> {
         envelope.validate()?;
-        check_renderable(envelope)?;
         let limits = self.limits;
         let (tx, admission) = self.begin_admission()?;
         let outcome = publish_in(&tx, envelope, now_ms, limits, "", admission)?;
@@ -748,14 +747,28 @@ impl Storage {
     }
 }
 
+/// Reads the registered source tag for a publisher.
+pub(crate) fn source_tag(
+    connection: &Connection,
+    publisher: &str,
+) -> Result<Option<String>, CoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT tag FROM source_tags WHERE publisher_id = ?1",
+            params![publisher],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// Longest predecessor chain followed when checking for cycles.
 const MAX_CHAIN: usize = 1_000;
 
 /// Inserts or recovers canonical custody inside the caller's transaction.
 /// The caller owns commit/ack uncertainty. Empty lifetime preserves legacy
 /// keys; a validated producer lifetime isolates latest/batch and lineage keys.
-/// The caller validates envelope and renderability before calling; this helper
-/// checks the in-memory fence after replay/conflict detection, owns
+/// The caller validates the envelope before calling. This helper checks framing
+/// and the in-memory fence after replay/conflict detection, owns
 /// admission/state changes and never commits the caller's transaction.
 pub(crate) fn publish_in(
     tx: &Connection,
@@ -803,6 +816,11 @@ pub(crate) fn publish_in(
     }
 
     admission.check_recipient(&envelope.recipient)?;
+    if let Some(tag) = source_tag(tx, envelope.publisher.as_str())? {
+        framing::check_renderable_with_tag(envelope, &tag)?;
+    } else {
+        framing::check_renderable(envelope)?;
+    }
 
     if let Some(predecessor) = predecessor
         && creates_cycle(
@@ -841,8 +859,8 @@ pub(crate) fn publish_in(
         "INSERT INTO events
                  (publisher_id, event_id, envelope_hash, envelope_json, state,
                   acceptance_seq, accepted_at_ms, expires_at_ms, recipient, policy_class,
-                  mode, scope_key, revision, predecessor, lineage_key, delivery_scope_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                  mode, scope_key, revision, predecessor, lineage_key, delivery_scope_key, urgent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             envelope.publisher.as_str(),
             envelope.event_id.as_str(),
@@ -860,6 +878,7 @@ pub(crate) fn publish_in(
             predecessor,
             lineage_key,
             lifetime,
+            envelope.urgent,
         ],
     )?;
 
@@ -970,7 +989,7 @@ fn check_supported(tx: &Connection, envelope: &Envelope) -> Result<(), CoreError
     };
     let supported = match envelope.mode {
         crate::types::Mode::Inject => inject,
-        crate::types::Mode::Message => message,
+        crate::types::Mode::Message => message || (envelope.urgent && inject),
         crate::types::Mode::Auto => inject || message,
     };
     if !supported {
