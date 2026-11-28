@@ -415,6 +415,9 @@ pub struct AttemptRecord {
     pub duplicate_risk: bool,
     /// Creation time in Unix epoch milliseconds.
     pub created_ms: u64,
+    /// Age of the first frozen member at reservation, for diagnostic timings only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_to_dispatch_ms: Option<u64>,
     /// Last update time in Unix epoch milliseconds.
     pub updated_ms: u64,
     /// Free-form evidence/audit note (never a secret).
@@ -433,6 +436,11 @@ pub enum Outcome {
     /// Native queue/inbox accepted; `evidence` names the positive fact.
     NativeAccepted {
         /// Positive evidence description (tier, not prose proof).
+        evidence: String,
+    },
+    /// The exact hand-off was observed as conversation input.
+    ContextObserved {
+        /// Positive transcript evidence description.
         evidence: String,
     },
     /// Held non-terminally; recheck no later than `recheck_ms`.
@@ -1107,11 +1115,17 @@ pub(crate) fn load_attempt(
         return Ok(None);
     };
     let mut members_statement = connection.prepare(
-        "SELECT publisher_id, event_id, envelope_hash FROM attempt_members
-         WHERE attempt_seq = ?1 ORDER BY ordinal",
+        "SELECT member.publisher_id, member.event_id, member.envelope_hash,
+                CASE WHEN member.ordinal = 0 THEN event.accepted_at_ms END
+         FROM attempt_members member LEFT JOIN events event USING (publisher_id, event_id)
+         WHERE member.attempt_seq = ?1 ORDER BY member.ordinal",
     )?;
+    let mut head_accepted_at = None;
     let members: Vec<MemberRef> = members_statement
         .query_map(params![to_sql(attempt_seq)?], |row| {
+            if let Some(accepted) = row.get::<_, Option<i64>>(3)? {
+                head_accepted_at = Some(accepted);
+            }
             Ok(MemberRef {
                 publisher: row.get(0)?,
                 event_id: row.get(1)?,
@@ -1119,6 +1133,7 @@ pub(crate) fn load_attempt(
             })
         })?
         .collect::<Result<_, _>>()?;
+    let created_ms = from_sql(created)?;
     Ok(Some(AttemptRecord {
         fence: AttemptFence {
             attempt_seq,
@@ -1139,7 +1154,11 @@ pub(crate) fn load_attempt(
         lease_expires_ms: lease.map(from_sql).transpose()?,
         recheck_ms: recheck.map(from_sql).transpose()?,
         duplicate_risk: risk != 0,
-        created_ms: from_sql(created)?,
+        created_ms,
+        accept_to_dispatch_ms: head_accepted_at
+            .map(from_sql)
+            .transpose()?
+            .map(|accepted| created_ms.saturating_sub(accepted)),
         updated_ms: from_sql(updated)?,
         note,
     }))
@@ -1959,6 +1978,7 @@ impl Storage {
             && !matches!(
                 outcome,
                 Outcome::NativeAccepted { .. }
+                    | Outcome::ContextObserved { .. }
                     | Outcome::HookSubmitted { .. }
                     | Outcome::KnownUnsent { .. }
                     | Outcome::DeferredKnownUnsent { .. }
@@ -2149,6 +2169,25 @@ pub(crate) fn apply_outcome(
             evidence.clone(),
             None,
         ),
+        Outcome::ContextObserved { evidence } => {
+            if let Some(member) = record.members.first() {
+                record_evidence_row(
+                    tx,
+                    &member.publisher,
+                    &member.event_id,
+                    seq,
+                    "context_observed",
+                    evidence,
+                    now_ms,
+                )?;
+            }
+            (
+                AttemptState::NativeAccepted,
+                "native_accepted",
+                evidence.clone(),
+                None,
+            )
+        }
         Outcome::NativeHeld { recheck_ms } => (
             AttemptState::NativeHeld,
             "native_held",
@@ -2666,7 +2705,19 @@ pub fn dispatch_message(
     clock: &dyn Fn() -> u64,
     timing: &DispatchTiming,
 ) -> Result<DispatchReport, CoreError> {
-    let attestation = match attest_guarded(carrier, recipient) {
+    dispatch_message_selected(storage, carrier, recipient, clock, timing, None)
+}
+
+/// Dispatches once, reusing only the attestation just obtained during carrier selection.
+pub(crate) fn dispatch_message_selected(
+    storage: &Mutex<Storage>,
+    carrier: &mut dyn DispatchCarrier,
+    recipient: &NativeAddress,
+    clock: &dyn Fn() -> u64,
+    timing: &DispatchTiming,
+    selected: Option<Attestation>,
+) -> Result<DispatchReport, CoreError> {
+    let attestation = match selected.map_or_else(|| attest_guarded(carrier, recipient), Ok) {
         Ok(attestation) => attestation,
         Err(reason) => {
             let reason = format!("endpoint attestation failed: {reason}");

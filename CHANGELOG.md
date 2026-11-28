@@ -4,7 +4,7 @@ All notable changes to Agent Bridge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions describe the
 source, and the crates are not published to crates.io.
 
-## [0.9.0] - Unreleased
+## [0.9.0] - 2026-11-28
 
 ### Added
 
@@ -15,6 +15,16 @@ source, and the crates are not published to crates.io.
 - Scoped batch dispatch prioritizes urgent messages and freezes them in
   acceptance order without mixing them with normal messages or waiting for
   future batch members.
+
+### Changed
+
+- Wake MESSAGE dispatch after durable acceptance in standalone and system mode.
+- Check Claude transcripts as soon as an inbox write completes and when receipt
+  reconciliation starts. Exact transcript evidence can settle a silent write
+  inside the initial callback window.
+- Reuse carrier selection attestation for the first reservation while retaining
+  post-reservation and native pre-write checks. Emit payload-free MESSAGE
+  delivery phase timings.
 
 ## [0.8.0] - 2026-11-27
 

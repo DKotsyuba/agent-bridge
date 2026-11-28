@@ -1041,6 +1041,24 @@ pub(crate) fn run(
         claude: Mutex::new(claude),
         owner: Mutex::new(owner),
     });
+    let acceptance = worker
+        .running
+        .coordinated_acceptance()
+        .ok_or("custody wake unavailable")?;
+    let wake_link = worker.link.clone();
+    let notifier = std::thread::Builder::new()
+        .name("bridge-custody-wake".into())
+        .spawn(move || {
+            while !wake_link.is_closed() {
+                match acceptance.recv_timeout(Duration::from_millis(100)) {
+                    Ok(()) => wake_link.send_work_hint(),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => break,
+                }
+            }
+        })
+        .map_err(|_| "cannot spawn custody notifier")
+        .inspect_err(|_| worker.stop())?;
     let mut graceful = false;
     loop {
         if worker.link.is_closed() {
@@ -1128,6 +1146,7 @@ pub(crate) fn run(
         }
     }
     worker.stop();
+    let _ = notifier.join();
     if graceful {
         Ok(())
     } else {
@@ -1414,6 +1433,7 @@ mod tests {
             recheck_ms: None,
             duplicate_risk: false,
             created_ms: 0,
+            accept_to_dispatch_ms: None,
             updated_ms: 0,
             note: None,
         };

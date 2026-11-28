@@ -256,6 +256,11 @@ pub trait DeliverySink: Send + Sync {
         now_ms: u64,
     ) -> Result<(), String>;
 
+    /// Whether the sink can sequence transcript closure after the initial outcome.
+    fn transcript_closure_ready(&self, _delivery: &DeliveryRef) -> bool {
+        true
+    }
+
     /// Releases coordinator correlation after a native callback expires silently.
     fn callback_closed(&self, _delivery: &DeliveryRef) -> Result<(), String> {
         Ok(())
@@ -327,6 +332,23 @@ impl DeliverySink for LocalDelivery {
         .ok_or_else(|| "custody unavailable".to_string())?
         .map(|_| ())
         .map_err(|error| error.to_string())
+    }
+
+    /// Waits until local dispatch has recorded the initial disposition.
+    fn transcript_closure_ready(&self, delivery: &DeliveryRef) -> bool {
+        with_custody(self.custody.as_ref(), |storage| {
+            storage.attempt(delivery.fence.attempt_seq)
+        })
+        .and_then(Result::ok)
+        .flatten()
+        .is_some_and(|attempt| {
+            attempt.fence == delivery.fence
+                && matches!(
+                    attempt.state,
+                    bridge_core::dispatch::AttemptState::WrittenNoReceipt
+                        | bridge_core::dispatch::AttemptState::OutcomeUnknown
+                )
+        })
     }
 
     /// Records late evidence only in this local store.
