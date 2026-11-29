@@ -271,8 +271,9 @@ pub struct PublishBody {
 
 /// Bounded delivery counts for the operator surface.
 ///
-/// Counts only: no event payloads, recipients or foreign detail are
-/// enumerated. Routine losses stay countable (`held` covers native holds
+/// Outstanding delivery counts include pending custody only. No event
+/// payloads, recipients or foreign detail are enumerated. Routine losses
+/// stay countable (`held` covers native holds
 /// and written-no-receipt; `review` covers possible hand-offs) so they
 /// cannot be buried under routine unknowns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,6 +437,15 @@ pub enum Request {
     },
     /// Operator retention with terminal custody variants enabled for this request.
     RetentionTerminal {
+        /// Operator-grant bearer token.
+        token: Token,
+        /// Exact publisher identity.
+        publisher: String,
+        /// Exact retained event identity.
+        event_id: String,
+    },
+    /// Operator retention with exact custody and compaction facts.
+    RetentionExact {
         /// Operator-grant bearer token.
         token: Token,
         /// Exact publisher identity.
@@ -1603,7 +1613,7 @@ fn serve(state: &ServiceState, request: Request) -> Result<Response, Refusal> {
                 &lock_storage(&state.storage),
                 &publisher,
                 &event_id,
-                false,
+                RetentionProjection::Legacy,
             )?)
         }
         Request::RetentionTerminal {
@@ -1616,7 +1626,20 @@ fn serve(state: &ServiceState, request: Request) -> Result<Response, Refusal> {
                 &lock_storage(&state.storage),
                 &publisher,
                 &event_id,
-                true,
+                RetentionProjection::Terminal,
+            )?)
+        }
+        Request::RetentionExact {
+            token,
+            publisher,
+            event_id,
+        } => {
+            operator(state, &token)?;
+            Ok(retention_response(
+                &lock_storage(&state.storage),
+                &publisher,
+                &event_id,
+                RetentionProjection::Exact,
             )?)
         }
         Request::Holds { token, limit } => {
@@ -1956,17 +1979,36 @@ fn serve_publish(
     Ok(Response::Published { receipt })
 }
 
-/// Reads retention while honoring the operator's terminal-state opt-in.
+/// Custody and compaction support promised by each retention request.
+#[derive(Clone, Copy)]
+enum RetentionProjection {
+    /// Original custody enum and compaction rules.
+    Legacy,
+    /// Terminal custody enum and original compaction rules.
+    Terminal,
+    /// Current custody and compaction rules.
+    Exact,
+}
+
+/// Reads retention under the requested wire contract. The two older
+/// requests return an absent lookup when their decoder cannot represent it.
 fn retention_response(
     storage: &Storage,
     publisher: &str,
     event_id: &str,
-    terminal: bool,
+    projection: RetentionProjection,
 ) -> Result<Response, CoreError> {
     Ok(Response::Retention {
         retention: storage
             .retention(publisher, event_id)?
-            .map(|view| Box::new(if terminal { view } else { view.legacy() })),
+            .map(|view| match projection {
+                RetentionProjection::Legacy => view.legacy(),
+                RetentionProjection::Terminal | RetentionProjection::Exact => view,
+            })
+            .filter(|view| {
+                matches!(projection, RetentionProjection::Exact) || view.v0100_compatible()
+            })
+            .map(Box::new),
     })
 }
 
@@ -2261,7 +2303,8 @@ mod retirement_contract_tests {
             1
         );
         let storage = Storage::open(&config.database, config.limits).unwrap();
-        let legacy = retention_response(&storage, "fixture", "event", false).unwrap();
+        let legacy =
+            retention_response(&storage, "fixture", "event", RetentionProjection::Legacy).unwrap();
         let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&legacy_bytes).unwrap();
         assert_eq!(
@@ -2277,7 +2320,8 @@ mod retirement_contract_tests {
             .unwrap();
         let Response::Retention {
             retention: Some(view),
-        } = retention_response(&storage, "fixture", "event", true).unwrap()
+        } = retention_response(&storage, "fixture", "event", RetentionProjection::Terminal)
+            .unwrap()
         else {
             panic!("retirement view");
         };
@@ -2285,5 +2329,49 @@ mod retirement_contract_tests {
         assert!(!view.gc_eligible);
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The old decoder accepts the absent lookup. Opt-in returns the actual
+    /// compacted review, and hiding a legacy lookup leaves the review count intact.
+    #[test]
+    fn v0100_retention_requests_omit_compacted_review() {
+        let mut storage = Storage::open_in_memory(crate::Limits::new(100)).unwrap();
+        let address = NativeAddress::parse("host/codex/store/review").unwrap();
+        for event in ["repaired", "regular", "safe-compacted"] {
+            seed(&mut storage, &address, event);
+        }
+        storage
+            .connection
+            .execute_batch(
+                "UPDATE events SET delivery='review', envelope_json=x'', duplicate_risk=1
+                 WHERE event_id='repaired';
+                 UPDATE events SET state='expired', envelope_json=x'' WHERE event_id='safe-compacted';",
+            )
+            .unwrap();
+        for projection in [RetentionProjection::Legacy, RetentionProjection::Terminal] {
+            let response = retention_response(&storage, "fixture", "repaired", projection).unwrap();
+            // A null retention lookup skips the v0.10.0 per-row validator.
+            assert_eq!(
+                serde_json::to_value(response).unwrap(),
+                serde_json::json!({"Retention": {"retention": null}})
+            );
+            for event in ["regular", "safe-compacted"] {
+                assert!(matches!(
+                    retention_response(&storage, "fixture", event, projection).unwrap(),
+                    Response::Retention { retention: Some(_) }
+                ));
+            }
+        }
+        let Response::Retention {
+            retention: Some(view),
+        } = retention_response(&storage, "fixture", "repaired", RetentionProjection::Exact)
+            .unwrap()
+        else {
+            panic!("expected opted-in retention");
+        };
+        assert!(view.payload_compacted);
+        assert_eq!(view.receipt.state, crate::EventState::Pending);
+        assert_eq!(view.delivery.unwrap().delivery, DeliveryState::Review);
+        assert_eq!(storage.count_delivery(DeliveryState::Review).unwrap(), 1);
     }
 }

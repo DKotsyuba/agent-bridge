@@ -71,15 +71,22 @@ producer ──► bridge-core service (SQLite custody, dispatch, recovery)
 Publication is idempotent: an identical replay returns the original receipt, and
 changed identity-content conflicts. Acceptance order is monotonic.
 
-- `latest` streams keep a watermark scoped by the full coalescing group; only older
-  pending snapshots are superseded. A lifetime-scoped stream is retained and read by its
+- `latest` streams advance a watermark on durable publication in the full
+  coalescing group. Older unhanded snapshots with no possible hand-off are
+  superseded. Older reservations keep their frozen manifests until release and
+  cannot start a hand-off once a newer revision is accepted. Older snapshots with
+  possible effects keep their evidence and remain eligible for audited disposition
+  or positive evidence. A lifetime-scoped stream is retained and read by its
   full scoped key; an unscoped legacy key uses the legacy watermark, and a malformed or
   mismatched lifetime key refuses.
 - Admission quotas: a non-terminal cap with at least one slot, a quarter of larger
   caps reserved for `keep_all`, a per-publisher cap, a per-recipient snapshot
   reserve (with `keep_all` exempt) and a hard cap on retained dedup history that is
   never evicted.
-- Expiry applies only to pending events; payload compaction keeps dedup identity.
+- Expiry or supersession returns a queued retry with a possible prior hand-off
+  to review. On upgrade, Bridge restores review for historical terminal rows
+  with unresolved possible effects. Payload compaction keeps dedup identity
+  and preserves any remaining bytes for rows with possible effects.
 - **Producer lineage authority.** One authenticated producer owns each `latest`
   lineage (the coalescing scope without the publisher). Any other producer is
   declined before acceptance. Authority passes only through an audited operator

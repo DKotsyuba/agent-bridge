@@ -30,7 +30,10 @@ use crate::framing::{
     MAX_FRAMED_BYTES, compact_member_bytes, frame_with_senders, framed_batch_bytes,
 };
 use crate::recovery::{bound_text, open_incident_in, record_evidence_row, resolve_hold_incidents};
-use crate::storage::{Storage, bump_counter, corrupt, delivery, from_sql, source_tag, to_sql};
+use crate::storage::{
+    NEWER_SNAPSHOT, Storage, bump_counter, corrupt, delivery, from_sql, source_tag,
+    supersede_stale_snapshots, to_sql,
+};
 use crate::types::{CoreError, Envelope, Mode, NativeAddress, sha256_hex};
 
 /// Shared priority buckets. Parameters match ELIGIBLE, with ?2 the clock in ms.
@@ -1309,7 +1312,8 @@ fn managed_epoch_exhausted(
 /// Reserves the next attempt inside the caller's transaction.
 ///
 /// Shared by [`Storage::reserve_next`] and [`Storage::drain_inject`]; see
-/// the former for the full rules.
+/// the former for the full rules. Reconciles obsolete snapshots before
+/// looking for eligible work, including old rows returned by a reservation.
 fn reserve_in(
     tx: &Connection,
     attestation: &Attestation,
@@ -1323,6 +1327,7 @@ fn reserve_in(
     let recipient = attestation.address.to_canonical_string();
     let now = to_sql(now_ms)?;
     fence_binding(tx, attestation, now_ms)?;
+    supersede_stale_snapshots(tx, Some(&recipient))?;
     let resume_gate =
         if mode == EffectiveMode::Message && attestation.proof_ref.starts_with(LIVE_RESUME_ROUTE) {
             RESUME_HISTORY_GATE
@@ -1333,7 +1338,8 @@ fn reserve_in(
     if let Some(reason) = hold {
         let waiting: bool = tx.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM events e WHERE {ELIGIBLE}{resume_gate} AND (e.mode IN {} OR (e.urgent = 1 AND {})) )",
+                "SELECT EXISTS (SELECT 1 FROM events e WHERE {ELIGIBLE}{resume_gate}
+                 AND NOT {NEWER_SNAPSHOT} AND (e.mode IN {} OR (e.urgent = 1 AND {})))",
                 widest_modes(mode),
                 tool_boundary
             ),
@@ -1361,7 +1367,7 @@ fn reserve_in(
                 &format!(
                     "SELECT e.publisher_id, e.event_id, e.policy_class, e.scope_key, e.lineage_key, e.urgent
                      FROM events e
-                     WHERE {ELIGIBLE}{resume_gate} AND ({modes})
+                     WHERE {ELIGIBLE}{resume_gate} AND NOT {NEWER_SNAPSHOT} AND ({modes})
                      ORDER BY {DISPATCH_ORDER}
                      LIMIT 1"
                 ),
@@ -1942,9 +1948,9 @@ impl Storage {
     /// Re-verifies the whole fence, the lease, the stored endpoint epoch,
     /// the fresh attestation (same address, same epoch, addressed actor,
     /// capability, lifecycle and pause), and that every member is still
-    /// pending and unexpired. If a condition changed since the reservation
-    /// the attempt is released untouched and [`Invoked::Released`] explains
-    /// why; nothing was invoked. A forged or stale fence, a wrong state or
+    /// pending, unexpired and current in its snapshot scope. If a condition
+    /// changed since reservation, [`Invoked::Released`] explains why no
+    /// invocation took place. A forged or stale fence, a wrong state or
     /// an expired lease or completed/exhausted managed policy is a
     /// [`CoreError::Fence`] refusal. Managed native calls are counted in the
     /// same transaction as the possible-effect transition.
@@ -1973,6 +1979,7 @@ impl Storage {
         }
         let release = |tx: Transaction<'_>, reason: String| -> Result<Invoked, CoreError> {
             release_reservation(&tx, fence.attempt_seq, &reason, now_ms)?;
+            supersede_stale_snapshots(&tx, Some(&record.fence.recipient))?;
             tx.commit()?;
             Ok(Invoked::Released(reason))
         };
@@ -2079,18 +2086,20 @@ impl Storage {
             }
         }
         let live: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM attempt_members m JOIN events e
+            &format!(
+                "SELECT COUNT(*) FROM attempt_members m JOIN events e
                ON e.publisher_id = m.publisher_id AND e.event_id = m.event_id
              WHERE m.attempt_seq = ?1 AND e.state = 'pending' AND e.delivery = 'reserved'
-               AND e.attempt_seq = ?1
-               AND (e.expires_at_ms IS NULL OR e.expires_at_ms > ?2)",
+               AND e.attempt_seq = ?1 AND NOT {NEWER_SNAPSHOT}
+               AND (e.expires_at_ms IS NULL OR e.expires_at_ms > ?2)"
+            ),
             params![to_sql(fence.attempt_seq)?, to_sql(now_ms)?],
             |row| row.get(0),
         )?;
         if usize::try_from(live) != Ok(record.members.len()) {
             return release(
                 tx,
-                "a member expired or changed since the reservation".into(),
+                "a member expired, has a newer snapshot, or changed since reservation".into(),
             );
         }
         invoke_in(&tx, fence.attempt_seq, now_ms)?;
@@ -2102,7 +2111,8 @@ impl Storage {
 
     /// Releases a reservation that will not be invoked (for example when
     /// the fresh attestation failed). Only a `reserved` attempt can be
-    /// released; an invoking one is never reclaimed without review.
+    /// released; an invoking one is never reclaimed without review. Stale
+    /// snapshots returned by a release are superseded if no effect is possible.
     pub fn release_attempt(
         &mut self,
         fence: &AttemptFence,
@@ -2119,6 +2129,7 @@ impl Storage {
             )));
         }
         release_reservation(&tx, fence.attempt_seq, reason, now_ms)?;
+        supersede_stale_snapshots(&tx, Some(&record.fence.recipient))?;
         tx.commit()?;
         Ok(())
     }
@@ -2337,7 +2348,8 @@ impl Storage {
     /// urgency and 30-second aging, for diagnostics.
     ///
     /// Ignores mode, lifecycle and path gating; superseded, expired,
-    /// reserved and handed-off events and retired lifetimes are never listed.
+    /// reserved and handed-off events, stale snapshots and retired
+    /// lifetimes are never listed.
     pub fn next_pending(
         &self,
         recipient: &str,
@@ -2346,6 +2358,7 @@ impl Storage {
         let mut statement = self.connection.prepare(&format!(
             "SELECT publisher_id, event_id, policy_class FROM events e
              WHERE state = 'pending' AND delivery = 'unhanded' AND recipient = ?1
+               AND NOT {NEWER_SNAPSHOT}
                AND NOT EXISTS (SELECT 1 FROM delivery_scopes s
                    WHERE s.producer = e.publisher_id AND s.scope_key = e.delivery_scope_key
                      AND s.closed_ms IS NOT NULL AND s.action = 'retire_unhanded')
@@ -2753,7 +2766,7 @@ fn resolve_attempt_incidents(
 /// Confirmed owner lifecycle refusals and accepted resumes refund managed
 /// originals as well.
 /// Immutable attempt history and retirement fences remain. A replaced snapshot
-/// is superseded instead of retried.
+/// is superseded instead of retried when no historical effect is possible.
 fn return_unsent(
     tx: &Transaction<'_>,
     record: &AttemptRecord,
@@ -2763,9 +2776,10 @@ fn return_unsent(
     resumed: bool,
 ) -> Result<(), CoreError> {
     for member in &record.members {
-        let row: Option<(i64, String, Option<i64>, bool, bool)> = tx
+        let row: Option<(i64, bool, bool, bool)> = tx
             .query_row(
-                "SELECT e.attempts_made, e.scope_key, e.revision, EXISTS (
+                &format!(
+                    "SELECT e.attempts_made, {NEWER_SNAPSHOT}, EXISTS (
                  SELECT 1 FROM delivery_scopes s WHERE s.producer = e.publisher_id
                  AND s.scope_key = e.delivery_scope_key AND s.closed_ms IS NOT NULL
                  AND s.action = 'retire_unhanded'), EXISTS (
@@ -2774,24 +2788,17 @@ fn return_unsent(
                  FROM events e
              WHERE e.publisher_id = ?1 AND e.event_id = ?2 AND e.attempt_seq = ?3
                AND NOT EXISTS(SELECT 1 FROM managed_deliveries m WHERE m.publisher_id=e.publisher_id
-                 AND m.event_id=e.event_id AND m.outcome!='active')",
+                 AND m.event_id=e.event_id AND m.outcome!='active')"
+                ),
                 params![
                     member.publisher,
                     member.event_id,
                     to_sql(record.fence.attempt_seq)?
                 ],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let Some((attempts, scope, revision, retired, original)) = row else {
+        let Some((attempts, newer, retired, original)) = row else {
             continue;
         };
         if (original || resumed) && !retired {
@@ -2913,21 +2920,13 @@ fn return_unsent(
                 now_ms,
             )?;
         }
-        let newer: bool = match revision {
-            Some(revision) => tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM events WHERE scope_key = ?1 AND revision > ?2
-                                  AND state != 'superseded')",
-                params![scope, revision],
-                |row| row.get(0),
-            )?,
-            None => false,
-        };
         if newer {
             tx.execute(
-                "UPDATE events SET state = 'superseded', delivery = 'unhanded', attempt_seq = NULL
+                "UPDATE events SET delivery = 'unhanded', attempt_seq = NULL
                  WHERE publisher_id = ?1 AND event_id = ?2",
                 params![member.publisher, member.event_id],
             )?;
+            supersede_stale_snapshots(tx, Some(&record.fence.recipient))?;
         } else if !original && attempts >= MAX_AUTOMATIC_ATTEMPTS {
             tx.execute(
                 "UPDATE events SET delivery = 'refused', attempt_seq = NULL

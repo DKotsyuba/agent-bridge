@@ -591,6 +591,66 @@ fn operator_retention_shows_terminal_gc_without_recalling_native_effects() {
     restarted.join();
 }
 
+/// Only the new opt-in exposes repaired compacted custody across the IPC boundary.
+#[test]
+fn retention_exact_exposes_compacted_review_with_operator_grant() {
+    let dir = TempDir::new("peer-retention-review");
+    let configuration = config(&dir);
+    let running = started(configuration.clone());
+    let mut client = BridgeClient::connect(running.socket_path()).unwrap();
+    client.publish(RUN_TOKEN, &body("repaired")).unwrap();
+    running.shutdown();
+    running.join();
+
+    let fixture = rusqlite::Connection::open(&configuration.database).unwrap();
+    assert_eq!(
+        fixture
+            .execute(
+                "UPDATE events SET state='expired', envelope_json=x'', duplicate_risk=1
+                 WHERE event_id='repaired'",
+                [],
+            )
+            .unwrap(),
+        1
+    );
+    drop(fixture);
+
+    let running = started(configuration);
+    let mut client = BridgeClient::connect(running.socket_path()).unwrap();
+    assert!(
+        client
+            .retention(OPS_TOKEN, "agent-run", "repaired")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        client
+            .retention_terminal(OPS_TOKEN, "agent-run", "repaired")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        client
+            .retention_exact(RUN_TOKEN, "agent-run", "repaired")
+            .unwrap_err()
+            .class,
+        "forbidden"
+    );
+    let view = client
+        .retention_exact(OPS_TOKEN, "agent-run", "repaired")
+        .unwrap()
+        .unwrap();
+    assert!(view.payload_compacted);
+    assert_eq!(view.receipt.state, bridge_core::EventState::Pending);
+    assert_eq!(
+        view.delivery.unwrap().delivery,
+        bridge_core::recovery::DeliveryState::Review
+    );
+    assert_eq!(client.counts(OPS_TOKEN).unwrap().review, 1);
+    running.shutdown();
+    running.join();
+}
+
 /// Service framing uses the authenticated source tag for the display sender.
 #[test]
 fn framing_renders_trusted_issuer_provenance_only() {

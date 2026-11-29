@@ -17,7 +17,10 @@ use crate::dispatch::{
     AttemptState, EffectiveMode, OWNER_AWAITING_INPUT, OWNER_FINISHED, OWNER_NOT_IDLE, Outcome,
     apply_outcome, load_attempt, release_reservation,
 };
-use crate::storage::{Storage, bump_counter, corrupt, count, delivery, from_sql, to_sql};
+use crate::storage::{
+    NEWER_SNAPSHOT, Storage, bump_counter, compactable, corrupt, count, delivery, from_sql,
+    supersede_stale_snapshots, to_sql,
+};
 use crate::types::{
     CoreError, Kind, Metadata, Mode, NativeAddress, PublisherId, StreamId, validate_metadata,
 };
@@ -337,10 +340,20 @@ pub struct RetentionView {
 }
 
 impl RetentionView {
-    /// Projects safe retirement into the existing expiry and disposition wire values.
-    ///
-    /// The disposition keeps the retained payload ineligible for compaction under
-    /// the legacy decoder's custody and delivery consistency rules.
+    /// Whether the custody and payload facts pass the v0.10.0 decoder.
+    pub(crate) fn v0100_compatible(&self) -> bool {
+        let terminal_unhanded = matches!(
+            self.receipt.state,
+            crate::EventState::Superseded | crate::EventState::Expired
+        ) && self
+            .delivery
+            .as_ref()
+            .is_none_or(|view| view.delivery == DeliveryState::Unhanded);
+        (!self.payload_compacted || terminal_unhanded)
+            && self.gc_eligible == (terminal_unhanded && self.envelope_bytes > 0)
+    }
+
+    /// Projects safe retirement into the original expiry and disposition values.
     pub(crate) fn legacy(mut self) -> Self {
         if self.receipt.state == crate::EventState::UndeliverableRetired {
             self.receipt.state = self.receipt.state.legacy();
@@ -368,7 +381,8 @@ impl RetentionView {
 
     /// Rejects invalid ranges and contradictory decoded compaction/GC flags.
     ///
-    /// No flag can describe handed or pending work as compacted or GC-eligible.
+    /// A repaired historical row can already lack its payload. Such rows are
+    /// valid in review or after resolution and remain fenced from retry.
     pub fn validate(&self) -> Result<(), CoreError> {
         let mut numbers = vec![self.envelope_bytes];
         numbers.extend(self.expires_at_ms);
@@ -382,11 +396,20 @@ impl RetentionView {
             .delivery
             .as_ref()
             .is_none_or(|view| view.delivery == DeliveryState::Unhanded);
+        let repaired = self.delivery.as_ref().is_some_and(|view| {
+            matches!(
+                view.delivery,
+                DeliveryState::Review
+                    | DeliveryState::Disposed
+                    | DeliveryState::Accepted
+                    | DeliveryState::HookSubmitted
+            )
+        });
         if self.expires_at_ms == Some(0)
             || self.latest_watermark == Some(0)
             || self.payload_compacted != (self.envelope_bytes == 0)
-            || (self.payload_compacted && !(terminal && unhanded))
-            || self.gc_eligible != (terminal && unhanded && self.envelope_bytes > 0)
+            || (self.payload_compacted && !(repaired || terminal && unhanded))
+            || (self.gc_eligible && !(terminal && unhanded && self.envelope_bytes > 0))
         {
             return Err(CoreError::InvalidEnvelope(
                 "retention facts are inconsistent".into(),
@@ -871,10 +894,13 @@ impl Storage {
         Ok(())
     }
 
-    /// Lists visible recipient holds, oldest first (bounded by `limit`).
+    /// Lists visible recipient holds with pending work, oldest first (bounded
+    /// by `limit`).
     pub fn holds(&self, limit: usize) -> Result<Vec<HoldView>, CoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT recipient, reason, since_ms, updated_ms FROM recipient_holds
+            "SELECT recipient, reason, since_ms, updated_ms FROM recipient_holds h
+             WHERE EXISTS (SELECT 1 FROM events e WHERE e.recipient = h.recipient
+                 AND e.state = 'pending' AND e.delivery IN ('unhanded','reserved','held'))
              ORDER BY since_ms LIMIT ?1",
         )?;
         let rows: Vec<(String, String, i64, i64)> = statement
@@ -904,7 +930,7 @@ impl Storage {
     /// nine-field scope must match its stored lifetime and reads only its
     /// full-key `scoped_watermarks` row. No scope is guessed or truncated.
     /// No expiry, GC, delivery or incident mutation occurs.
-    /// Eligibility is only the existing terminal-unhanded nonempty guard;
+    /// Eligibility uses the same custody and possible-effect guards as GC;
     /// keep-newest may retain it and nothing here establishes native recall.
     /// Invalid identifiers, malformed retained scope or corrupt rows fail.
     pub fn retention(
@@ -921,11 +947,11 @@ impl Storage {
             return Ok(None);
         };
         let delivery = self.delivery_evidence(publisher, event_id)?;
-        let (expiry, bytes, policy, scope, lifetime): (Option<i64>, i64, String, String, String) = tx.query_row(
-            "SELECT expires_at_ms, length(envelope_json), policy_class, scope_key, delivery_scope_key
-             FROM events WHERE publisher_id = ?1 AND event_id = ?2",
+        let (expiry, bytes, policy, scope, lifetime, gc_eligible): (Option<i64>, i64, String, String, String, bool) = tx.query_row(
+            &format!("SELECT expires_at_ms, length(envelope_json), policy_class, scope_key, delivery_scope_key, {}
+             FROM events e WHERE publisher_id = ?1 AND event_id = ?2", compactable()),
             params![publisher, event_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )?;
         let latest_watermark = if policy == "latest" {
             let fields: Vec<_> = scope.split('\u{1f}').collect();
@@ -960,20 +986,13 @@ impl Storage {
             None
         };
         let envelope_bytes = from_sql(bytes)?;
-        let terminal = matches!(
-            receipt.state,
-            crate::storage::EventState::Superseded | crate::storage::EventState::Expired
-        );
-        let unhanded = delivery
-            .as_ref()
-            .is_none_or(|view| view.delivery == DeliveryState::Unhanded);
         let view = RetentionView {
             receipt,
             delivery,
             expires_at_ms: expiry.map(from_sql).transpose()?,
             envelope_bytes,
             payload_compacted: envelope_bytes == 0,
-            gc_eligible: terminal && unhanded && envelope_bytes > 0,
+            gc_eligible,
             latest_watermark,
         };
         view.validate()?;
@@ -1215,7 +1234,8 @@ impl Storage {
     ///
     /// Returns `None` when the event was never accepted. Reports distinct
     /// tiers, the newest attempt, the open incident, the visible hold,
-    /// bounded completion report and predecessor still awaited; none of it is a delivered flag. An old
+    /// bounded completion report and predecessor still awaited. Only pending
+    /// custody has a current hold or waits for a predecessor. A pending
     /// unhanded row in a retired lifetime reports a visible scope fence even
     /// when no recipient-wide hold exists; it cannot reenter dispatch.
     pub fn delivery_evidence(
@@ -1229,7 +1249,8 @@ impl Storage {
                 "SELECT delivery, attempts_made, recipient, predecessor, predecessor_waived,
                      EXISTS (SELECT 1 FROM delivery_scopes s
                          WHERE s.producer = e.publisher_id AND s.scope_key = e.delivery_scope_key
-                           AND s.closed_ms IS NOT NULL AND s.action = 'retire_unhanded'), urgent
+                           AND s.closed_ms IS NOT NULL AND s.action = 'retire_unhanded'),
+                     urgent, state = 'pending'
                  FROM events e WHERE publisher_id = ?1 AND event_id = ?2",
                 params![publisher, event_id],
                 |row| {
@@ -1241,11 +1262,13 @@ impl Storage {
                         row.get::<_, i64>(4)?,
                         row.get::<_, bool>(5)?,
                         row.get::<_, bool>(6)?,
+                        row.get::<_, bool>(7)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((state, attempts, recipient, predecessor, waived, retired, urgent)) = row else {
+        let Some((state, attempts, recipient, predecessor, waived, retired, urgent, pending)) = row
+        else {
             return Ok(None);
         };
         let state = DeliveryState::parse(&state)?;
@@ -1319,9 +1342,10 @@ impl Storage {
                 })
             })
             .transpose()?;
-        let hold_reason = if state == DeliveryState::Unhanded && retired {
+        let waiting = pending && state == DeliveryState::Unhanded;
+        let hold_reason = if waiting && retired {
             Some("delivery scope retired; automatic delivery and manual retry are fenced".into())
-        } else if state == DeliveryState::Unhanded {
+        } else if waiting {
             self.connection
                 .query_row(
                     "SELECT reason FROM recipient_holds WHERE recipient = ?1",
@@ -1333,7 +1357,7 @@ impl Storage {
             None
         };
         let blocked_by = match predecessor {
-            Some(predecessor) if state == DeliveryState::Unhanded && waived == 0 => {
+            Some(predecessor) if waiting && waived == 0 => {
                 let released: bool = self.connection.query_row(
                     "SELECT EXISTS (SELECT 1 FROM events
                                     WHERE publisher_id = ?1 AND event_id = ?2
@@ -1490,7 +1514,8 @@ impl Storage {
     /// operator, the note and `duplicate_risk` recorded permanently; the
     /// event returns to rotation with a fresh automatic budget, and its next
     /// attempt carries the duplicate-risk flag. This never replays by
-    /// itself. A `retire_unhanded` lifetime permanently fences retry; refusal
+    /// itself. A retired lifetime, newer snapshot, elapsed expiry, or absent
+    /// payload permanently fences retry. Refusal
     /// preserves incidents, evidence and audit history without mutation.
     pub fn authorize_manual_retry(
         &mut self,
@@ -1531,6 +1556,24 @@ impl Storage {
         if retired {
             return Err(CoreError::Fence(
                 "retired delivery scope cannot be retried".into(),
+            ));
+        }
+        let (stale, unavailable): (bool, bool) = tx.query_row(
+            &format!(
+                "SELECT {NEWER_SNAPSHOT}, length(envelope_json) = 0 OR COALESCE(expires_at_ms <= ?3, 0)
+                 FROM events e WHERE e.publisher_id = ?1 AND e.event_id = ?2"
+            ),
+            params![publisher, event_id, to_sql(now_ms)?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if stale {
+            return Err(CoreError::Fence(
+                "a newer snapshot was accepted in the same scope".into(),
+            ));
+        }
+        if unavailable {
+            return Err(CoreError::Fence(
+                "an expired or compacted event cannot be retried".into(),
             ));
         }
         let resolution = format!("manual retry authorized by {operator}: {note}");
@@ -1900,7 +1943,9 @@ impl Storage {
     /// Reconciles leases and rechecks, bounded per call.
     ///
     /// A `reserved` attempt past its lease never invoked and is reclaimed
-    /// (the events return to rotation). An `invoking` attempt past its
+    /// (current events return to rotation). Stale unhanded snapshots with
+    /// no possible effect are superseded, including ones released by older
+    /// builds. An `invoking` attempt past its
     /// hand-off deadline may have handed off: it becomes `outcome_unknown`
     /// with a retained incident and is never retried automatically. A held
     /// or unreceipted attempt past its recheck deadline becomes an overdue
@@ -1929,6 +1974,7 @@ impl Storage {
                 now_ms,
             )?;
         }
+        supersede_stale_snapshots(&tx, None)?;
         let invoking: Vec<i64> = tx
             .prepare(
                 "SELECT attempt_seq FROM attempts
@@ -2064,8 +2110,8 @@ impl Storage {
         Ok(changed)
     }
 
-    /// Runs one bounded reconciliation pass: expiry of unhanded events,
-    /// lease and recheck handling, and escalation of long recipient holds,
+    /// Runs one reconciliation pass: expiry and supersession of unhanded
+    /// events, lease and recheck handling, and escalation of long recipient holds,
     /// missing predecessors and expired predecessors to incidents.
     pub fn run_maintenance(&mut self, now_ms: u64) -> Result<MaintenanceReport, CoreError> {
         let mut expired_events = self.expire_due(now_ms)?;
@@ -2264,6 +2310,8 @@ impl Storage {
     }
 
     /// Counts events in `state` for diagnostics and protected operator totals.
+    /// Outstanding delivery states count only pending custody. Terminal
+    /// delivery outcomes retain their own counts.
     pub fn count_delivery(&self, state: DeliveryState) -> Result<u64, CoreError> {
         let text = match state {
             DeliveryState::Unhanded => delivery::UNHANDED,
@@ -2276,11 +2324,17 @@ impl Storage {
             DeliveryState::Refused => delivery::REFUSED,
             DeliveryState::Disposed => delivery::DISPOSED,
         };
-        count(
-            &self.connection,
-            "SELECT COUNT(*) FROM events WHERE delivery = ?1",
-            params![text],
-        )
+        let sql = match state {
+            DeliveryState::Unhanded
+            | DeliveryState::Reserved
+            | DeliveryState::Invoking
+            | DeliveryState::Held
+            | DeliveryState::Review => {
+                "SELECT COUNT(*) FROM events WHERE state = 'pending' AND delivery = ?1"
+            }
+            _ => "SELECT COUNT(*) FROM events WHERE delivery = ?1",
+        };
+        count(&self.connection, sql, params![text])
     }
 }
 

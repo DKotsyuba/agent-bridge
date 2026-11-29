@@ -7,8 +7,8 @@
 //! maintenance and supersession of older pending snapshots — then commit,
 //! and only then acknowledgement. A commit is durable custody, not delivery:
 //! the custody disposition (`pending`, `superseded`, `expired`) is separate
-//! from the per-event delivery state (`delivery`), which only the dispatch
-//! module changes.
+//! from the per-event delivery state (`delivery`), which tracks attempts and
+//! unresolved effects.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -22,6 +22,38 @@ use crate::schema;
 use crate::types::{
     CoreError, Envelope, EnvelopeHash, EventId, MAX_SQLITE_INT, Policy, PublisherId,
 };
+use crate::universal::POSSIBLE_EFFECT;
+
+/// The event aliased as `e` is eligible for payload compaction before the
+/// keep-newest cutoff is applied.
+pub(crate) fn compactable() -> String {
+    format!(
+        "e.state IN ('superseded','expired') AND e.delivery = 'unhanded'
+         AND length(e.envelope_json) > 0 AND NOT {POSSIBLE_EFFECT}
+         AND NOT EXISTS (SELECT 1 FROM managed_deliveries m
+             WHERE m.publisher_id = e.publisher_id AND m.event_id = e.event_id)"
+    )
+}
+
+/// Replaces the disposition of eligible unhanded snapshots after the caller
+/// supplies the exact scope and revision predicate.
+fn supersede_unhanded(
+    tx: &Connection,
+    stale: &str,
+    params: impl rusqlite::Params,
+) -> Result<(), CoreError> {
+    tx.execute(
+        &format!(
+            "UPDATE events AS e
+             SET state = CASE WHEN {POSSIBLE_EFFECT} THEN 'pending' ELSE 'superseded' END,
+                 delivery = CASE WHEN {POSSIBLE_EFFECT} THEN 'review' ELSE 'unhanded' END
+             WHERE e.state = 'pending' AND e.delivery = 'unhanded' AND e.attempt_seq IS NULL
+               AND e.policy_class = 'latest' AND {stale}"
+        ),
+        params,
+    )?;
+    Ok(())
+}
 
 /// How long a statement waits for another connection's write lock before
 /// the call fails with a retryable [`CoreError::Busy`].
@@ -590,12 +622,25 @@ impl Storage {
         self.limits
     }
 
-    /// Creates, migrates or fences the schema in one immediate transaction.
+    /// Creates, migrates or fences the schema and repairs legacy custody in
+    /// one immediate transaction.
     fn init_schema(mut self) -> Result<Self, CoreError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         schema::ensure(&tx)?;
+        // The dispatch index bounds this repair to terminal custody in
+        // unresolved delivery states. An older binary can add rows after a
+        // rollback, so each open checks the current store.
+        tx.execute(
+            &format!(
+                "UPDATE events AS e SET state = 'pending', delivery = 'review'
+                 WHERE state IN ('superseded','expired')
+                   AND delivery IN ('unhanded','reserved','invoking','held','review','refused')
+                   AND {POSSIBLE_EFFECT}"
+            ),
+            [],
+        )?;
         tx.commit()?;
         Ok(self)
     }
@@ -700,7 +745,8 @@ impl Storage {
     ///   an older revision than the scope's watermark is admitted as
     ///   `superseded` (explicit disposition, dedup entry retained,
     ///   watermark unchanged); a newer revision supersedes the scope's
-    ///   older pending, never-reserved snapshots;
+    ///   older pending snapshots that are unreserved and have no possible
+    ///   hand-off;
     /// - a `predecessor` metadata value names an event of the same publisher
     ///   that this event must wait for; the predecessor may arrive later (the
     ///   dependent is accepted and held, never released by time), but a
@@ -757,23 +803,35 @@ impl Storage {
     /// Expiry applies only to events still known-unhanded: a pending,
     /// unreserved event past its absolute expiry becomes `expired`, an
     /// explicit disposition — never a claim that a possible native effect
-    /// was recalled. Reserved, invoking, held and uncertain events are never
-    /// touched here. Managed delivery commits expiry and its report together,
+    /// was recalled. A due unhanded retry with a possible prior effect goes
+    /// back to review. Managed delivery commits expiry and its report together,
     /// retaining the original payload.
     /// `now_ms` above the SQLite-safe bound is refused.
     pub fn expire_due(&self, now_ms: u64) -> Result<usize, CoreError> {
-        let changed = self.connection.execute(
+        let now = to_sql(now_ms)?;
+        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        tx.execute(
+            &format!(
+                "UPDATE events AS e SET delivery = 'review'
+                 WHERE state = 'pending' AND delivery = 'unhanded' AND attempt_seq IS NULL
+                   AND expires_at_ms <= ?1 AND {POSSIBLE_EFFECT}
+                   AND NOT EXISTS (SELECT 1 FROM managed_deliveries m
+                       WHERE m.publisher_id = e.publisher_id AND m.event_id = e.event_id)"
+            ),
+            [now],
+        )?;
+        let changed = tx.execute(
             &format!(
                 "UPDATE events AS e SET state = 'expired'
-                 WHERE state = 'pending' AND delivery = 'unhanded'
+                 WHERE state = 'pending' AND delivery = 'unhanded' AND attempt_seq IS NULL
                    AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?1
                    AND NOT EXISTS (SELECT 1 FROM managed_deliveries m
                        WHERE m.publisher_id=e.publisher_id AND m.event_id=e.event_id)
-                   AND NOT {}",
-                crate::universal::POSSIBLE_EFFECT
+                   AND NOT {POSSIBLE_EFFECT}"
             ),
-            params![to_sql(now_ms)?],
+            [now],
         )?;
+        tx.commit()?;
         Ok(changed)
     }
 
@@ -790,11 +848,9 @@ impl Storage {
     pub fn compact_payloads(&mut self, keep_newest: usize) -> Result<usize, CoreError> {
         let tx = self.begin()?;
         let compacted = tx.execute(
-            "UPDATE events SET envelope_json = x''
-             WHERE state IN ('superseded','expired') AND length(envelope_json) > 0
-               AND delivery = 'unhanded'
-               AND NOT EXISTS(SELECT 1 FROM managed_deliveries m
-                   WHERE m.publisher_id=events.publisher_id AND m.event_id=events.event_id)
+            &format!(
+                "UPDATE events AS e SET envelope_json = x''
+             WHERE {}
                AND acceptance_seq < COALESCE((
                  SELECT MIN(s.acceptance_seq) FROM (
                    SELECT acceptance_seq FROM events e
@@ -802,6 +858,8 @@ impl Storage {
                    ORDER BY e.acceptance_seq DESC LIMIT ?1
                  ) s
                ), 9223372036854775807)",
+                compactable()
+            ),
             params![to_sql(keep_newest as u64)?],
         )?;
         tx.commit()?;
@@ -971,12 +1029,11 @@ pub(crate) fn publish_in(
                 )?;
         }
         if state == EventState::Pending {
-            // Only never-handed-off older snapshots are replaced; an
-            // attempt already reserved or beyond keeps its manifest.
-            tx.execute(
-                "UPDATE events SET state = 'superseded'
-                     WHERE scope_key = ?1 AND state = 'pending' AND delivery = 'unhanded'
-                       AND revision < ?2",
+            // Reservations keep their manifest until released. An audited
+            // retry may be unhanded while still carrying a possible effect.
+            supersede_unhanded(
+                tx,
+                "e.scope_key = ?1 AND e.scope_key != '' AND e.revision < ?2",
                 params![scope, revision],
             )?;
         }
@@ -993,6 +1050,31 @@ pub(crate) fn publish_in(
             replayed: false,
         },
     })
+}
+
+/// Tests whether a newer snapshot was durably admitted in the same full scope.
+/// Retention keeps every admitted revision, including after payload compaction.
+/// The outer event is aliased as `e`.
+pub(crate) const NEWER_SNAPSHOT: &str = "(e.policy_class = 'latest' AND EXISTS (
+    SELECT 1 FROM events newer WHERE newer.scope_key = e.scope_key AND newer.scope_key != ''
+        AND newer.policy_class = 'latest' AND newer.revision > e.revision))";
+
+/// Supersedes stale unowned snapshots with no possible effect and returns
+/// stale unhanded retries with possible effects to review. A recipient filter
+/// limits dispatch to its own backlog. Recovery checks all pending work.
+pub(crate) fn supersede_stale_snapshots(
+    tx: &Connection,
+    recipient: Option<&str>,
+) -> Result<(), CoreError> {
+    if let Some(recipient) = recipient {
+        supersede_unhanded(
+            tx,
+            &format!("{NEWER_SNAPSHOT} AND e.recipient = ?1"),
+            [recipient],
+        )
+    } else {
+        supersede_unhanded(tx, NEWER_SNAPSHOT, [])
+    }
 }
 
 /// Whether making `predecessor` the predecessor of `event_id` would close a
