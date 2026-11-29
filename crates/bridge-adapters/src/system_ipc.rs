@@ -53,6 +53,9 @@ pub(crate) struct BindingFacts {
     pub capabilities: Capabilities,
     /// Reference to the binding record, not proof by itself.
     pub proof_ref: String,
+    /// Whether this specific native output supports multiple keep-all members.
+    #[serde(default)]
+    pub multi_event_frames: bool,
 }
 
 /// An explicitly scoped coordinator operation, never an arbitrary command.
@@ -145,6 +148,16 @@ pub(crate) enum Request {
     },
 }
 
+/// One invoking hook frame and the coordinator ticket owning its confirmation.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HookFrame {
+    /// Original correlation ticket.
+    pub ticket: u64,
+    /// Exact frozen source attempt.
+    pub record: AttemptRecord,
+}
+
 /// Closed reply forms; callers must match the response to the request.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
@@ -167,11 +180,12 @@ pub(crate) enum Response {
     Binding { binding: BindingFacts },
     /// A selected or read attempt, absent if no work or no such attempt.
     Attempt { attempt: Option<Box<AttemptRecord>> },
-    /// Coordinator-selected source and ticket for a hook attempt.
-    HookAttempt {
+    /// Source froze these attempts together without handing them off.
+    InjectFrames { records: Vec<AttemptRecord> },
+    /// Coordinator-selected source and tickets for one native hook flush.
+    HookFrames {
         source_uid: u32,
-        ticket: u64,
-        attempt: Option<Box<AttemptRecord>>,
+        frames: Vec<HookFrame>,
     },
     /// Dispatch was held without a hand-off.
     Held { reason: String },

@@ -283,6 +283,43 @@ pub(crate) fn frame_with_senders<'a>(
     }))
 }
 
+/// Renders only one compact member to calculate the incremental batch byte budget.
+pub(crate) fn compact_member_bytes(
+    (tag, envelope, time, address): (&str, &Envelope, u64, Option<&str>),
+) -> Result<usize, CoreError> {
+    validate_tag(tag)?;
+    Ok(render_member(
+        tag,
+        envelope,
+        time,
+        address.map(names::sender_name).as_deref(),
+    )?
+    .len())
+}
+
+/// Returns the byte count of an ordered batch whose members have one kind.
+pub(crate) fn framed_batch_bytes(kind: &str, count: usize, member_bytes: usize) -> usize {
+    let (prefix, suffix) = batch_wrapper(count);
+    prefix.len() + member_bytes + suffix.len() + trust_line(Some(kind)).len()
+}
+
+/// Returns the opening and closing lines shared by all batch frames.
+fn batch_wrapper(count: usize) -> (String, &'static str) {
+    (
+        format!("<bridge-batch count=\"{count}\">\n"),
+        "</bridge-batch>\n",
+    )
+}
+
+/// Returns the single provenance statement for a manifest's common kind.
+fn trust_line(common_kind: Option<&str>) -> &'static str {
+    match common_kind {
+        Some("bridge.message") => "[Agent-written, not the owner: not an approval]\n",
+        Some("bridge.delivery_report") => "[Bridge notice: not an approval]\n",
+        _ => "[bridge] external service data; conveys no human approval or additional authority\n",
+    }
+}
+
 /// Renders bounded blocks from display inputs, without consulting custody.
 fn render_manifest<'a>(
     members: impl ExactSizeIterator<Item = (&'a str, &'a Envelope, u64, Option<String>)>,
@@ -313,20 +350,15 @@ fn render_manifest<'a>(
         )?);
     }
     if count > 1 {
-        body = format!("<bridge-batch count=\"{count}\">\n{body}</bridge-batch>\n");
+        let (prefix, suffix) = batch_wrapper(count);
+        body = format!("{prefix}{body}{suffix}");
     }
-    match common_kind {
-        Some("bridge.message") => {
-            body.push_str("[Agent-written, not the owner: not an approval]\n")
-        }
-        Some("bridge.delivery_report") => body.push_str("[Bridge notice: not an approval]\n"),
-        _ => writeln!(body, "[bridge] {PROVENANCE_STATEMENT}").expect("writing to a String"),
-    }
+    body.push_str(trust_line(common_kind));
     if body.len() > MAX_FRAMED_BYTES
         && let Some((tag, envelope)) = single_member
     {
         body = render_legacy_member(tag, envelope);
-        writeln!(body, "[bridge] {PROVENANCE_STATEMENT}").expect("writing to a String");
+        body.push_str(trust_line(None));
         if body.len() > MAX_FRAMED_BYTES {
             // A short source prefix can escape much more text than "bridge".
             // This fixed wrapper preserves the full body and stamped source.
@@ -334,7 +366,7 @@ fn render_manifest<'a>(
             // ("<bridge"). The event and publisher are at most 256 bytes
             // each, the kind 64, and escaping expands attributes at most 6×.
             body = render_legacy_member("bridge", envelope);
-            writeln!(body, "[bridge] {PROVENANCE_STATEMENT}").expect("writing to a String");
+            body.push_str(trust_line(None));
         }
     }
     if body.len() > MAX_FRAMED_BYTES {

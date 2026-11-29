@@ -10,7 +10,7 @@
 //! evidence that settles the uncertainty without another send. Nothing in
 //! this module re-sends anything by itself.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::dispatch::{
@@ -337,6 +337,35 @@ pub struct RetentionView {
 }
 
 impl RetentionView {
+    /// Projects safe retirement into the existing expiry and disposition wire values.
+    ///
+    /// The disposition keeps the retained payload ineligible for compaction under
+    /// the legacy decoder's custody and delivery consistency rules.
+    pub(crate) fn legacy(mut self) -> Self {
+        if self.receipt.state == crate::EventState::UndeliverableRetired {
+            self.receipt.state = self.receipt.state.legacy();
+            let view = self.delivery.get_or_insert_with(|| DeliveryEvidence {
+                attempt_state: "none".into(),
+                effective_mode: "none".into(),
+                note: None,
+                urgent: false,
+                urgent_fallback: false,
+                delivery: DeliveryState::Disposed,
+                attempts_made: 0,
+                attempt: None,
+                tiers: Vec::new(),
+                incident: None,
+                hold_reason: None,
+                blocked_by: None,
+                report: None,
+            });
+            view.delivery = DeliveryState::Disposed;
+            view.hold_reason = None;
+            view.blocked_by = None;
+        }
+        self
+    }
+
     /// Rejects invalid ranges and contradictory decoded compaction/GC flags.
     ///
     /// No flag can describe handed or pending work as compacted or GC-eligible.
@@ -634,7 +663,7 @@ pub struct HoldView {
 /// What one maintenance pass changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MaintenanceReport {
-    /// Pending events marked expired.
+    /// Unmanaged pending events marked expired by the expiry sweep.
     pub expired_events: usize,
     /// Uninvoked reservations returned to rotation.
     pub reclaimed_reservations: usize,
@@ -643,7 +672,7 @@ pub struct MaintenanceReport {
     /// Held or unreceipted attempts that became overdue incidents.
     pub overdue_rechecks: usize,
     /// New incidents raised for long recipient holds, predecessors that
-    /// never arrived and dependents blocked behind an expired predecessor.
+    /// never arrived and dependents released by an expired predecessor.
     pub escalated_holds: usize,
 }
 
@@ -1169,6 +1198,9 @@ impl Storage {
             "SELECT event_id FROM events
              WHERE publisher_id = ?1 AND predecessor = ?2 AND state = 'pending'
                AND delivery = 'unhanded' AND predecessor_waived = 0
+               AND NOT EXISTS (SELECT 1 FROM events p WHERE p.publisher_id=?1 AND p.event_id=?2
+                   AND (p.state IN ('superseded','expired','undeliverable_retired')
+                       OR p.delivery IN ('accepted','hook_submitted','disposed')))
              ORDER BY acceptance_seq LIMIT ?3",
         )?;
         let rows = statement
@@ -1305,7 +1337,7 @@ impl Storage {
                 let released: bool = self.connection.query_row(
                     "SELECT EXISTS (SELECT 1 FROM events
                                     WHERE publisher_id = ?1 AND event_id = ?2
-                                      AND (state = 'superseded'
+                                      AND (state IN ('superseded','expired','undeliverable_retired')
                                            OR delivery IN ('accepted','hook_submitted','disposed')))",
                     params![publisher, predecessor],
                     |row| row.get(0),
@@ -1348,23 +1380,13 @@ impl Storage {
         }))
     }
 
-    /// Records late positive evidence for an attempt.
+    /// Records positive evidence naming one member of a frozen attempt.
     ///
-    /// Evidence is appended to the event's log even when attempt ownership
-    /// has changed. If the attempt still owns the event and is invoking,
-    /// held, written without receipt or an unknown outcome, the evidence
-    /// settles it at its declared tier without another send: native
-    /// acceptance, context observation and application processing mark the
-    /// event accepted, hook emission marks it hook-submitted, and
-    /// known-unsent settles each still-owned member: ordinary lifetimes use
-    /// the bounded retry policy, while `retire_unhanded` lifetimes retain any
-    /// historical possible effect in review with an incident or dispose only
-    /// proved zero-effect work; retired members never return to rotation.
-    /// Evidence applies to the whole frozen manifest, including members now
-    /// disposed or owned by a newer attempt, whose state/incidents stay unchanged.
-    /// `detail` must name
-    /// the observed fact. Tiers other than these are produced only by
-    /// [`Storage::record_outcome`].
+    /// The named event keeps this evidence even after its attempt ownership
+    /// changes. When its original attempt still owns it, the declared tier can
+    /// settle that event without another send. Known-unsent follows the existing
+    /// retry and retirement policy for that event. Use [`Storage::record_outcome`]
+    /// for verified evidence about the whole manifest.
     pub fn record_evidence(
         &mut self,
         publisher: &str,
@@ -1445,7 +1467,13 @@ impl Storage {
             );
         let effect = match outcome {
             Some(outcome) if settles => {
-                apply_outcome(&tx, &record, outcome, now_ms)?;
+                if record.members.len() == 1 {
+                    apply_outcome(&tx, &record, outcome, now_ms)?;
+                } else {
+                    crate::dispatch::settle_member_evidence(
+                        &tx, record, publisher, event_id, tier, now_ms,
+                    )?;
+                }
                 EvidenceEffect::Applied(event_state(&tx, publisher, event_id)?.0)
             }
             _ => EvidenceEffect::Recorded,
@@ -1992,14 +2020,61 @@ impl Storage {
         Ok((reserved.len(), invoking.len(), rechecks.len()))
     }
 
+    /// Previews the operator's exact retirement targets without opening a writer.
+    ///
+    /// Supports the previous schema so operators can preview before an upgrade.
+    /// The report contains only a count. Unknown database versions are refused.
+    pub fn preview_retired_backlog(
+        database: &std::path::Path,
+        recipients: &[NativeAddress],
+    ) -> Result<usize, CoreError> {
+        let connection =
+            Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if !matches!(
+            crate::schema::stored_version(&connection)?,
+            Some(10 | crate::schema::SCHEMA_VERSION)
+        ) {
+            return Err(CoreError::Fence(
+                "retirement preview requires the current or previous schema".into(),
+            ));
+        }
+        let mut count = 0;
+        for recipient in recipients.iter().collect::<std::collections::HashSet<_>>() {
+            count += retired_candidates(&connection, recipient)?.len();
+        }
+        Ok(count)
+    }
+
+    /// Disposes positively unhanded events for exact, operator-confirmed retired addresses.
+    ///
+    /// The offline service entry point holds the startup lock and opens an
+    /// exclusive SQLite connection before calling this. Possible handoffs
+    /// remain untouched. Duplicate addresses have no effect.
+    pub(crate) fn apply_retired_backlog(
+        &mut self,
+        recipients: &[NativeAddress],
+        now_ms: u64,
+    ) -> Result<usize, CoreError> {
+        let tx = self.begin()?;
+        let mut changed = 0;
+        for recipient in recipients {
+            changed += retire_recipient_in(&tx, recipient, now_ms, "operator")?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Runs one bounded reconciliation pass: expiry of unhanded events,
     /// lease and recheck handling, and escalation of long recipient holds,
     /// missing predecessors and expired predecessors to incidents.
     pub fn run_maintenance(&mut self, now_ms: u64) -> Result<MaintenanceReport, CoreError> {
+        let mut expired_events = self.expire_due(now_ms)?;
         self.maintain_managed(now_ms)?;
-        let expired_events = self.expire_due(now_ms)?;
         let (reclaimed_reservations, unknown_handoffs, overdue_rechecks) =
             self.expire_attempt_leases(now_ms)?;
+        if reclaimed_reservations > 0 {
+            expired_events += self.expire_due(now_ms)?;
+        }
         self.maintain_managed(now_ms)?;
         let escalated_holds = self.escalate_holds(now_ms)?;
         Ok(MaintenanceReport {
@@ -2015,11 +2090,9 @@ impl Storage {
     /// recipient's oldest waiting event and resolves stale ones.
     ///
     /// Also raises `predecessor_missing` for a dependent whose predecessor
-    /// was never accepted (after the hold threshold) and
-    /// `predecessor_expired` for one whose predecessor expired before
-    /// delivery (at once; expiry is final). Neither releases the dependent;
-    /// both close when the dependent is waived, disposed or no longer
-    /// waiting, and `predecessor_expired` also closes (and is not raised
+    /// was never accepted (after the hold threshold) and retains
+    /// `predecessor_expired` for dependents released by expiry. Incidents
+    /// close when the dependent is waived, disposed or no longer waiting, and `predecessor_expired` also closes (and is not raised
     /// again) once the predecessor reaches a state that satisfies the dispatch
     /// dependency rule (accepted, hook-submitted or disposed),
     /// with a neutral resolution text that claims no particular decision.
@@ -2085,21 +2158,17 @@ impl Storage {
                 escalated += 1;
             }
         }
-        // A predecessor that expired before delivery can never produce the
-        // evidence its dependent waits for; the dependent keeps its order
-        // and becomes an explicit incident until an audited waiver or
-        // disposition.
+        // Retain a diagnostic for the automatically released expired predecessor.
         let expired: Vec<(String, String, String)> = tx
             .prepare(
                 "SELECT e.publisher_id, e.event_id, e.predecessor FROM events e
                  JOIN events p ON p.publisher_id = e.publisher_id AND p.event_id = e.predecessor
                  WHERE e.state = 'pending' AND e.delivery = 'unhanded'
                    AND e.predecessor_waived = 0 AND p.state = 'expired'
-                   AND p.delivery NOT IN ('accepted', 'hook_submitted', 'disposed')
                    AND NOT EXISTS (SELECT 1 FROM incidents i
                                    WHERE i.publisher_id = e.publisher_id
                                      AND i.event_id = e.event_id
-                                     AND i.kind = 'predecessor_expired' AND i.state = 'open')
+                                     AND i.kind = 'predecessor_expired')
                  ORDER BY e.acceptance_seq LIMIT ?1",
             )?
             .query_map(params![MAINTENANCE_BATCH], |row| {
@@ -2114,7 +2183,7 @@ impl Storage {
                 None,
                 "predecessor_expired",
                 &format!(
-                    "predecessor {predecessor} expired before delivery; an audited waiver or disposition is required"
+                    "predecessor {predecessor} expired before delivery; the dependency was released"
                 ),
                 now_ms,
             )? {
@@ -2257,6 +2326,133 @@ pub fn public_native_hold_reason(reason: &str) -> Option<&'static str> {
         }
         _ => return None,
     })
+}
+
+/// Records the expiry that released a selected dependent before it leaves rotation.
+pub(crate) fn note_expired_predecessor(
+    tx: &Connection,
+    publisher: &str,
+    event: &str,
+    now_ms: u64,
+) -> Result<(), CoreError> {
+    let predecessor: Option<String> = tx
+        .query_row(
+            "SELECT e.predecessor FROM events e JOIN events p
+          ON p.publisher_id=e.publisher_id AND p.event_id=e.predecessor
+         WHERE e.publisher_id=?1 AND e.event_id=?2 AND e.predecessor_waived=0 AND p.state='expired'
+           AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.publisher_id=e.publisher_id
+               AND i.event_id=e.event_id AND i.kind='predecessor_expired')",
+            params![publisher, event],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(predecessor) = predecessor {
+        open_incident_in(
+            tx,
+            publisher,
+            event,
+            None,
+            "predecessor_expired",
+            &format!(
+                "predecessor {predecessor} expired before delivery; the dependency was released"
+            ),
+            now_ms,
+        )?;
+    }
+    Ok(())
+}
+
+/// Selects exact pending members with no current or historical possible effect.
+fn retired_candidates(
+    connection: &Connection,
+    recipient: &NativeAddress,
+) -> Result<Vec<(String, String, Option<i64>)>, CoreError> {
+    recipient.validate()?;
+    Ok(connection
+        .prepare(&format!(
+            "SELECT e.publisher_id,e.event_id,e.attempt_seq FROM events e
+             WHERE e.recipient=?1 AND e.state='pending'
+               AND e.delivery IN ('unhanded','reserved') AND NOT {possible}
+               AND (e.attempt_seq IS NULL OR (
+                   EXISTS (SELECT 1 FROM attempts a
+                       WHERE a.attempt_seq=e.attempt_seq AND a.state='reserved')
+                   AND NOT EXISTS (SELECT 1 FROM events e2
+                       WHERE e2.attempt_seq=e.attempt_seq AND e2.delivery='reserved'
+                         AND EXISTS (
+                             SELECT 1 FROM events e
+                             WHERE e.publisher_id=e2.publisher_id AND e.event_id=e2.event_id
+                               AND {possible}))))
+             ORDER BY e.acceptance_seq",
+            possible = crate::universal::POSSIBLE_EFFECT
+        ))?
+        .query_map(params![recipient.to_canonical_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Closes uninvoked reservations and records retirement under the same writer lock.
+fn retire_recipient_in(
+    tx: &Transaction<'_>,
+    recipient: &NativeAddress,
+    now_ms: u64,
+    actor: &str,
+) -> Result<usize, CoreError> {
+    let rows = retired_candidates(tx, recipient)?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let now = to_sql(now_ms)?;
+    let mut released = std::collections::HashSet::new();
+    for (publisher, event, attempt) in &rows {
+        if let Some(seq) = attempt
+            && released.insert(*seq)
+        {
+            release_reservation(
+                tx,
+                from_sql(*seq)?,
+                "recipient session retired before invoking",
+                now_ms,
+            )?;
+        }
+        if tx.execute(
+            "UPDATE events SET state='undeliverable_retired'
+             WHERE publisher_id=?1 AND event_id=?2 AND state='pending' AND delivery='unhanded'",
+            params![publisher, event],
+        )? != 1
+        {
+            return Err(corrupt(
+                "retirement candidate changed inside its transaction".into(),
+            ));
+        }
+        tx.execute(
+            "UPDATE incidents SET state='resolved',resolved_ms=?1,updated_ms=?1,
+                 resolution='recipient session retired before native handoff'
+             WHERE publisher_id=?2 AND event_id=?3 AND state='open'",
+            params![now, publisher, event],
+        )?;
+        audit(
+            tx,
+            now_ms,
+            actor,
+            "retire_recipient_backlog",
+            publisher,
+            event,
+            "recipient session retired before native handoff",
+        )?;
+    }
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events
+         WHERE recipient=?1 AND state='pending' AND delivery IN ('unhanded','reserved'))",
+        params![recipient.to_canonical_string()],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute(
+            "DELETE FROM recipient_holds WHERE recipient=?1",
+            params![recipient.to_canonical_string()],
+        )?;
+    }
+    Ok(rows.len())
 }
 
 /// Resolves open `recipient_held` incidents of a recipient whose hold

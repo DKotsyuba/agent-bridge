@@ -126,6 +126,7 @@ fn facts(attestation: &Attestation) -> BindingFacts {
         lifecycle: attestation.lifecycle(),
         capabilities: attestation.capabilities(),
         proof_ref: attestation.proof_ref().to_owned(),
+        multi_event_frames: attestation.multi_event_frames(),
     }
 }
 
@@ -139,15 +140,25 @@ fn verified(binding: BindingFacts) -> Result<Attestation, &'static str> {
         binding.capabilities,
         binding.proof_ref,
     )
+    .map(|attestation| attestation.with_multi_event_frames(binding.multi_event_frames))
     .map_err(|_| "invalid binding")
 }
 
-/// Checks that the transmitted manifest is the exact bounded frozen content.
+/// Checks the frozen bytes and that the bounded member list contains distinct identities.
 fn valid_manifest(attempt: &AttemptRecord) -> bool {
-    !attempt.members.is_empty()
-        && attempt.members.len() <= 32
+    let count = attempt.members.len();
+    // Every compact block contains more than 32 bytes of tags and attributes.
+    count != 0
+        && (count == 1 || count <= attempt.manifest.len() / 32)
         && attempt.manifest.len() <= bridge_core::framing::MAX_FRAMED_BYTES
         && crate::server::sha256_hex(attempt.manifest.as_bytes()) == attempt.fence.manifest_hash
+        && attempt
+            .members
+            .iter()
+            .map(|m| (&m.publisher, &m.event_id))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == count
 }
 
 /// Only the relay socket is needed from the account-private interfaces file.
@@ -232,7 +243,7 @@ impl DeliverySink for RemoteDelivery {
         }
     }
 
-    /// Requests an invoking attempt for this exact verified hook target.
+    /// Requests invoking frames for this exact verified hook target.
     fn drain_hook(
         &self,
         attestation: &Attestation,
@@ -247,32 +258,33 @@ impl DeliverySink for RemoteDelivery {
             },
             Duration::from_secs(3),
         ) {
-            Ok(Response::HookAttempt {
-                source_uid,
-                ticket,
-                attempt: Some(record),
-            }) if ticket != 0
-                && record.state == AttemptState::Invoking
-                && record.effective_mode == EffectiveMode::Inject
-                && valid_manifest(&record)
-                && record.fence.recipient == attestation.address().to_canonical_string()
-                && record.fence.endpoint_epoch == attestation.endpoint_epoch()
-                && record.actor == attestation.actor_id()
-                && record.proof_ref == attestation.proof_ref()
-                && record.deadline_ms > current_unix_millis() =>
+            Ok(Response::HookFrames { source_uid, frames })
+                if frames.iter().all(|frame| {
+                    let record = &frame.record;
+                    frame.ticket != 0
+                        && record.state == AttemptState::Invoking
+                        && record.effective_mode == EffectiveMode::Inject
+                        && valid_manifest(record)
+                        && record.fence.recipient == attestation.address().to_canonical_string()
+                        && record.fence.endpoint_epoch == attestation.endpoint_epoch()
+                        && record.actor == attestation.actor_id()
+                        && record.proof_ref == attestation.proof_ref()
+                }) =>
             {
-                Ok(HookSelection::Attempt {
-                    delivery: DeliveryRef {
-                        source_uid: Some(source_uid),
-                        ticket,
-                        fence: record.fence.clone(),
-                    },
-                    record,
-                })
+                Ok(HookSelection::Frames(
+                    frames
+                        .into_iter()
+                        .map(|frame| {
+                            let delivery = DeliveryRef {
+                                source_uid: Some(source_uid),
+                                ticket: frame.ticket,
+                                fence: frame.record.fence.clone(),
+                            };
+                            (delivery, frame.record)
+                        })
+                        .collect(),
+                ))
             }
-            Ok(Response::HookAttempt { attempt: None, .. })
-            | Ok(Response::Attempt { attempt: None })
-            | Ok(Response::Held { .. }) => Ok(HookSelection::Idle),
             _ => {
                 self.link.close();
                 Err("hook selection failed".into())
@@ -655,8 +667,8 @@ impl Worker {
                 lease_ms,
                 handoff_ms,
             } => match verified(binding) {
-                Ok(attestation) => selection(self.running.with_storage(|storage| {
-                    storage.drain_hook(
+                Ok(attestation) => match self.running.with_storage(|storage| {
+                    storage.drain_hook_frames(
                         &attestation,
                         now_ms,
                         &DispatchTiming {
@@ -665,7 +677,10 @@ impl Worker {
                         },
                         tool_boundary,
                     )
-                })),
+                }) {
+                    Ok(records) => Response::InjectFrames { records },
+                    Err(_) => Response::Failed {},
+                },
                 Err(_) => Response::Failed {},
             },
             Request::MarkInvoking {

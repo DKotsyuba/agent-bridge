@@ -29,7 +29,8 @@ use crate::types::{CoreError, Envelope};
 /// Version 8 adds the separate, per-effect managed owner v2 custody ledger.
 /// Version 9 removes message bytes from managed-owner custody rows.
 /// Version 10 adds per-event urgency, defaulting historical events to normal.
-pub const SCHEMA_VERSION: u32 = 10;
+/// Version 11 adds the terminal recipient-retirement custody disposition.
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// Backfills each migrated `latest` event's lineage key.
 ///
@@ -425,7 +426,7 @@ fn ensure_schema(tx: &Transaction<'_>) -> Result<bool, CoreError> {
             )?;
             Ok(true)
         }
-        Some(Ok(6 | 7 | 9)) => {
+        Some(Ok(6 | 7 | 9 | 10)) => {
             tx.execute_batch(CURRENT_DDL)?;
             tx.execute(
                 "UPDATE schema_meta SET value=?1 WHERE key='schema_version'",

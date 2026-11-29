@@ -51,7 +51,7 @@ wire_enum!(ActorRole,"Actual native actor distinction independent of destination
 wire_enum!(CallerEvidenceState,"Historical routing and current observation/assertion remain distinct.",{VerifiedAtRegistration=>"Actual current observation was verified for this registration.",Historical=>"Durable receipt recovered; no fresh authority.",FreshAssertionAvailable=>"A separate live audience assertion was actually issued."});
 wire_enum!(InvocationValidity,"Original consumed assertion validity; never renewed on replay.",{Current=>"Original issuer/endpoint/expiry validity still applies.",Historical=>"Retained consumption facts cannot admit fresh work."});
 wire_enum!(RetirementAction,"Immutable producer lifetime retirement choice.",{Preserve=>"Fence only new custody.",RetireUnhanded=>"Also fence invoking and dispose only provably unhanded effects."});
-wire_enum!(CustodyState,"Retained custody state, independent of native delivery disposition.",{Pending=>"Accepted event retained for ordinary delivery.",Superseded=>"Monotonic policy replaced this custody member.",Expired=>"Event expiry passed."});
+wire_enum!(CustodyState,"Retained custody state, independent of native delivery disposition.",{Pending=>"Accepted event retained for ordinary delivery.",Superseded=>"Monotonic policy replaced this custody member.",Expired=>"Event expiry passed.",UndeliverableRetired=>"Offline maintenance disposed the event before handoff for a confirmed retired address."});
 wire_enum!(EffectiveMode,"Concrete carrier chosen for one actual attempt.",{Inject=>"Natural hook-context carrier.",Message=>"Native message carrier."});
 wire_enum!(DeliveryState,"Finite retained delivery state, never inferred from custody.",{Unhanded=>"No current reservation or native handoff.",Reserved=>"Manifest reserved without native effect.",Invoking=>"Possible-effect transition committed.",Held=>"Native system holds the handoff.",Review=>"Uncertainty requires explicit recovery.",Accepted=>"Native handoff accepted.",HookSubmitted=>"Hook context emitted.",Refused=>"Permanent native refusal.",Disposed=>"Audited/safe disposition; not a delivery claim."});
 wire_enum!(AttemptState,"Durable native attempt state distinguishing uncertainty from no write.",{Reserved=>"Reserved but not invoking.",Invoking=>"Possible effect committed before carrier I/O.",NativeAccepted=>"Native queue accepted.",NativeHeld=>"Native nonterminal hold.",WrittenNoReceipt=>"Write occurred without positive receipt.",HookSubmitted=>"Hook payload emitted.",KnownUnsent=>"Positive no-write evidence.",OutcomeUnknown=>"Possible effect; never automatically resend.",PermanentRefusal=>"Definite permanent refusal.",Closed=>"Reservation reclaimed without invocation."});
@@ -159,6 +159,12 @@ dto!(RouteConstraints,"Immutable first effective route limits; current grants st
 dto!(RegistrationReceipt,"Durable immutable route association; never fresh invocation authority.",{producer:String=>"Authenticated configured producer identity.",request_id:String=>"Original committed registration identity.",operation_key:String=>"Immutable producer operation incarnation.",route_key:String=>"Opaque issuer return route reference.",caller_scope:String=>"Stable actual actor scope, distinct from destination.",destination_scope:String=>"Stable frozen return destination scope.",reply_policy:ReplyPolicy=>"Original return policy.",constraints:RouteConstraints=>"First effective immutable constraints.",state:RouteState=>"Original route state; current state lives in RouteStatus.",created_at_ms:u64=>"Original durable creation Unix milliseconds.",route_expires_at_ms:Option<u64> =>"Absolute expiry, absent for no imposed job lifetime."});
 dto!(FreshAssertion,"Separate short-lived audience assertion; Debug redacts its secret key.",{assertion_key:Secret=>"Protected issuer assertion reference.",invocation_key:String=>"Frozen frontend RPC incarnation key.",audience:String=>"Configured authenticated detached backend audience.",observed_at_ms:u64=>"Actual protected source observation time.",expires_at_ms:u64=>"Original bounded expiry, never renewed.",issuer_boot:String=>"Opaque per-boot issuer fence.",endpoint_incarnation:String=>"Opaque source process/endpoint revocation fence."});
 dto!(RegistrationResult,"Registration receipt plus explicit actual evidence/cache freshness.",{receipt:RegistrationReceipt=>"Immutable durable receipt, never permission.",evidence_state:CallerEvidenceState=>"Historical/current/actually available assertion distinction.",assertion:Option<FreshAssertion> =>"Present only for actual current separately issued assertion."});
+/// Advertised support for freezing a TTL at publication acceptance.
+pub const PUBLICATION_TTL_CAPABILITY: &str = "publication_ttl";
+
+/// Advertised support for an opt-in event status with terminal custody states.
+pub const TERMINAL_CUSTODY_STATES_CAPABILITY: &str = "terminal_custody_states";
+
 /// Capability marker in the authenticated v1 operations list for urgent publication.
 pub const URGENT_PUBLICATION_CAPABILITY: &str = "publish_urgent";
 
@@ -189,6 +195,9 @@ pub struct PublishParams {
     /// Absolute event expiry, separate from route expiry.
     #[serde(default)]
     pub expires_at_ms: Option<u64>,
+    /// Relative TTL in milliseconds, resolved once from durable acceptance time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
     /// Optional producer lifetime key; requires advertised delivery_scopes.
     #[serde(default)]
     pub delivery_scope_key: Option<String>,
@@ -212,6 +221,11 @@ pub enum StatusSelector {
     },
     /// Custody and independently retained native delivery facts.
     Event {
+        /// Exact own event identity.
+        event_id: String,
+    },
+    /// Event status with terminal custody variants enabled for this request.
+    EventWithTerminalStates {
         /// Exact own event identity.
         event_id: String,
     },

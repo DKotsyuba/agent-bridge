@@ -53,9 +53,80 @@ fn fail(event: &str, detail: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Counts or disposes exact operator-confirmed retirements using the configured store.
+fn retire_backlog(arguments: &[String]) -> ExitCode {
+    let (apply, arguments) = match arguments {
+        [flag, rest @ ..] if flag == "--apply" => (true, rest),
+        _ => (false, arguments),
+    };
+    let [config, addresses @ ..] = arguments else {
+        return fail(
+            "retirement_usage",
+            "usage: --retire-backlog [--apply] <config.toml> <recipient>...",
+        );
+    };
+    if addresses.is_empty() {
+        return fail(
+            "retirement_usage",
+            "supply exact, independently confirmed retired addresses",
+        );
+    }
+    let Ok(recipients) = addresses
+        .iter()
+        .map(|address| bridge_core::NativeAddress::parse(address))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return fail(
+            "retirement_address_invalid",
+            "expected canonical native recipient addresses",
+        );
+    };
+    let Ok(config) = std::fs::read_to_string(config) else {
+        return fail("config_read_failed", "configuration unreadable");
+    };
+    let Ok(config) = toml::from_str::<NativeConfig>(&config) else {
+        return fail(
+            "config_parse_failed",
+            "configuration is invalid; the message is withheld",
+        );
+    };
+    let preview = bridge_core::Storage::preview_retired_backlog(&config.core.database, &recipients);
+    let Ok(count) = preview else {
+        return fail(
+            "retirement_preview_failed",
+            "could not read the configured custody database",
+        );
+    };
+    if !apply {
+        println!("eligible={count} applied=0");
+        return ExitCode::SUCCESS;
+    }
+    let result = service::apply_retired_backlog_offline(
+        &config.core,
+        &recipients,
+        service::current_unix_millis(),
+    );
+    match result {
+        Ok(applied) => {
+            println!("eligible={count} applied={applied}");
+            ExitCode::SUCCESS
+        }
+        Err(_) => fail(
+            "retirement_apply_failed",
+            "retirement requires stopped writers and a current-schema database",
+        ),
+    }
+}
+
 /// Loads the configuration, starts everything and waits for a signal.
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments
+        .first()
+        .is_some_and(|arg| arg == "--retire-backlog")
+    {
+        return retire_backlog(&arguments[1..]);
+    }
     #[cfg(target_os = "linux")]
     if arguments.first().is_some_and(|arg| arg == "--system") {
         return bridge_adapters::system::run_system(&arguments[1..]);

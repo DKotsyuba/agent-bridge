@@ -230,6 +230,22 @@ impl BridgeClient {
         }
     }
 
+    /// Reads custody status with explicit retirement support on an upgraded daemon.
+    pub fn status_terminal(
+        &mut self,
+        token: &str,
+        event_id: &str,
+    ) -> Result<(Option<CustodyReceipt>, Option<DeliveryEvidence>), ProtocolError> {
+        let request = Request::StatusTerminal {
+            token: Token::new(token),
+            event_id: event_id.to_owned(),
+        };
+        match self.round_trip(&request, true)? {
+            Response::Status { receipt, delivery } => Ok((receipt, delivery.map(|boxed| *boxed))),
+            other => Err(ProtocolError::unexpected("status_terminal", &other)),
+        }
+    }
+
     /// Requests a drained daemon shutdown (operator grants only).
     pub fn shutdown(&mut self, token: &str) -> Result<(), ProtocolError> {
         let request = Request::Shutdown {
@@ -310,6 +326,24 @@ impl BridgeClient {
         match self.round_trip(&request, true)? {
             Response::Retention { retention } => Ok(retention.map(|view| *view)),
             other => Err(ProtocolError::unexpected("retention", &other)),
+        }
+    }
+
+    /// Reads exact retention with terminal custody states from a supporting daemon.
+    pub fn retention_terminal(
+        &mut self,
+        token: &str,
+        publisher: &str,
+        event_id: &str,
+    ) -> Result<Option<RetentionView>, ProtocolError> {
+        let request = Request::RetentionTerminal {
+            token: Token::new(token),
+            publisher: publisher.into(),
+            event_id: event_id.into(),
+        };
+        match self.round_trip(&request, true)? {
+            Response::Retention { retention } => Ok(retention.map(|view| *view)),
+            other => Err(ProtocolError::unexpected("retention_terminal", &other)),
         }
     }
 
@@ -616,11 +650,13 @@ fn validate_request_binding(request: &Request, response: &Response) -> Result<()
                 ));
             }
         }
-        (Request::Status { event_id, .. }, Response::Status { receipt, delivery })
-            if receipt
-                .as_ref()
-                .is_some_and(|item| item.event_id != *event_id)
-                || (receipt.is_none() && delivery.is_some()) =>
+        (
+            Request::Status { event_id, .. } | Request::StatusTerminal { event_id, .. },
+            Response::Status { receipt, delivery },
+        ) if receipt
+            .as_ref()
+            .is_some_and(|item| item.event_id != *event_id)
+            || (receipt.is_none() && delivery.is_some()) =>
         {
             return Err(CoreError::InvalidEnvelope(
                 "status response does not match the queried custody event".into(),
@@ -652,6 +688,11 @@ fn validate_request_binding(request: &Request, response: &Response) -> Result<()
         }
         (
             Request::Retention {
+                publisher,
+                event_id,
+                ..
+            }
+            | Request::RetentionTerminal {
                 publisher,
                 event_id,
                 ..

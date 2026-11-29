@@ -4225,7 +4225,8 @@ impl Registry {
                     binding.capabilities,
                     proof_ref(kind.as_str()),
                 )
-                .map_err(|error| CorrelationError::NotEvidence(error.to_string()))?,
+                .map_err(|error| CorrelationError::NotEvidence(error.to_string()))?
+                .with_multi_event_frames(matches!(harness, Harness::CODEX | Harness::CLAUDE_CODE)),
             )
         } else {
             None

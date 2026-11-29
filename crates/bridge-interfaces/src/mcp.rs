@@ -377,6 +377,15 @@ fn status_summary(value: &Value) -> String {
     if value["uncertainty"]["manual_resolution_required"] == true {
         return "Bridge has custody and delivery requires operator review — do not resend.".into();
     }
+    match value["custody"]["disposition"].as_str() {
+        Some("undeliverable_retired") => {
+            return "The recipient session retired before Bridge handed off the message.".into();
+        }
+        Some("expired") => {
+            return "The message expired before Bridge handed it off.".into();
+        }
+        _ => {}
+    }
     if value["delivery"]["state"] == "disposed" {
         return match value["report"]["outcome"].as_str() {
             Some("failed") => "Bridge stopped delivery after confirming no handoff — review the delivery report before taking further action.",

@@ -21,7 +21,7 @@ use bridge_core::service::current_unix_millis;
 use bridge_core::{Harness, NativeAddress};
 use serde::{Deserialize, Serialize};
 
-use crate::system_ipc::{BindingFacts, Event, Request, Response, WireOutcome};
+use crate::system_ipc::{BindingFacts, Event, HookFrame, Request, Response, WireOutcome};
 use crate::system_link::{Incoming, Link};
 
 /// One root-approved native namespace served by exactly one account.
@@ -476,6 +476,51 @@ impl Coordinator {
         );
         Some(ticket)
     }
+
+    /// Allocates all tickets for one native hook flush, or leaves the index unchanged.
+    fn hook_tickets(
+        &self,
+        source: u32,
+        peer: u32,
+        address: &NativeAddress,
+        records: Vec<AttemptRecord>,
+    ) -> Result<Vec<HookFrame>, Vec<AttemptRecord>> {
+        let Some(mut state) = self.state.lock().ok() else {
+            return Err(records);
+        };
+        if state.busy.get(address) != Some(&false)
+            || state.frozen.contains(address)
+            || !self.active.load(Ordering::SeqCst)
+            || self.fatal.load(Ordering::SeqCst)
+            || records.len() > MAX_TICKETS - state.tickets.len()
+        {
+            return Err(records);
+        }
+        let first = state.next_ticket;
+        let Some(end) = first.checked_add(records.len() as u64) else {
+            return Err(records);
+        };
+        state.next_ticket = end;
+        Ok((first..end)
+            .zip(records)
+            .map(|(ticket, record)| {
+                state.tickets.insert(
+                    ticket,
+                    Ticket {
+                        source,
+                        target: peer,
+                        fence: record.fence.clone(),
+                        initial: false,
+                        processing: false,
+                        callback_open: false,
+                        updates: VecDeque::new(),
+                        hook: Some((address.clone(), record.deadline_ms)),
+                    },
+                );
+                HookFrame { ticket, record }
+            })
+            .collect())
+    }
 }
 
 /// A status account contains only process identities and nonsecret health.
@@ -878,7 +923,8 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                     tier,
                     detail,
                 } => {
-                    let terminal = tier != EvidenceTier::ReceiptTokenPossession;
+                    // A member-local receipt cannot close correlation for siblings.
+                    let terminal = false;
                     let fence = match shared.state.lock().ok().and_then(|state| {
                         state.tickets.get(&ticket).map(|entry| entry.fence.clone())
                     }) {
@@ -928,7 +974,14 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
             if !entry.updates.is_empty() {
                 shared.fail();
             }
-            if let Some((address, _)) = entry.hook {
+            if let Some((address, _)) = entry.hook
+                && !state.tickets.values().any(|other| {
+                    other
+                        .hook
+                        .as_ref()
+                        .is_some_and(|(pending, _)| *pending == address)
+                })
+            {
                 state.busy.remove(&address);
             }
             shared.changed.notify_all();
@@ -1005,7 +1058,7 @@ fn initial_outcome(shared: &Coordinator, ticket: u64, outcome: WireOutcome) {
     }
 }
 
-/// Selects at most one source for a genuine hook, never continuing after an uncertain RPC.
+/// Selects one source for a genuine hook and registers each frame before handing it out.
 fn drain_hook(
     shared: &Coordinator,
     peer: u32,
@@ -1017,10 +1070,9 @@ fn drain_hook(
         return Err(());
     }
     let target = binding.address.clone();
-    let idle = || Response::HookAttempt {
+    let idle = || Response::HookFrames {
         source_uid: 0,
-        ticket: 0,
-        attempt: None,
+        frames: Vec::new(),
     };
     let sources = {
         let mut state = shared.state.lock().map_err(|_| {
@@ -1063,38 +1115,39 @@ fn drain_hook(
             },
             left,
         )? {
-            Response::Attempt {
-                attempt: Some(record),
-            } => {
-                if !valid_attempt(
-                    &record,
-                    &target,
-                    &binding,
-                    AttemptState::Invoking,
-                    EffectiveMode::Inject,
-                ) {
+            Response::InjectFrames { records } if records.is_empty() => {}
+            Response::InjectFrames { records } => {
+                if !records.iter().all(|record| {
+                    valid_attempt(
+                        record,
+                        &target,
+                        &binding,
+                        AttemptState::Invoking,
+                        EffectiveMode::Inject,
+                    )
+                }) {
                     shared.fail();
                     return Err(());
                 }
-                let ticket = shared.ticket(source, peer, &record, false, true);
-                let Some(ticket) = ticket else {
-                    if shared.current(&target) {
-                        shared.fail();
-                        return Err(());
+                let frames = match shared.hook_tickets(source, peer, &target, records) {
+                    Ok(frames) => frames,
+                    Err(records) => {
+                        for record in records {
+                            shared.ack(
+                                source,
+                                Request::RecordOutcome {
+                                    fence: record.fence,
+                                    outcome: WireOutcome::DeferredKnownUnsent {
+                                        evidence: "hook delivery unavailable before handoff".into(),
+                                    },
+                                    now_ms: current_unix_millis(),
+                                },
+                                RPC_TIMEOUT,
+                            )?;
+                        }
+                        shared.release(&target, None);
+                        return Ok(idle());
                     }
-                    shared.ack(
-                        source,
-                        Request::RecordOutcome {
-                            fence: record.fence.clone(),
-                            outcome: WireOutcome::DeferredKnownUnsent {
-                                evidence: "binding changed before hook handoff".into(),
-                            },
-                            now_ms: current_unix_millis(),
-                        },
-                        RPC_TIMEOUT,
-                    )?;
-                    shared.release(&target, None);
-                    return Ok(idle());
                 };
                 if let Ok(mut state) = shared.state.lock() {
                     if state.turns.len() >= MAX_TICKETS && !state.turns.contains_key(&target) {
@@ -1105,13 +1158,11 @@ fn drain_hook(
                     shared.fail();
                     return Err(());
                 }
-                return Ok(Response::HookAttempt {
+                return Ok(Response::HookFrames {
                     source_uid: source,
-                    ticket,
-                    attempt: Some(record),
+                    frames,
                 });
             }
-            Response::Attempt { attempt: None } | Response::Held { .. } => {}
             _ => {
                 shared.fail();
                 return Err(());
@@ -1122,9 +1173,11 @@ fn drain_hook(
     Ok(idle())
 }
 
-/// Dispatches one selected message through attest, reserve, re-attest, invoke and one send.
+/// Keeps the same scheduling slot for ready overflow, with a fairness budget.
 fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: NativeAddress) {
-    let result = (|| -> Result<(), ()> {
+    /// Number of immediately consecutive attempts before yielding to other recipients.
+    const BURST: usize = 4;
+    let attempt = || -> Result<bool, ()> {
         let first = match shared.call(
             target_uid,
             Request::AttestMessage {
@@ -1147,7 +1200,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
                     },
                     RPC_TIMEOUT,
                 )?;
-                return Ok(());
+                return Ok(false);
             }
             _ => {
                 shared.fail();
@@ -1159,7 +1212,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             return Err(());
         }
         if !shared.current(&target) {
-            return Ok(());
+            return Ok(false);
         }
         let timing = DispatchTiming::default();
         let reserved = match shared.call(
@@ -1175,7 +1228,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             Response::Attempt {
                 attempt: Some(record),
             } => record,
-            Response::Attempt { attempt: None } | Response::Held { .. } => return Ok(()),
+            Response::Attempt { attempt: None } | Response::Held { .. } => return Ok(false),
             _ => {
                 shared.fail();
                 return Err(());
@@ -1221,7 +1274,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
                 },
                 RPC_TIMEOUT,
             )?;
-            return Ok(());
+            return Ok(false);
         };
         let invoking = match shared.call(
             source,
@@ -1235,7 +1288,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             Response::Attempt {
                 attempt: Some(record),
             } => record,
-            Response::Released { .. } => return Ok(()),
+            Response::Released { .. } => return Ok(false),
             _ => {
                 shared.fail();
                 return Err(());
@@ -1265,13 +1318,13 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
                 },
                 RPC_TIMEOUT,
             )?;
-            return Ok(());
+            return Ok(false);
         }
         let Some(ticket) = shared.ticket(source, target_uid, &invoking, true, false) else {
             shared.fail();
             return Err(());
         };
-        match shared.call(
+        let delivered = match shared.call(
             target_uid,
             Request::SendMessage {
                 source_uid: source,
@@ -1281,16 +1334,40 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             },
             SEND_TIMEOUT,
         )? {
-            Response::Outcome { outcome } => initial_outcome(shared, ticket, outcome),
+            Response::Outcome { outcome } => {
+                let accepted = matches!(
+                    outcome,
+                    WireOutcome::NativeAccepted { .. } | WireOutcome::ContextObserved { .. }
+                );
+                initial_outcome(shared, ticket, outcome);
+                accepted
+            }
             _ => {
                 shared.fail();
                 return Err(());
             }
+        };
+        Ok(delivered
+            && first.multi_event_frames
+            && first.lifecycle == bridge_core::dispatch::Lifecycle::Inactive)
+    };
+    let mut more = false;
+    for _ in 0..BURST {
+        match attempt() {
+            Ok(true) => more = true,
+            Ok(false) => {
+                more = false;
+                break;
+            }
+            Err(()) => {
+                shared.fail();
+                more = false;
+                break;
+            }
         }
-        Ok(())
-    })();
-    if result.is_err() {
-        shared.fail();
+    }
+    if more && let Ok(mut state) = shared.state.lock() {
+        state.work_hints.insert(source);
     }
     shared.release(&target, Some(target_uid));
 }
@@ -1968,6 +2045,7 @@ mod tests {
                 message: true,
             },
             proof_ref: "proof".into(),
+            multi_event_frames: false,
         }
     }
 
@@ -2408,6 +2486,68 @@ mod tests {
                 .frozen
                 .contains(&binding.address)
         );
+    }
+
+    /// A multi-frame flush keeps the recipient busy until every original fence settles.
+    #[test]
+    fn multi_frame_hook_keeps_permit_until_all_tickets_settle() {
+        let (incoming_tx, _incoming_rx) = mpsc::sync_channel(8);
+        let (coordinator_socket, worker_socket) = UnixStream::pair().unwrap();
+        let link = Link::new(coordinator_socket, 7, 1000, incoming_tx).unwrap();
+        let (worker_tx, worker_rx) = mpsc::sync_channel(8);
+        let worker = Link::new(worker_socket, 7, 0, worker_tx).unwrap();
+        let shared = coordinator(BTreeMap::from([(1000, link)]));
+        let binding = binding();
+        let first = attempt(&binding, AttemptState::Invoking);
+        let mut second = first.clone();
+        second.fence.attempt_seq = 2;
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .busy
+            .insert(binding.address.clone(), false);
+        let frames = shared
+            .hook_tickets(1000, 2000, &binding.address, vec![*first, *second])
+            .unwrap();
+        let worker_thread = std::thread::spawn(move || {
+            for seq in 1..=2 {
+                let Incoming::Request {
+                    request_id,
+                    request,
+                    ..
+                } = worker_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+                else {
+                    panic!("expected a hook outcome");
+                };
+                let Request::RecordOutcome {
+                    fence,
+                    outcome: WireOutcome::HookSubmitted { .. },
+                    ..
+                } = request
+                else {
+                    panic!("expected original attempt confirmation");
+                };
+                assert_eq!(fence.attempt_seq, seq);
+                worker.respond(request_id, Response::Ok {}).unwrap();
+            }
+        });
+        for (i, frame) in frames.into_iter().enumerate() {
+            shared
+                .state
+                .lock()
+                .unwrap()
+                .tickets
+                .get_mut(&frame.ticket)
+                .unwrap()
+                .updates
+                .push_back(TicketUpdate::Outcome(WireOutcome::HookSubmitted {
+                    evidence: "fixture flush".into(),
+                }));
+            process_ticket(&shared, frame.ticket);
+            assert_eq!(shared.current(&binding.address), i == 0);
+        }
+        worker_thread.join().unwrap();
     }
 
     /// An overdue hook fences the service rather than releasing its recipient.

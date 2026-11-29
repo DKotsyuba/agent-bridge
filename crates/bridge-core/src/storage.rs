@@ -299,15 +299,26 @@ pub enum EventState {
     /// Expired while still known-unhanded; never dispatched after expiry
     /// and never used to claim a native side effect was recalled.
     Expired,
+    /// Never handed off before the addressed session definitively retired.
+    UndeliverableRetired,
 }
 
 impl EventState {
+    /// Projects retired custody onto the terminal state known by the original clients.
+    pub(crate) fn legacy(self) -> Self {
+        match self {
+            Self::UndeliverableRetired => Self::Expired,
+            state => state,
+        }
+    }
+
     /// Storage text form.
     const fn as_str(self) -> &'static str {
         match self {
             EventState::Pending => "pending",
             EventState::Superseded => "superseded",
             EventState::Expired => "expired",
+            EventState::UndeliverableRetired => "undeliverable_retired",
         }
     }
 }
@@ -516,6 +527,39 @@ impl Storage {
         Ok(storage)
     }
 
+    /// Opens an existing current database under SQLite's exclusive file lock for maintenance.
+    ///
+    /// No schema initialization or journal-mode migration runs here. The exclusive
+    /// connection conflicts with live WAL and rollback-journal connections.
+    pub(crate) fn open_exclusive_maintenance(
+        path: &Path,
+        limits: Limits,
+    ) -> Result<Self, CoreError> {
+        limits.validate()?;
+        let mut connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        connection.busy_timeout(std::time::Duration::ZERO)?;
+        connection.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+        {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+            if schema::stored_version(&tx)? != Some(schema::SCHEMA_VERSION) {
+                return Err(CoreError::Fence(
+                    "maintenance requires the current schema".into(),
+                ));
+            }
+            tx.commit()?;
+        }
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        Ok(Self {
+            connection,
+            limits,
+            producer_authorizer: None,
+            accepted: None,
+            universal_limits: crate::UniversalLimits::default(),
+            admission: Admission::default(),
+        })
+    }
+
     /// Opens an in-memory database; for tests and in-process tools.
     ///
     /// Same schema fence and limits validation as [`Storage::open`];
@@ -714,16 +758,20 @@ impl Storage {
     /// unreserved event past its absolute expiry becomes `expired`, an
     /// explicit disposition — never a claim that a possible native effect
     /// was recalled. Reserved, invoking, held and uncertain events are never
-    /// touched here. Managed delivery owns its separate deadline/report policy and
-    /// is excluded, so legacy expiry cannot make its original payload compactable.
+    /// touched here. Managed delivery commits expiry and its report together,
+    /// retaining the original payload.
     /// `now_ms` above the SQLite-safe bound is refused.
     pub fn expire_due(&self, now_ms: u64) -> Result<usize, CoreError> {
         let changed = self.connection.execute(
-            "UPDATE events SET state = 'expired'
-             WHERE state = 'pending' AND delivery = 'unhanded'
-               AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?1
-               AND NOT EXISTS(SELECT 1 FROM managed_deliveries m
-                   WHERE m.publisher_id=events.publisher_id AND m.event_id=events.event_id)",
+            &format!(
+                "UPDATE events AS e SET state = 'expired'
+                 WHERE state = 'pending' AND delivery = 'unhanded'
+                   AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?1
+                   AND NOT EXISTS (SELECT 1 FROM managed_deliveries m
+                       WHERE m.publisher_id=e.publisher_id AND m.event_id=e.event_id)
+                   AND NOT {}",
+                crate::universal::POSSIBLE_EFFECT
+            ),
             params![to_sql(now_ms)?],
         )?;
         Ok(changed)
@@ -1352,6 +1400,18 @@ pub(crate) fn scope_key(envelope: &Envelope) -> String {
     .join("\u{1f}")
 }
 
+/// Checks the envelope dimensions shared by the batch and keep-all frame scopes.
+pub(crate) fn same_frame_scope(left: &Envelope, right: &Envelope) -> bool {
+    left.kind == right.kind
+        && left.recipient == right.recipient
+        && left.publisher == right.publisher
+        && left.mode == right.mode
+        && ["project", "task"].into_iter().all(|key| {
+            left.metadata.get(key).map_or("", String::as_str)
+                == right.metadata.get(key).map_or("", String::as_str)
+        })
+}
+
 /// Adds a validated producer-owned lifetime to a coalescing key.
 /// Empty lifetime is byte-for-byte legacy behavior; keep_all never coalesces.
 pub(crate) fn scoped_scope_key(envelope: &Envelope, lifetime: &str) -> String {
@@ -1429,6 +1489,7 @@ fn parse_state(value: &str) -> Result<EventState, CoreError> {
         "pending" => Ok(EventState::Pending),
         "superseded" => Ok(EventState::Superseded),
         "expired" => Ok(EventState::Expired),
+        "undeliverable_retired" => Ok(EventState::UndeliverableRetired),
         other => Err(corrupt(format!("unknown stored event state {other:?}"))),
     }
 }

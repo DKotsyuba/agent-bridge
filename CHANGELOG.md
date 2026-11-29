@@ -4,6 +4,19 @@ All notable changes to Agent Bridge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions describe the
 source, and the crates are not published to crates.io.
 
+## [0.10.0] - 2026-11-29
+
+### Added
+
+- Qualified Claude Code and Codex carriers bundle ready keep-all backlogs into
+  ordered, byte-bounded frames with per-event custody and receipts.
+- Operators can preview and dispose historical backlog for exact confirmed
+  retired recipient addresses. Provably unsent events get a publisher-visible
+  `undeliverable_retired` disposition.
+- Managed keep-all originals with an explicit expiry record terminal `expired`
+  custody when the deadline passes before handoff. Possible effects keep their
+  existing reconciliation.
+
 ## [0.9.0] - 2026-11-28
 
 ### Added

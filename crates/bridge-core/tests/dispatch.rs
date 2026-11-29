@@ -118,7 +118,8 @@ fn legacy_metadata_keeps_custody_and_handoff() {
 
 /// Late batch evidence settles only members still owned by the old attempt.
 /// Disposed members and newer invoking, accepted or unknown attempts retain
-/// their states and incidents; every original member still receives evidence.
+/// their states and incidents. Whole-frame evidence reaches all members, while
+/// a known-unsent receipt reaches only the event it names.
 #[test]
 fn late_batch_outcomes_fence_each_member_independently() {
     for sibling in ["disposed", "invoking", "accepted", "unknown"] {
@@ -238,7 +239,7 @@ fn late_batch_outcomes_fence_each_member_independently() {
                 incidents
             );
             for id in ["a", "b"] {
-                assert!(
+                assert_eq!(
                     storage
                         .delivery_evidence("agent-run", id)
                         .unwrap()
@@ -251,7 +252,9 @@ fn late_batch_outcomes_fence_each_member_independently() {
                                     EvidenceTier::Refused
                                 } else {
                                     EvidenceTier::KnownUnsent
-                                })
+                                }),
+                    refusal || id == "b",
+                    "evidence scope for {id}",
                 );
             }
         }
@@ -2916,12 +2919,9 @@ fn global_cap_keeps_a_protected_reserve_for_keep_all_across_recipients() {
     );
 }
 
-/// A dependent whose predecessor expired before delivery keeps its order
-/// (it is never released by time or by the expiry itself) but is no longer
-/// silent: maintenance raises one actionable incident that names the
-/// blocked event, and only an audited waiver releases it.
+/// An expired predecessor releases its dependent and leaves one diagnostic incident.
 #[test]
-fn an_expired_predecessor_raises_an_incident_and_only_a_waiver_releases_the_dependent() {
+fn an_expired_predecessor_raises_an_incident_and_releases_the_dependent() {
     let mut storage = store();
     let recipient = codex("thread-expired-dep");
     let inactive = attest(&recipient, Lifecycle::Inactive, 1);
@@ -2954,38 +2954,18 @@ fn an_expired_predecessor_raises_an_incident_and_only_a_waiver_releases_the_depe
         "{}",
         incidents[0].reason
     );
-    // A repeat pass neither duplicates the incident nor releases the event.
     assert_eq!(storage.run_maintenance(3_500).unwrap().escalated_holds, 0);
-    assert_eq!(
-        storage
-            .reserve_next(&inactive, EffectiveMode::Message, 4_000, &timing())
-            .unwrap(),
-        Selection::Idle,
-        "expiry alone never releases the dependent"
-    );
-    assert_eq!(
+    assert!(
         storage
             .delivery_evidence("agent-run", "dep-1")
             .unwrap()
             .unwrap()
             .blocked_by
-            .as_deref(),
-        Some("pred-1")
+            .is_none()
     );
-
-    storage
-        .waive_predecessor(
-            "agent-run",
-            "dep-1",
-            "ops-1",
-            "the source confirmed the predecessor is obsolete",
-            5_000,
-        )
-        .unwrap();
-    assert!(storage.open_incidents(5_001, 10).unwrap().is_empty());
     let released = attempt(
         storage
-            .reserve_next(&inactive, EffectiveMode::Message, 5_100, &timing())
+            .reserve_next(&inactive, EffectiveMode::Message, 4_000, &timing())
             .unwrap(),
     );
     assert_eq!(released.members[0].event_id, "dep-1");
@@ -3054,10 +3034,9 @@ fn every_positive_global_cap_reserves_at_least_one_keep_all_slot() {
 }
 
 /// Maintenance escalation is bounded per pass (500 candidates), so it must
-/// make progress across passes: dependents blocked behind a missing or an
-/// expired predecessor, and long recipient holds, beyond the first batch
-/// are exposed by the next passes without duplicating or reopening the
-/// incidents raised earlier, and every such dependent stays blocked.
+/// make progress across passes. Missing and expired predecessors and long
+/// recipient holds beyond the first batch are exposed without duplicate
+/// incidents. Only expiry releases the corresponding dependency.
 #[test]
 fn bounded_maintenance_exposes_every_blocked_dependent_and_hold_across_passes() {
     /// Items per scenario: more than one 500-row maintenance batch.
@@ -3146,13 +3125,19 @@ fn bounded_maintenance_exposes_every_blocked_dependent_and_hold_across_passes() 
             .unwrap();
     }
     check(&mut storage, "predecessor_expired");
-    assert_eq!(
+    assert!(
+        storage
+            .blocked_dependents("agent-run", "pred", TOTAL)
+            .unwrap()
+            .is_empty()
+    );
+    register_tags(&mut storage);
+    let released = attempt(
         storage
             .reserve_next(&inactive, EffectiveMode::Message, NOW, &timing())
             .unwrap(),
-        Selection::Idle,
-        "every blocked dependent stays blocked"
     );
+    assert_eq!(released.members[0].event_id, "dep-0000");
 
     // Long holds on many recipients.
     let mut storage = Storage::open_in_memory(Limits::new(5_000)).unwrap();

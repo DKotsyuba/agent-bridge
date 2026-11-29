@@ -388,6 +388,13 @@ pub enum Request {
         /// The caller's event id.
         event_id: String,
     },
+    /// Exact-event status with terminal custody variants enabled for this request.
+    StatusTerminal {
+        /// Publisher-grant bearer token.
+        token: Token,
+        /// The caller's event id.
+        event_id: String,
+    },
     /// Stop the daemon: refuse new work, drain, exit.
     Shutdown {
         /// Operator-grant bearer token.
@@ -425,6 +432,15 @@ pub enum Request {
         /// Exact validated publisher identity.
         publisher: String,
         /// Exact validated event identity; unaccepted keys return no view.
+        event_id: String,
+    },
+    /// Operator retention with terminal custody variants enabled for this request.
+    RetentionTerminal {
+        /// Operator-grant bearer token.
+        token: Token,
+        /// Exact publisher identity.
+        publisher: String,
+        /// Exact retained event identity.
         event_id: String,
     },
     /// List visible recipient holds.
@@ -698,7 +714,7 @@ type BoxedCarrier = Box<dyn DispatchCarrier + Send>;
 struct ServiceState {
     /// The custody store; its lock also fences shutdown against publishes.
     storage: Mutex<Storage>,
-    /// Wakes the standalone dispatch loop at shutdown.
+    /// Wakes the standalone dispatch loop at shutdown or after a full backlog burst.
     dispatch_wake: mpsc::SyncSender<()>,
     /// Validated grants.
     authorizer: Arc<crate::ProducerAuthorizer>,
@@ -1063,6 +1079,28 @@ fn acquire_endpoint_lock(socket: &Path) -> Result<std::fs::File, CoreError> {
             Err(io_failure(format!("cannot lock the endpoint: {error}")))
         }
     }
+}
+
+/// Applies an offline disposition under the startup lock and an exclusive SQLite connection.
+///
+/// This is the public mutation entry point. An ordinary writable custody handle
+/// cannot dispose historical backlog.
+///
+/// ```compile_fail,E0624
+/// use bridge_core::{NativeAddress, Storage};
+///
+/// fn bypass_locks(storage: &mut Storage, recipients: &[NativeAddress]) {
+///     storage.apply_retired_backlog(recipients, 1000).unwrap();
+/// }
+/// ```
+pub fn apply_retired_backlog_offline(
+    config: &Config,
+    recipients: &[NativeAddress],
+    now_ms: u64,
+) -> Result<usize, CoreError> {
+    let _endpoint_lock = acquire_endpoint_lock(&config.socket)?;
+    Storage::open_exclusive_maintenance(&config.database, config.limits)?
+        .apply_retired_backlog(recipients, now_ms)
 }
 
 /// Reads the (device, inode) identity of the socket file at `path`.
@@ -1504,7 +1542,8 @@ fn serve(state: &ServiceState, request: Request) -> Result<Response, Refusal> {
             )?;
             Ok(Response::SenderReports { page })
         }
-        Request::Status { token, event_id } => serve_status(state, &token, &event_id),
+        Request::Status { token, event_id } => serve_status(state, &token, &event_id, false),
+        Request::StatusTerminal { token, event_id } => serve_status(state, &token, &event_id, true),
         Request::Shutdown { token } => {
             let grant = operator(state, &token)?;
             if state.coordinated {
@@ -1560,10 +1599,25 @@ fn serve(state: &ServiceState, request: Request) -> Result<Response, Refusal> {
             event_id,
         } => {
             operator(state, &token)?;
-            let storage = lock_storage(&state.storage);
-            Ok(Response::Retention {
-                retention: storage.retention(&publisher, &event_id)?.map(Box::new),
-            })
+            Ok(retention_response(
+                &lock_storage(&state.storage),
+                &publisher,
+                &event_id,
+                false,
+            )?)
+        }
+        Request::RetentionTerminal {
+            token,
+            publisher,
+            event_id,
+        } => {
+            operator(state, &token)?;
+            Ok(retention_response(
+                &lock_storage(&state.storage),
+                &publisher,
+                &event_id,
+                true,
+            )?)
         }
         Request::Holds { token, limit } => {
             operator(state, &token)?;
@@ -1897,18 +1951,40 @@ fn serve_publish(
             ),
         ],
     );
-    Ok(Response::Published {
-        receipt: outcome.receipt,
+    let mut receipt = outcome.receipt;
+    receipt.state = receipt.state.legacy();
+    Ok(Response::Published { receipt })
+}
+
+/// Reads retention while honoring the operator's terminal-state opt-in.
+fn retention_response(
+    storage: &Storage,
+    publisher: &str,
+    event_id: &str,
+    terminal: bool,
+) -> Result<Response, CoreError> {
+    Ok(Response::Retention {
+        retention: storage
+            .retention(publisher, event_id)?
+            .map(|view| Box::new(if terminal { view } else { view.legacy() })),
     })
 }
 
 /// Status flow: authenticate, then disclose only the caller's own event.
-fn serve_status(state: &ServiceState, token: &str, event_id: &str) -> Result<Response, Refusal> {
+fn serve_status(
+    state: &ServiceState,
+    token: &str,
+    event_id: &str,
+    terminal_states: bool,
+) -> Result<Response, Refusal> {
     let grant = publisher(state, token)?;
     let publisher_id = PublisherId::new(grant.publisher.clone())?;
     let event = EventId::new(event_id.to_string())?;
     let storage = lock_storage(&state.storage);
-    let receipt = storage.lookup(&publisher_id, &event)?;
+    let mut receipt = storage.lookup(&publisher_id, &event)?;
+    if !terminal_states && let Some(receipt) = &mut receipt {
+        receipt.state = receipt.state.legacy();
+    }
     let delivery = storage.delivery_evidence(publisher_id.as_str(), event.as_str())?;
     Ok(Response::Status {
         receipt,
@@ -2057,8 +2133,9 @@ fn dispatch_pass(state: &ServiceState) {
             }
             continue;
         };
+        let can_drain_backlog = attestation.multi_event_frames();
         let mut selected = Some(attestation);
-        for _ in 0..ATTEMPTS_PER_RECIPIENT {
+        for index in 0..ATTEMPTS_PER_RECIPIENT {
             match crate::dispatch::dispatch_message_selected(
                 &state.storage,
                 carrier.as_mut(),
@@ -2067,7 +2144,11 @@ fn dispatch_pass(state: &ServiceState) {
                 &timing,
                 selected.take(),
             ) {
-                Ok(DispatchReport::Sent { .. }) => {}
+                Ok(DispatchReport::Sent { .. }) => {
+                    if can_drain_backlog && index + 1 == ATTEMPTS_PER_RECIPIENT {
+                        let _ = state.dispatch_wake.try_send(());
+                    }
+                }
                 Ok(DispatchReport::Idle | DispatchReport::Held(_)) => break,
                 Err(error) => {
                     log_event("error", "dispatch_failed", &[("error", &error.to_string())]);
@@ -2122,4 +2203,87 @@ pub fn log_event(level: &str, event: &str, fields: &[(&str, &str)]) {
         .unwrap_or_else(|_| b"{\"level\":\"error\",\"event\":\"log_serialize_failed\"}".to_vec());
     line.push(b'\n');
     let _ = std::io::stderr().write_all(&line);
+}
+
+#[cfg(test)]
+mod retirement_contract_tests {
+    //! Compatibility for custody disposed by offline maintenance.
+
+    use super::*;
+
+    /// Creates one accepted custody event for an exact synthetic address.
+    fn seed(storage: &mut Storage, address: &NativeAddress, event: &str) {
+        let envelope = Envelope::new(
+            PublisherId::new("fixture").unwrap(),
+            EventId::new(event).unwrap(),
+            address.clone(),
+            Kind::new("notice").unwrap(),
+            crate::Mode::Message,
+            crate::Policy::KeepAll,
+            Payload::new("synthetic").unwrap(),
+            crate::Metadata::new(),
+            None,
+        )
+        .unwrap();
+        storage.publish(&envelope, 10).unwrap();
+    }
+
+    /// Legacy retention is valid under the old GC and custody rules; opt-in is explicit.
+    #[test]
+    fn retirement_retention_projects_legacy_custody() {
+        /// The complete custody enum accepted by v0.9.0.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum V090State {
+            Pending,
+            Superseded,
+            Expired,
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "bridge-retention-{}-{}",
+            std::process::id(),
+            current_unix_millis()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let config = Config {
+            database: directory.join("custody.db"),
+            socket: directory.join("core.sock"),
+            limits: crate::Limits::new(100),
+            grants: Vec::new(),
+            universal_limits: crate::UniversalLimits::default(),
+        };
+        let mut storage = Storage::open(&config.database, config.limits).unwrap();
+        let address = NativeAddress::parse("host/codex/store/retired").unwrap();
+        seed(&mut storage, &address, "event");
+        drop(storage);
+        assert_eq!(
+            apply_retired_backlog_offline(&config, &[address], 20).unwrap(),
+            1
+        );
+        let storage = Storage::open(&config.database, config.limits).unwrap();
+        let legacy = retention_response(&storage, "fixture", "event", false).unwrap();
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert_eq!(
+            serde_json::from_value::<V090State>(
+                raw["Retention"]["retention"]["receipt"]["state"].clone()
+            )
+            .unwrap(),
+            V090State::Expired
+        );
+        serde_json::from_slice::<Response>(&legacy_bytes)
+            .unwrap()
+            .validate()
+            .unwrap();
+        let Response::Retention {
+            retention: Some(view),
+        } = retention_response(&storage, "fixture", "event", true).unwrap()
+        else {
+            panic!("retirement view");
+        };
+        assert_eq!(view.receipt.state, crate::EventState::UndeliverableRetired);
+        assert!(!view.gc_eligible);
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
