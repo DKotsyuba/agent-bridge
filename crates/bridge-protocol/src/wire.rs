@@ -82,7 +82,7 @@ impl Request {
             Operation::RegisterCall(_) => ReconciliationKey::Registration {
                 request_id: self.request_id.clone(),
             },
-            Operation::Publish(p) => ReconciliationKey::Event {
+            Operation::Publish(p) | Operation::PublishUrgent(p) => ReconciliationKey::Event {
                 event_id: p.event_id.clone(),
             },
             Operation::CloseRoute(_) => ReconciliationKey::Close {

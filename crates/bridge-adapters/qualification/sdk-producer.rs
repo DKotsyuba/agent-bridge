@@ -92,6 +92,7 @@ fn submit(client: &Client, config: &Value, metadata: Option<&Value>) -> Result<V
         .publish(
             format!("publish-{}", setting(config, "request_id")?),
             PublishParams {
+                urgent: false,
                 destination: Destination::Route {
                     route_key: registered.receipt.route_key.clone(),
                 },

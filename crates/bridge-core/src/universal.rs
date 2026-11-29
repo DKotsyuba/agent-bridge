@@ -500,6 +500,8 @@ impl Storage {
                         .ok_or_else(|| failure(ErrorClass::Forbidden, "route_not_accessible"))?;
                     check_open(&route, now)?;
                     if !route.constraints.allowed_modes.contains(&params.mode)
+                        || (params.urgent
+                            && !route.constraints.allowed_modes.contains(&Mode::Inject))
                         || !allowed(&route.constraints.allowed_kinds, &params.kind)
                         || params.payload.as_str().len()
                             > route.constraints.max_payload_bytes as usize
@@ -531,6 +533,7 @@ impl Storage {
             if !grant.allows_recipient(&frozen.address)
                 || !allowed(grant.kinds(), &params.kind)
                 || !allowed(grant.modes(), &wire_name(&params.mode)?)
+                || (params.urgent && !allowed(grant.modes(), "inject"))
                 || !allowed(grant.policies(), &policy_name(&params.policy))
             {
                 return Err(failure(ErrorClass::Forbidden, "publication_not_allowed"));
@@ -563,7 +566,7 @@ impl Storage {
                     _ => {}
                 }
             }
-            let envelope = crate::Envelope::new(
+            let mut envelope = crate::Envelope::new(
                 crate::PublisherId::new(grant.producer()).map_err(storage_error)?,
                 crate::EventId::new(&params.event_id).map_err(storage_error)?,
                 crate::NativeAddress::parse(&frozen.address).map_err(storage_error)?,
@@ -579,7 +582,7 @@ impl Storage {
                     .map_err(storage_error)?,
             )
             .map_err(storage_error)?;
-            crate::framing::check_renderable(&envelope).map_err(storage_error)?;
+            envelope.urgent = params.urgent;
             let custody = publish_in(&tx, &envelope, now, limits, lifetime, admission)
                 .map_err(storage_error)?
                 .receipt;
@@ -594,6 +597,7 @@ impl Storage {
             };
             tx.execute("INSERT INTO publication_intents(producer,event_id,intent_hash,receipt_json) VALUES(?1,?2,?3,?4)",params![grant.producer(),params.event_id,intent,encode(&receipt)?]).map_err(storage_error)?;
             commit(tx, reconciliation.clone())?;
+            self.notify_accepted();
             Ok(PublishResult {
                 receipt,
                 replayed: false,
@@ -1113,6 +1117,9 @@ impl Storage {
         let mut operations = vec!["capabilities".into(), "status".into()];
         if let Some(policy) = grant.policy() {
             operations.extend(["publish".into(), "close_route".into()]);
+            if allowed(grant.modes(), "message") && allowed(grant.modes(), "inject") {
+                operations.push(URGENT_PUBLICATION_CAPABILITY.into());
+            }
             if policy.registration {
                 operations.push("register_call".into());
             }
@@ -1242,7 +1249,19 @@ fn delivery_status(delivery: Option<crate::DeliveryEvidence>) -> Result<Delivery
             .as_ref()
             .map(|a| decode(&encode(&a.effective_mode)?))
             .transpose()?,
-        note: delivery.note.as_deref().map(public_diagnostic),
+        note: if delivery.urgent {
+            let label = if delivery.urgent_fallback {
+                "urgent_fallback"
+            } else {
+                "urgent"
+            };
+            Some(public_diagnostic(&match delivery.note.as_deref() {
+                Some(note) => format!("{label}: {note}"),
+                None => label.into(),
+            }))
+        } else {
+            delivery.note.as_deref().map(public_diagnostic)
+        },
         attempts_made: u64::from(delivery.attempts_made),
         attempt: delivery.attempt.as_ref().map(|a| a.attempt_seq),
         tiers,
@@ -1318,6 +1337,7 @@ mod tests {
             .unwrap();
         storage.connection.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE fault_parent(id INTEGER PRIMARY KEY); CREATE TABLE fault_child(id INTEGER REFERENCES fault_parent(id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER deferred_fault AFTER INSERT ON publication_intents BEGIN INSERT INTO fault_child VALUES(1); END;").unwrap();
         let request = PublishParams {
+            urgent: false,
             destination: Destination::Address {
                 address: "fixture/codex/store/session".into(),
             },

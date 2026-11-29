@@ -8,7 +8,7 @@ use crate::common;
 
 use std::time::{Duration, Instant};
 
-use bridge_core::service::{self, Config, GrantConfig, PublishBody, Response};
+use bridge_core::service::{self, Config, GrantConfig, PublishBody, Request, Response, Token};
 use bridge_core::{
     EventId, ExpiresAt, Harness, Limits, Mode, NativeAddress, Policy, PublisherId, Storage,
     StreamId,
@@ -82,6 +82,7 @@ fn test_config(dir: &TempDir) -> Config {
 /// A valid publish body for the allowed grant.
 fn body(event: &str) -> PublishBody {
     PublishBody {
+        urgent: false,
         event_id: event.to_string(),
         recipient: NativeAddress::new("host-1", Harness::CODEX, "default", "thread-7").unwrap(),
         kind: "worker.completed".to_string(),
@@ -1072,4 +1073,49 @@ fn coordinated_ingress_fences_new_work_and_socket_shutdown() {
     let mut lock = socket.into_os_string();
     lock.push(".lock");
     std::fs::remove_file(lock).unwrap();
+}
+
+/// Legacy clients omit urgency, and urgent custody requires the injection grant.
+#[test]
+fn urgent_legacy_socket_requires_inject_permission_and_keeps_legacy_replays() {
+    let dir = TempDir::new("svc-urgent");
+    let mut config = test_config(&dir);
+    config.socket = std::env::temp_dir().join(format!("urg-{}.sock", std::process::id()));
+    config.grants[0].modes.push("inject".into());
+    let running = service::start(config).unwrap();
+    let socket = running.socket_path();
+    let mut client = bridge_client::BridgeClient::connect(socket).unwrap();
+    let normal = body("legacy-event");
+    let wire = serde_json::to_value(Request::Publish {
+        token: Token::new(GRANT_TOKEN),
+        event: Box::new(normal.clone()),
+    })
+    .unwrap();
+    assert!(wire["event"].get("urgent").is_none());
+    let Response::Published { receipt } = raw_round_trip(socket, &wire.to_string()) else {
+        panic!("legacy publication must be accepted");
+    };
+    let replay = client.publish(GRANT_TOKEN, &normal).unwrap();
+    assert_eq!(receipt.envelope_hash, replay.envelope_hash);
+    assert!(replay.replayed);
+    let urgent = PublishBody {
+        urgent: true,
+        ..body("urgent-event")
+    };
+    assert_eq!(
+        client.publish(SECOND_TOKEN, &urgent).unwrap_err().class,
+        "forbidden"
+    );
+    assert!(
+        client
+            .status(SECOND_TOKEN, "urgent-event")
+            .unwrap()
+            .0
+            .is_none()
+    );
+    client.publish(GRANT_TOKEN, &urgent).unwrap();
+    let (_, evidence) = client.status(GRANT_TOKEN, "urgent-event").unwrap();
+    assert!(evidence.unwrap().urgent);
+    running.shutdown();
+    running.join();
 }

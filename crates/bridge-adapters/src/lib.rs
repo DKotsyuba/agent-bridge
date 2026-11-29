@@ -51,6 +51,7 @@ pub mod owner;
 pub mod owner_only;
 pub mod registry;
 pub mod server;
+mod timing;
 
 /// Private coordinator protocol for the Linux system service.
 #[cfg(target_os = "linux")]

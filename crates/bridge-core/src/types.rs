@@ -789,6 +789,9 @@ pub struct Envelope {
     pub kind: Kind,
     /// Requested delivery mode (the effective mode is recorded per attempt).
     pub mode: Mode,
+    /// Requests delivery at the recipient’s next tool boundary when available.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     /// Coalescing policy and its group/revision fields.
     pub policy: Policy,
     /// Bounded UTF-8 payload.
@@ -816,6 +819,9 @@ struct RawEnvelope {
     kind: Kind,
     /// Mode as received.
     mode: Mode,
+    /// Urgency as received; absent in legacy canonical bytes.
+    #[serde(default)]
+    urgent: bool,
     /// Policy as received.
     policy: Policy,
     /// Payload as received.
@@ -838,6 +844,7 @@ impl TryFrom<RawEnvelope> for Envelope {
             recipient: raw.recipient,
             kind: raw.kind,
             mode: raw.mode,
+            urgent: raw.urgent,
             policy: raw.policy,
             payload: raw.payload,
             metadata: raw.metadata,
@@ -876,6 +883,7 @@ impl Envelope {
             recipient,
             kind,
             mode,
+            urgent: false,
             policy,
             payload,
             metadata,
@@ -908,6 +916,13 @@ impl Envelope {
             expiry.validate()?;
         }
         self.recipient.validate()?;
+        if self.urgent
+            && (self.mode != Mode::Message || matches!(self.policy, Policy::Latest { .. }))
+        {
+            return Err(CoreError::InvalidEnvelope(
+                "urgent requires message mode and a lossless policy".into(),
+            ));
+        }
         self.policy.validate()?;
         validate_metadata(&self.metadata)?;
         Ok(())

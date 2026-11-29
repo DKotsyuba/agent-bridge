@@ -143,6 +143,7 @@ fn observe_cli_is_explicit_read_only_and_content_free() {
             .publish(
                 producer,
                 &PublishBody {
+                    urgent: false,
                     event_id: format!("event-{seq}"),
                     recipient: NativeAddress::new(
                         "PRIVATE_HOST",

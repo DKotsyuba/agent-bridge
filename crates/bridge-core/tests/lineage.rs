@@ -85,6 +85,7 @@ fn config(dir: &TempDir) -> Config {
 /// A latest-snapshot body on `diag` at `revision` with optional project.
 fn latest_body(event: &str, revision: u64) -> PublishBody {
     PublishBody {
+        urgent: false,
         event_id: event.to_string(),
         recipient: recipient(),
         kind: "diagnostics.view".to_string(),

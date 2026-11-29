@@ -34,14 +34,14 @@ use std::io::{BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dispatch::{
-    DispatchCarrier, DispatchReport, DispatchTiming, attest_guarded, dispatch_message, lock_storage,
+    DispatchCarrier, DispatchReport, DispatchTiming, attest_guarded, lock_storage,
 };
 use crate::recovery::{
     DeliveryState, EvidenceTier, HoldView, IncidentPage, IncidentView, LineageScope, RetentionView,
@@ -255,6 +255,9 @@ pub struct PublishBody {
     pub kind: String,
     /// Requested delivery mode.
     pub mode: Mode,
+    /// Requests delivery at the recipient’s next tool boundary when available.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     /// Coalescing policy.
     pub policy: Policy,
     /// Bounded payload text.
@@ -358,6 +361,15 @@ pub enum Request {
         event: Box<PublishBody>,
         /// Trusted relay origin, never inferred from metadata.
         sender: crate::managed::ManagedSender,
+    },
+    /// Publish urgent custody; old daemons reject this operation before acceptance.
+    PublishUrgent {
+        /// Publisher grant credential.
+        token: Token,
+        /// Exact immutable urgent event.
+        event: Box<PublishBody>,
+        /// Optional grant-authorized relay origin.
+        sender: Option<crate::managed::ManagedSender>,
     },
     /// Read retained reports for an exact sender through a trusted relay grant.
     SenderReports {
@@ -686,6 +698,8 @@ type BoxedCarrier = Box<dyn DispatchCarrier + Send>;
 struct ServiceState {
     /// The custody store; its lock also fences shutdown against publishes.
     storage: Mutex<Storage>,
+    /// Wakes the standalone dispatch loop at shutdown.
+    dispatch_wake: mpsc::SyncSender<()>,
     /// Validated grants.
     authorizer: Arc<crate::ProducerAuthorizer>,
     /// Connection and timeout bounds (see [`Limits`]).
@@ -728,6 +742,7 @@ impl ServiceState {
     fn stop(&self) {
         let _fence = lock_storage(&self.storage);
         self.running.store(false, Ordering::SeqCst);
+        let _ = self.dispatch_wake.try_send(());
     }
 }
 
@@ -799,6 +814,10 @@ fn start_inner(
     let endpoint_lock = acquire_endpoint_lock(&config.socket)?;
     let mut storage = Storage::open(&config.database, config.limits)?;
     storage.set_ingress_active(!coordinated);
+    let (dispatch_wake, wake) = mpsc::sync_channel(1);
+    if !coordinated {
+        storage.accepted = Some(dispatch_wake.clone());
+    }
     storage.universal_limits = config.universal_limits;
     storage
         .install_producer_authorizer(Arc::clone(&authorizer))
@@ -825,6 +844,7 @@ fn start_inner(
         .map_err(|error| io_failure(format!("cannot set socket non-blocking: {error}")))?;
     let state = Arc::new(ServiceState {
         storage: Mutex::new(storage),
+        dispatch_wake,
         authorizer,
         limits: config.limits,
         running: AtomicBool::new(true),
@@ -858,7 +878,7 @@ fn start_inner(
         Some(
             std::thread::Builder::new()
                 .name("bridge-maintenance".into())
-                .spawn(move || maintenance_loop(&maintenance_state))
+                .spawn(move || maintenance_loop(&maintenance_state, wake))
                 .map_err(|error| {
                     state.stop();
                     io_failure(format!("cannot spawn maintenance thread: {error}"))
@@ -879,6 +899,17 @@ fn io_failure(detail: String) -> CoreError {
 }
 
 impl Running {
+    /// Subscribes to coalesced custody commits before coordinated ingress is activated.
+    pub fn coordinated_acceptance(&self) -> Option<mpsc::Receiver<()>> {
+        let mut storage = lock_storage(&self.state.storage);
+        if !self.state.coordinated || storage.accepted.is_some() {
+            return None;
+        }
+        let (sender, wake) = mpsc::sync_channel(1);
+        storage.accepted = Some(sender);
+        Some(wake)
+    }
+
     /// The bound socket path for clients.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
@@ -1347,6 +1378,9 @@ fn serve_v1_line(state: &ServiceState, line: &str) -> Option<Vec<u8>> {
                     Op::Publish(body) => storage
                         .publish_v1(credential, body, &current_unix_millis)
                         .map(Out::Publish),
+                    Op::PublishUrgent(body) => storage
+                        .publish_v1(credential, body, &current_unix_millis)
+                        .map(Out::PublishUrgent),
                     Op::Status(body) => storage
                         .status_v1(credential, &body.selector, current_unix_millis())
                         .map(Out::Status),
@@ -1432,6 +1466,19 @@ fn serve(state: &ServiceState, request: Request) -> Result<Response, Refusal> {
             event,
             sender,
         } => serve_publish(state, &token, &event, Some(&sender)),
+        Request::PublishUrgent {
+            token,
+            event,
+            sender,
+        } => {
+            if !event.urgent {
+                return Err(Refusal::new(
+                    "invalid",
+                    "urgent publication requires urgent=true",
+                ));
+            }
+            serve_publish(state, &token, &event, sender.as_ref())
+        }
         Request::SenderReports {
             token,
             sender,
@@ -1802,8 +1849,15 @@ fn serve_publish(
         "this policy",
     )?;
 
+    if body.urgent {
+        authorize(
+            grant.modes.iter().any(|allowed| allowed == "inject"),
+            "urgent injection",
+        )?;
+    }
+
     // Bridge stamps the authenticated publisher; the body never carries one.
-    let envelope = Envelope::new(
+    let mut envelope = Envelope::new(
         PublisherId::new(grant.publisher.clone())?,
         EventId::new(body.event_id.clone())?,
         body.recipient.clone(),
@@ -1814,6 +1868,7 @@ fn serve_publish(
         body.metadata.clone(),
         body.expires_at,
     )?;
+    envelope.urgent = body.urgent;
 
     let mut storage = lock_storage(&state.storage);
     // The stop flag is read under the storage lock: `stop` flips it under
@@ -1869,18 +1924,31 @@ fn serve_status(state: &ServiceState, token: &str, event_id: &str) -> Result<Res
 /// eligible work (see [`Storage::recipients_with_work`] for what the rotation
 /// does and does not promise). Failures are logged and retried next pass;
 /// nothing here replays an uncertain hand-off.
-fn maintenance_loop(state: &ServiceState) {
+fn maintenance_loop(state: &ServiceState, wake: mpsc::Receiver<()>) {
     let mut next_pass = Instant::now();
     while state.running.load(Ordering::SeqCst) {
-        if Instant::now() < next_pass {
-            std::thread::sleep(Duration::from_millis(50));
+        let periodic = Instant::now() >= next_pass;
+        if periodic {
+            next_pass = Instant::now() + MAINTENANCE_INTERVAL;
+        } else if wake
+            .recv_timeout(next_pass.saturating_duration_since(Instant::now()))
+            .is_err()
+        {
             continue;
         }
-        next_pass = Instant::now() + MAINTENANCE_INTERVAL;
+        if !state.running.load(Ordering::SeqCst) {
+            break;
+        }
         // A panic in maintenance or in a carrier must not end the recovery
         // loop: it is logged and the next pass retries.
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| maintenance_pass(state)))
-            .is_err()
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if periodic {
+                maintenance_pass(state);
+            } else {
+                dispatch_pass(state);
+            }
+        }))
+        .is_err()
         {
             log_event("error", "maintenance_panicked", &[]);
         }
@@ -1973,14 +2041,14 @@ fn dispatch_pass(state: &ServiceState) {
         let mut reasons: Vec<String> = Vec::new();
         let serving = carriers.iter_mut().find_map(|carrier| {
             match attest_guarded(carrier.as_mut(), &recipient) {
-                Ok(_) => Some(carrier),
+                Ok(attestation) => Some((carrier, attestation)),
                 Err(reason) => {
                     reasons.push(reason.chars().take(REFUSAL_REASON_CHARS).collect());
                     None
                 }
             }
         });
-        let Some(carrier) = serving else {
+        let Some((carrier, attestation)) = serving else {
             let reason = format!("no carrier attests this endpoint: {}", reasons.join("; "));
             if let Err(error) =
                 lock_storage(&state.storage).record_hold(&recipient, &reason, current_unix_millis())
@@ -1989,13 +2057,15 @@ fn dispatch_pass(state: &ServiceState) {
             }
             continue;
         };
+        let mut selected = Some(attestation);
         for _ in 0..ATTEMPTS_PER_RECIPIENT {
-            match dispatch_message(
+            match crate::dispatch::dispatch_message_selected(
                 &state.storage,
                 carrier.as_mut(),
                 &recipient,
                 &current_unix_millis,
                 &timing,
+                selected.take(),
             ) {
                 Ok(DispatchReport::Sent { .. }) => {}
                 Ok(DispatchReport::Idle | DispatchReport::Held(_)) => break,

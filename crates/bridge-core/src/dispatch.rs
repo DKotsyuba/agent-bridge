@@ -28,14 +28,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::framing::{MAX_FRAMED_BYTES, frame_with_senders};
 use crate::recovery::{bound_text, open_incident_in, record_evidence_row, resolve_hold_incidents};
-use crate::storage::{Storage, bump_counter, corrupt, delivery, from_sql, to_sql};
+use crate::storage::{Storage, bump_counter, corrupt, delivery, from_sql, source_tag, to_sql};
 use crate::types::{CoreError, Envelope, Mode, NativeAddress, sha256_hex};
 
-/// A keep_all event is treated as this much older than it is when ordering
-/// candidates, so a snapshot that has waited longer than the boost is
-/// served before newer keep_all traffic (non-starvation) while keep_all
-/// still wins among events of similar age.
-const KEEP_ALL_BOOST_MS: i64 = 30_000;
+/// Shared selection order. Aged normal events go first in acceptance order,
+/// then urgent events. Fresh normal work retains its KEEP_ALL boost.
+/// Parameters match ELIGIBLE: ?1 is the recipient and ?2 is the clock in ms.
+const DISPATCH_ORDER: &str = "CASE WHEN e.urgent = 0 AND e.accepted_at_ms <= ?2 - 30000 THEN 0
+          WHEN e.urgent = 1 THEN 1 ELSE 2 END,
+    e.accepted_at_ms - CASE WHEN e.urgent = 0 AND e.accepted_at_ms > ?2 - 30000
+                       AND e.policy_class = 'keep_all' THEN 30000 ELSE 0 END,
+    CASE WHEN e.urgent = 0 AND e.accepted_at_ms > ?2 - 30000
+               AND e.policy_class = 'keep_all' THEN 0 ELSE 1 END, e.acceptance_seq";
 
 /// Largest number of events frozen into one manifest.
 const MAX_MANIFEST_MEMBERS: usize = 32;
@@ -411,6 +415,9 @@ pub struct AttemptRecord {
     pub duplicate_risk: bool,
     /// Creation time in Unix epoch milliseconds.
     pub created_ms: u64,
+    /// Age of the first frozen member at reservation, for diagnostic timings only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_to_dispatch_ms: Option<u64>,
     /// Last update time in Unix epoch milliseconds.
     pub updated_ms: u64,
     /// Free-form evidence/audit note (never a secret).
@@ -429,6 +436,11 @@ pub enum Outcome {
     /// Native queue/inbox accepted; `evidence` names the positive fact.
     NativeAccepted {
         /// Positive evidence description (tier, not prose proof).
+        evidence: String,
+    },
+    /// The exact hand-off was observed as conversation input.
+    ContextObserved {
+        /// Positive transcript evidence description.
         evidence: String,
     },
     /// Held non-terminally; recheck no later than `recheck_ms`.
@@ -649,20 +661,19 @@ const RESUME_HISTORY_GATE: &str = " AND NOT EXISTS (
     WHERE am.publisher_id=e.publisher_id AND am.event_id=e.event_id
       AND a.note LIKE 'resume_accepted_no_message:%')";
 
-/// The requested modes a path may take for the observed lifecycle.
-///
-/// Inject takes inject and auto events. Message takes message events, and
-/// auto events while positively inactive or when the exact Codex owner will
-/// atomically check idle at handoff.
-fn path_modes(mode: EffectiveMode, attestation: &Attestation) -> &'static str {
+/// Selects normal modes and admits urgent work only on its qualified path.
+fn path_modes(mode: EffectiveMode, attestation: &Attestation, tool_boundary: bool) -> &'static str {
     match mode {
-        EffectiveMode::Inject => "('inject','auto')",
-        EffectiveMode::Message
-            if attestation.lifecycle == Lifecycle::Inactive || owner_recheck(attestation) =>
-        {
-            "('message','auto')"
+        EffectiveMode::Inject if tool_boundary => "(e.urgent = 1 OR e.mode IN ('inject','auto'))",
+        EffectiveMode::Inject => "e.mode IN ('inject','auto')",
+        EffectiveMode::Message if attestation.lifecycle == Lifecycle::Inactive => {
+            "e.mode IN ('message','auto')"
         }
-        EffectiveMode::Message => "('message')",
+        EffectiveMode::Message if owner_recheck(attestation) => "e.mode IN ('message','auto')",
+        EffectiveMode::Message if attestation.capabilities.inject => {
+            "e.mode = 'message' AND e.urgent = 0"
+        }
+        EffectiveMode::Message => "e.mode = 'message'",
     }
 }
 
@@ -946,21 +957,34 @@ fn load_envelope(
     publisher: &str,
     event_id: &str,
 ) -> Result<(Envelope, u64, Option<String>), CoreError> {
-    let (bytes, hash, accepted_at_ms, sender_address): (Vec<u8>, String, i64, Option<String>) =
-        connection
-            .query_row(
-                "SELECT e.envelope_json, e.envelope_hash, e.accepted_at_ms, m.feedback_sender
+    let (bytes, hash, accepted_at_ms, sender_address, urgent): (
+        Vec<u8>,
+        String,
+        i64,
+        Option<String>,
+        bool,
+    ) = connection
+        .query_row(
+            "SELECT e.envelope_json, e.envelope_hash, e.accepted_at_ms, m.feedback_sender, e.urgent
              FROM events e LEFT JOIN managed_deliveries m USING(publisher_id,event_id)
              WHERE e.publisher_id = ?1 AND e.event_id = ?2",
-                params![publisher, event_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .map_err(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => {
-                    CoreError::Fence(format!("no such event {publisher}/{event_id}"))
-                }
-                other => CoreError::from(other),
-            })?;
+            params![publisher, event_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => {
+                CoreError::Fence(format!("no such event {publisher}/{event_id}"))
+            }
+            other => CoreError::from(other),
+        })?;
     if bytes.is_empty() {
         return Err(corrupt(format!(
             "payload of {publisher}/{event_id} was compacted and cannot be dispatched"
@@ -971,6 +995,7 @@ fn load_envelope(
     if envelope.envelope_hash().as_str() != hash
         || envelope.publisher.as_str() != publisher
         || envelope.event_id.as_str() != event_id
+        || envelope.urgent != urgent
     {
         return Err(corrupt(format!(
             "stored {publisher}/{event_id} no longer matches its frozen hash or key"
@@ -1006,17 +1031,6 @@ fn quarantine(
         now_ms,
     )?;
     Ok(())
-}
-
-/// Reads the registered source tag for a publisher.
-fn source_tag(connection: &Connection, publisher: &str) -> Result<Option<String>, CoreError> {
-    Ok(connection
-        .query_row(
-            "SELECT tag FROM source_tags WHERE publisher_id = ?1",
-            params![publisher],
-            |row| row.get(0),
-        )
-        .optional()?)
 }
 
 /// Loads a full attempt record, or `None` when the attempt does not exist.
@@ -1101,11 +1115,17 @@ pub(crate) fn load_attempt(
         return Ok(None);
     };
     let mut members_statement = connection.prepare(
-        "SELECT publisher_id, event_id, envelope_hash FROM attempt_members
-         WHERE attempt_seq = ?1 ORDER BY ordinal",
+        "SELECT member.publisher_id, member.event_id, member.envelope_hash,
+                CASE WHEN member.ordinal = 0 THEN event.accepted_at_ms END
+         FROM attempt_members member LEFT JOIN events event USING (publisher_id, event_id)
+         WHERE member.attempt_seq = ?1 ORDER BY member.ordinal",
     )?;
+    let mut head_accepted_at = None;
     let members: Vec<MemberRef> = members_statement
         .query_map(params![to_sql(attempt_seq)?], |row| {
+            if let Some(accepted) = row.get::<_, Option<i64>>(3)? {
+                head_accepted_at = Some(accepted);
+            }
             Ok(MemberRef {
                 publisher: row.get(0)?,
                 event_id: row.get(1)?,
@@ -1113,6 +1133,7 @@ pub(crate) fn load_attempt(
             })
         })?
         .collect::<Result<_, _>>()?;
+    let created_ms = from_sql(created)?;
     Ok(Some(AttemptRecord {
         fence: AttemptFence {
             attempt_seq,
@@ -1133,7 +1154,11 @@ pub(crate) fn load_attempt(
         lease_expires_ms: lease.map(from_sql).transpose()?,
         recheck_ms: recheck.map(from_sql).transpose()?,
         duplicate_risk: risk != 0,
-        created_ms: from_sql(created)?,
+        created_ms,
+        accept_to_dispatch_ms: head_accepted_at
+            .map(from_sql)
+            .transpose()?
+            .map(|accepted| created_ms.saturating_sub(accepted)),
         updated_ms: from_sql(updated)?,
         note,
     }))
@@ -1251,6 +1276,7 @@ fn reserve_in(
     mode: EffectiveMode,
     now_ms: u64,
     timing: &DispatchTiming,
+    tool_boundary: bool,
 ) -> Result<Selection, CoreError> {
     attestation.address.validate()?;
     let recipient = attestation.address.to_canonical_string();
@@ -1266,8 +1292,9 @@ fn reserve_in(
     if let Some(reason) = hold {
         let waiting: bool = tx.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM events e WHERE {ELIGIBLE}{resume_gate} AND e.mode IN {})",
-                widest_modes(mode)
+                "SELECT EXISTS (SELECT 1 FROM events e WHERE {ELIGIBLE}{resume_gate} AND (e.mode IN {} OR (e.urgent = 1 AND {})) )",
+                widest_modes(mode),
+                tool_boundary
             ),
             params![recipient, now],
             |row| row.get(0),
@@ -1281,22 +1308,20 @@ fn reserve_in(
     }
 
     let conditional_owner = mode == EffectiveMode::Message && owner_recheck(attestation);
-    let modes = path_modes(mode, attestation);
+    let modes = path_modes(mode, attestation, tool_boundary);
     // Head selection loop: a `latest` head whose producer lost lineage
     // authority is held visibly (delivery + retained incident) and skipped,
     // so stale old-producer snapshots can never be selected after an
     // audited transfer or an ambiguous migration. The loop is bounded by
     // the eligible set size.
-    let (head_publisher, head_event, policy_class, scope) = loop {
-        let head: Option<(String, String, String, String, String)> = tx
+    let (head_publisher, head_event, policy_class, scope, urgent) = loop {
+        let head: Option<(String, String, String, String, String, bool)> = tx
             .query_row(
                 &format!(
-                    "SELECT e.publisher_id, e.event_id, e.policy_class, e.scope_key, e.lineage_key
+                    "SELECT e.publisher_id, e.event_id, e.policy_class, e.scope_key, e.lineage_key, e.urgent
                      FROM events e
-                     WHERE {ELIGIBLE}{resume_gate} AND e.mode IN {modes}
-                     ORDER BY e.accepted_at_ms
-                              - CASE e.policy_class WHEN 'keep_all' THEN {KEEP_ALL_BOOST_MS} ELSE 0 END,
-                              e.acceptance_seq
+                     WHERE {ELIGIBLE}{resume_gate} AND ({modes})
+                     ORDER BY {DISPATCH_ORDER}
                      LIMIT 1"
                 ),
                 params![recipient, now],
@@ -1307,11 +1332,12 @@ fn reserve_in(
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((publisher, event, policy_class, scope, lineage_key)) = head else {
+        let Some((publisher, event, policy_class, scope, lineage_key, urgent)) = head else {
             if !conditional_owner {
                 set_hold(tx, &recipient, None, now_ms)?;
             }
@@ -1337,7 +1363,7 @@ fn reserve_in(
             )?;
             continue;
         }
-        break (publisher, event, policy_class, scope);
+        break (publisher, event, policy_class, scope, urgent);
     };
 
     let owner_hold_reason = if conditional_owner {
@@ -1354,11 +1380,11 @@ fn reserve_in(
     if policy_class == "batch" {
         let mut statement = tx.prepare(&format!(
             "SELECT e.publisher_id, e.event_id FROM events e
-             WHERE {ELIGIBLE}{resume_gate} AND e.mode IN {modes} AND e.scope_key = ?3
+             WHERE {ELIGIBLE}{resume_gate} AND ({modes}) AND e.scope_key = ?3 AND e.urgent = ?4
              ORDER BY e.acceptance_seq LIMIT {MAX_MANIFEST_MEMBERS}"
         ))?;
         candidates = statement
-            .query_map(params![recipient, now, scope], |row| {
+            .query_map(params![recipient, now, scope, urgent], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?
             .collect::<Result<_, _>>()?;
@@ -1414,7 +1440,12 @@ fn reserve_in(
     let manifest = frame_with_senders(members.iter().map(FramedMember::render_input))?;
     debug_assert!(manifest.len() <= MAX_FRAMED_BYTES);
     let manifest_hash = sha256_hex(manifest.as_bytes());
-    let requested_mode = members[0].envelope.mode;
+    // Preserve the carrier's idle-only AUTO fence when injection is available.
+    let requested_mode = if urgent && (attestation.capabilities.inject || conditional_owner) {
+        Mode::Auto
+    } else {
+        members[0].envelope.mode
+    };
 
     let mut duplicate_risk = false;
     for FramedMember {
@@ -1601,11 +1632,11 @@ impl Storage {
     /// non-addressed actor ([`CoreError::Fence`]). A pause (message path),
     /// an unloaded capability, an unknown or disconnected recipient or a
     /// pending approval are returned as a visible [`Selection::Held`] with a
-    /// durable hold record — never as an invocation. Otherwise the most
-    /// urgent eligible pending event is chosen (keep_all first, aged
-    /// snapshots not starved; dependents wait for their predecessors;
-    /// expired events are never taken), batch siblings are frozen with it
-    /// in acceptance order, the manifest is rendered under each member's
+    /// durable hold record — never as an invocation. Urgent work takes
+    /// precedence over fresh normal work. After 30 seconds, eligible normal
+    /// events move ahead of all urgent events in acceptance order. Dependents still
+    /// wait for predecessors, and expired events are ineligible. Batch siblings
+    /// are frozen in acceptance order under each member's
     /// registered source tag, and the attempt is stored as `reserved` with
     /// recipient, actor, endpoint epoch, granted capabilities, effective
     /// path, manifest bytes, manifest hash and hand-off deadline.
@@ -1625,7 +1656,7 @@ impl Storage {
     ) -> Result<Selection, CoreError> {
         timing.validate()?;
         let tx = self.begin()?;
-        let selection = reserve_in(&tx, attestation, mode, now_ms, timing)?;
+        let selection = reserve_in(&tx, attestation, mode, now_ms, timing, true)?;
         tx.commit()?;
         Ok(selection)
     }
@@ -1646,9 +1677,27 @@ impl Storage {
         now_ms: u64,
         timing: &DispatchTiming,
     ) -> Result<Selection, CoreError> {
+        self.drain_hook(attestation, now_ms, timing, true)
+    }
+
+    /// Drains a qualified hook, admitting urgent work only at a tool boundary.
+    pub fn drain_hook(
+        &mut self,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+    ) -> Result<Selection, CoreError> {
         timing.validate()?;
         let tx = self.begin()?;
-        let selection = reserve_in(&tx, attestation, EffectiveMode::Inject, now_ms, timing)?;
+        let selection = reserve_in(
+            &tx,
+            attestation,
+            EffectiveMode::Inject,
+            now_ms,
+            timing,
+            tool_boundary,
+        )?;
         let selection = match selection {
             Selection::Attempt(record) => {
                 invoke_in(&tx, record.fence.attempt_seq, now_ms)?;
@@ -1739,6 +1788,23 @@ impl Storage {
             return release(
                 tx,
                 "the recipient is no longer inactive; auto waits for its hook".into(),
+            );
+        }
+        if record.effective_mode == EffectiveMode::Message
+            && record.granted == "message"
+            && !owner_recheck(attestation)
+            && attestation.lifecycle == Lifecycle::Active
+            && attestation.capabilities.inject
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM attempt_members m JOIN events e
+                 USING (publisher_id,event_id) WHERE m.attempt_seq = ?1 AND e.urgent = 1)",
+                params![to_sql(fence.attempt_seq)?],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return release(
+                tx,
+                "urgent message waits for the recipient's tool boundary".into(),
             );
         }
         // Cheap pre-invocation lineage authority fence: a `latest` member
@@ -1912,6 +1978,7 @@ impl Storage {
             && !matches!(
                 outcome,
                 Outcome::NativeAccepted { .. }
+                    | Outcome::ContextObserved { .. }
                     | Outcome::HookSubmitted { .. }
                     | Outcome::KnownUnsent { .. }
                     | Outcome::DeferredKnownUnsent { .. }
@@ -2021,7 +2088,7 @@ impl Storage {
     }
 
     /// Selects the next dispatchable pending events for one recipient with
-    /// keep_all priority and anti-starvation aging, for diagnostics.
+    /// urgency and 30-second aging, for diagnostics.
     ///
     /// Ignores mode, lifecycle and path gating; superseded, expired,
     /// reserved and handed-off events and retired lifetimes are never listed.
@@ -2036,19 +2103,24 @@ impl Storage {
                AND NOT EXISTS (SELECT 1 FROM delivery_scopes s
                    WHERE s.producer = e.publisher_id AND s.scope_key = e.delivery_scope_key
                      AND s.closed_ms IS NOT NULL AND s.action = 'retire_unhanded')
-             ORDER BY accepted_at_ms
-                      - CASE policy_class WHEN 'keep_all' THEN {KEEP_ALL_BOOST_MS} ELSE 0 END,
-                      acceptance_seq
-             LIMIT ?2"
+             ORDER BY {DISPATCH_ORDER}
+             LIMIT ?3"
         ))?;
         let rows = statement
-            .query_map(params![recipient, to_sql(limit as u64)?], |row| {
-                Ok(PendingEvent {
-                    publisher: row.get(0)?,
-                    event_id: row.get(1)?,
-                    policy_class: row.get(2)?,
-                })
-            })?
+            .query_map(
+                params![
+                    recipient,
+                    to_sql(crate::service::current_unix_millis())?,
+                    to_sql(limit as u64)?
+                ],
+                |row| {
+                    Ok(PendingEvent {
+                        publisher: row.get(0)?,
+                        event_id: row.get(1)?,
+                        policy_class: row.get(2)?,
+                    })
+                },
+            )?
             .collect::<Result<_, _>>()?;
         Ok(rows)
     }
@@ -2097,6 +2169,25 @@ pub(crate) fn apply_outcome(
             evidence.clone(),
             None,
         ),
+        Outcome::ContextObserved { evidence } => {
+            if let Some(member) = record.members.first() {
+                record_evidence_row(
+                    tx,
+                    &member.publisher,
+                    &member.event_id,
+                    seq,
+                    "context_observed",
+                    evidence,
+                    now_ms,
+                )?;
+            }
+            (
+                AttemptState::NativeAccepted,
+                "native_accepted",
+                evidence.clone(),
+                None,
+            )
+        }
         Outcome::NativeHeld { recheck_ms } => (
             AttemptState::NativeHeld,
             "native_held",
@@ -2614,7 +2705,19 @@ pub fn dispatch_message(
     clock: &dyn Fn() -> u64,
     timing: &DispatchTiming,
 ) -> Result<DispatchReport, CoreError> {
-    let attestation = match attest_guarded(carrier, recipient) {
+    dispatch_message_selected(storage, carrier, recipient, clock, timing, None)
+}
+
+/// Dispatches once, reusing only the attestation just obtained during carrier selection.
+pub(crate) fn dispatch_message_selected(
+    storage: &Mutex<Storage>,
+    carrier: &mut dyn DispatchCarrier,
+    recipient: &NativeAddress,
+    clock: &dyn Fn() -> u64,
+    timing: &DispatchTiming,
+    selected: Option<Attestation>,
+) -> Result<DispatchReport, CoreError> {
+    let attestation = match selected.map_or_else(|| attest_guarded(carrier, recipient), Ok) {
         Ok(attestation) => attestation,
         Err(reason) => {
             let reason = format!("endpoint attestation failed: {reason}");

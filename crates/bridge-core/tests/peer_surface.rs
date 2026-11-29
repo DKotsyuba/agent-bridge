@@ -86,6 +86,7 @@ fn config(dir: &TempDir) -> Config {
 /// A valid publish body.
 fn body(event: &str) -> PublishBody {
     PublishBody {
+        urgent: false,
         event_id: event.to_string(),
         recipient: recipient(),
         kind: "worker.completed".to_string(),

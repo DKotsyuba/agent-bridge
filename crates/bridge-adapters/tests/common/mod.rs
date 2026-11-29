@@ -259,7 +259,19 @@ impl Lab {
 
     /// Publishes one synthetic event.
     pub fn publish(&self, event_id: &str, to: &NativeAddress, mode: Mode, payload: &str) {
-        let envelope = Envelope::new(
+        self.publish_class(event_id, to, mode, payload, false);
+    }
+
+    /// Publishes synthetic normal or urgent work to the fixture store.
+    pub fn publish_class(
+        &self,
+        event_id: &str,
+        to: &NativeAddress,
+        mode: Mode,
+        payload: &str,
+        urgent: bool,
+    ) {
+        let mut envelope = Envelope::new(
             PublisherId::new(PUBLISHER).unwrap(),
             EventId::new(event_id).unwrap(),
             to.clone(),
@@ -271,6 +283,7 @@ impl Lab {
             None,
         )
         .unwrap();
+        envelope.urgent = urgent;
         self.storage
             .lock()
             .unwrap()

@@ -117,9 +117,33 @@ component cannot supply this contract; deploy matching launcher and component.
 Commit an event id and an immutable publication intention together with the domain
 outcome, then call `publish(exchange_id, PublishParams { destination:
 Destination::Route { route_key }, event_id, kind, payload, mode, policy, metadata,
-expires_at_ms, delivery_scope_key })`. Metadata is bounded generic text and `bridge.*`
+expires_at_ms, delivery_scope_key, urgent })`. Metadata is bounded generic text and `bridge.*`
 keys are reserved. A `delivery_scope_key` is a producer-owned lifetime, distinct from
 the caller, destination and route.
+
+For Run, Pool, and other socket publishers, producer API v1 is unchanged.
+Check authenticated `capabilities.operations` for `publish_urgent`
+(`bridge_sdk::publication::URGENT_PUBLICATION_CAPABILITY`) before sending
+`urgent: true` in `publish_urgent` params. The SDK selects this operation
+when urgency is true. Omit urgency or set it to false for normal traffic. Urgent intent requires `mode: "message"` and a lossless
+`keep_all` or `batch` policy. Both the grant and any frozen route must
+permit `message` and `inject`; otherwise Bridge rejects the publication.
+Include urgency in the intention you persist and replay. Omitted and false
+have the same canonical bytes as older requests.
+
+Urgent work takes a qualified PostToolUse hook while the recipient is
+active. An idle recipient uses the normal native queue, as does a binding
+that lacks injection. The event's v1 `delivery.note` begins with `urgent`
+or `urgent_fallback` (optionally followed by `: ` and an attempt note).
+Use the existing delivery disposition and evidence tiers to determine
+whether the hand-off happened. Fallback never replays a possible effect.
+
+Batch policy groups already eligible work in the existing publisher,
+recipient, kind, mode, project/task, group, and delivery lifetime scope.
+Urgency is also matched. Each batch follows acceptance order, with a
+32-member and 96 KiB frame limit, and preserves each member's custody and
+evidence. Bridge does not wait to fill a batch. `keep_all` still selects
+one event per attempt.
 
 A successful receipt proves durable Bridge custody for that exact intention. It does
 not prove native acceptance, model visibility or domain processing. Once custody is

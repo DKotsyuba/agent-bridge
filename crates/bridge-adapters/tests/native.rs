@@ -803,6 +803,80 @@ fn claude_changed_executable_holds_before_write_and_rejects_late_receipt() {
     }
 }
 
+/// An exact transcript observation returns directly from a silent native send.
+#[test]
+fn claude_transcript_settles_inside_callback_window() {
+    let lab = Lab::new("early-transcript");
+    let session = "sess-early";
+    let address = lab.claude_address(session);
+    let timing = ClaudeTiming {
+        receipt_wait: Duration::from_secs(8),
+        close_interval: Duration::from_secs(30),
+        ..ClaudeTiming::default()
+    };
+    let mut carrier = ClaudeLaterCarrier::new(
+        Arc::clone(&lab.registry),
+        Arc::clone(&lab.storage) as Arc<dyn Custody>,
+        timing,
+    )
+    .unwrap();
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    harness.cmd(json!({"cmd":"inbox","session_id":session,"behavior":"none"}));
+    let path = lab.claude_store.join("early.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let mut start = hook("SessionStart", session);
+    start["transcript_path"] = json!(path);
+    harness.hook(&lab.socket, Harness::CLAUDE_CODE, start);
+    harness.hook(&lab.socket, Harness::CLAUDE_CODE, hook("Stop", session));
+    lab.publish("evt-early", &address, Mode::Message, "silent input");
+
+    let started = std::time::Instant::now();
+    let report = std::thread::scope(|scope| {
+        let send = scope.spawn(|| {
+            dispatch_message(
+                &lab.storage,
+                &mut carrier,
+                &address,
+                &now,
+                &DispatchTiming::default(),
+            )
+        });
+        let mut seen = serde_json::Value::Null;
+        assert!(eventually(2_000, || {
+            seen = harness.cmd(json!({"cmd":"frames"}));
+            seen["frames"][0]["from"].is_string()
+        }));
+        // The append comes after the initial check, well before the recovery scan.
+        std::thread::sleep(Duration::from_millis(120));
+        let frame = &seen["frames"][0];
+        let input = json!({"type":"user","sessionId":session,
+            "origin":{"kind":"peer","from":frame["from"]},
+            "message":{"content":frame["message"]["content"]}});
+        std::fs::write(&path, format!("{input}\n")).unwrap();
+        send.join().unwrap().unwrap()
+    });
+    assert!(started.elapsed() < timing.receipt_wait);
+    assert_eq!(
+        lab.attempt("evt-early").unwrap().state,
+        AttemptState::NativeAccepted,
+        "{report:?}"
+    );
+    let evidence = lab
+        .storage
+        .lock()
+        .unwrap()
+        .delivery_evidence(PUBLISHER, "evt-early")
+        .unwrap()
+        .unwrap();
+    assert!(
+        evidence
+            .tiers
+            .iter()
+            .any(|entry| entry.tier.as_str() == "context_observed")
+    );
+    harness.stop();
+}
+
 /// Claude later: held then released by the recipient, forged receipts ignored, silence closed only by the exact transcript marker.
 #[test]
 fn claude_later_held_release_receipts_and_transcript_closure() {
@@ -5824,5 +5898,77 @@ fn exact_test(name: &str) -> String {
     match module_path!().split_once("::") {
         Some((_, module)) => format!("{module}::{name}"),
         None => name.to_owned(),
+    }
+}
+
+/// Claude and Codex fixtures inject urgent work only from their own PostToolUse hooks.
+#[test]
+fn urgent_messages_reach_claude_and_codex_at_post_tool_use() {
+    let lab = Lab::new("urg");
+    for (kind, store, address, id) in [
+        (
+            Harness::CLAUDE_CODE,
+            &lab.claude_store,
+            lab.claude_address("urgent-claude"),
+            "claude",
+        ),
+        (
+            Harness::CODEX,
+            &lab.codex_store,
+            lab.codex_address("urgent-codex"),
+            "codex",
+        ),
+    ] {
+        let session = &address.native_session_id;
+        let mut harness = Harnessed::start(kind, store);
+        assert_eq!(
+            harness.hook(&lab.socket, kind, hook("SessionStart", session))["status"],
+            0
+        );
+        let normal_id = format!("normal-{id}");
+        let urgent_id = format!("urgent-{id}");
+        lab.publish(&normal_id, &address, Mode::Message, "normal backlog");
+        lab.publish_class(
+            &urgent_id,
+            &address,
+            Mode::Message,
+            "urgent correction",
+            true,
+        );
+        for event in [
+            hook("UserPromptSubmit", session),
+            tool_hook("PreToolUse", session, "urgent-call", None),
+        ] {
+            let reply = harness.hook(&lab.socket, kind, event);
+            assert_eq!(reply["stdout"], "", "{reply}");
+            assert!(lab.attempt(&urgent_id).is_none());
+        }
+        let reply = harness.hook(
+            &lab.socket,
+            kind,
+            tool_hook("PostToolUse", session, "urgent-call", None),
+        );
+        assert!(
+            reply["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("urgent correction"),
+            "{reply}"
+        );
+        assert!(
+            !reply["stdout"].as_str().unwrap().contains("normal backlog"),
+            "{reply}"
+        );
+        assert!(lab.attempt(&normal_id).is_none());
+        assert!(eventually(10_000, || lab.attempt(&urgent_id).is_some_and(
+            |attempt| attempt.state == AttemptState::HookSubmitted
+        )));
+        let again = harness.hook(
+            &lab.socket,
+            kind,
+            tool_hook("PostToolUse", session, "next-call", None),
+        );
+        assert_eq!(again["stdout"], "");
+        harness.stop();
     }
 }

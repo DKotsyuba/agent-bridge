@@ -76,7 +76,7 @@ message).
 
 - `bridge_me` → the attested address, endpoint epoch, channel and the
   permitted recipients, modes, kinds, `keep_all` and body bound.
-- `bridge_send(address, message, request_id?, kind?, mode?, expires_at_ms?, as?, reply_to?, priority?)` →
+- `bridge_send(address, message, request_id?, kind?, mode?, urgent?, expires_at_ms?, as?, reply_to?, priority?)` →
   publishes `keep_all` within the configured address scope. Kind defaults to
   `bridge.message`, mode to `message`. The canonical address string is sufficient;
   legacy structured `recipient` and `body` spellings remain supported. If the
@@ -114,6 +114,13 @@ message).
   refused explicitly; nothing is truncated. An identical accepted request
   still replays its original custody identity after expiry; changed content
   conflicts and a new expired identity refuses without admission.
+  Set `urgent: true` for a decision or correction that changes the recipient’s
+  current work, a cancel or stop request, or an answer to a blocking question.
+  The default is false. Urgency requires `mode: "message"` and both send
+  permissions (`message` and `inject`). A qualified active session receives
+  urgency at PostToolUse, after the tool returns. An idle session uses the
+  native message queue. When injection is unavailable the queue is also used,
+  and status records `delivery.urgent_fallback`. `priority` remains a display field.
 - `bridge_status(request_id)` → only the caller's own events: `custody`,
   `native` (`not_handed`, `in_flight`, `native_accepted`, `native_held`,
   `written_no_receipt`, `hook_emitted`, `unknown`, `refused`),
@@ -332,7 +339,7 @@ authorized test delivery; none has happened.
 
 ```sh
 cargo xtask package                     # prints manifest + sums_sha256
-./install.sh --bundle /ABS/dist/agent-bridge-0.8.0+LABEL --sums-sha256 HEX \
+./install.sh --bundle /ABS/dist/agent-bridge-0.9.0+LABEL --sums-sha256 HEX \
   --home /ABS/home --bin-dir /ABS/bin
 bridge service start core  --home H --state S --config daemon.toml
 bridge service start relay --home H --state S --config interfaces.toml
@@ -524,3 +531,11 @@ Reads do not update last-seen, claim attempts, settle incidents or launch models
 
 The synthetic test suite exercises the local contract; it does not qualify any
 live installed Agent Hub, native harness or provider composition.
+
+
+With a configured core publisher grant, the CLI accepts a UTF-8 message on
+stdin with `bridge send --socket PATH --token-file PATH --event-id ID
+--recipient ADDR --kind KIND [--urgent]`. Use the same event ID and intent to
+reconcile a lost response. The legacy Rust client exposes
+`PublishRequest::with_urgent` and uses the `publish_urgent` socket operation
+for urgent custody so an older daemon rejects it before accepting any event.

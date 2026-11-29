@@ -373,6 +373,8 @@ pub(crate) struct Handoff<'a> {
     pub text: &'a str,
     /// The core attempt's absolute hand-off deadline (Unix milliseconds).
     pub deadline_ms: u64,
+    /// Dispatch reservation time for latency measurement.
+    pub dispatch_ms: Option<crate::timing::Dispatch>,
 }
 
 /// Hands one frozen manifest to the validated native owner and returns the
@@ -415,6 +417,7 @@ pub(crate) fn deliver_fenced(
         call_id,
         text,
         deadline_ms: handoff_deadline_ms,
+        dispatch_ms,
     } = *handoff;
     let unsent = |why: &str| Outcome::KnownUnsent {
         evidence: format!("native owner route did not send: {why}"),
@@ -466,6 +469,7 @@ pub(crate) fn deliver_fenced(
         kind,
         deadline,
         handoff_deadline_ms,
+        dispatch_ms,
     )
 }
 
@@ -490,6 +494,7 @@ fn exchange(
     kind: Harness,
     deadline: Instant,
     handoff_deadline_ms: u64,
+    dispatch_ms: Option<crate::timing::Dispatch>,
 ) -> Outcome {
     let possible = |why: &str| Outcome::OutcomeUnknown {
         reason: format!("native owner request may have been written: {why}; never resent"),
@@ -504,19 +509,29 @@ fn exchange(
     if write_all(stream, &frame, deadline).is_err() {
         return possible("write did not complete");
     }
-    let mut head = [0; 4];
-    if read_exact(stream, &mut head, deadline).is_err() {
-        return possible("no receipt header");
-    }
-    let n = u32::from_le_bytes(head) as usize;
-    if n == 0 || n > MAX_FRAME_BYTES {
-        return possible("receipt frame size refused");
-    }
-    let mut receipt = vec![0; n];
-    if read_exact(stream, &mut receipt, deadline).is_err() {
-        return possible("receipt incomplete");
-    }
-    classify(&receipt, call_id, kind)
+    let route = if kind == Harness::CODEX {
+        "codex_owner"
+    } else {
+        "claude_owner"
+    };
+    let written = crate::timing::write(route, dispatch_ms);
+    let outcome = (|| {
+        let mut head = [0; 4];
+        if read_exact(stream, &mut head, deadline).is_err() {
+            return possible("no receipt header");
+        }
+        let n = u32::from_le_bytes(head) as usize;
+        if n == 0 || n > MAX_FRAME_BYTES {
+            return possible("receipt frame size refused");
+        }
+        let mut receipt = vec![0; n];
+        if read_exact(stream, &mut receipt, deadline).is_err() {
+            return possible("receipt incomplete");
+        }
+        classify(&receipt, call_id, kind)
+    })();
+    written.receipt(&outcome);
+    outcome
 }
 
 /// Resolves only the separately named managed v2 locator, without connecting.
@@ -792,6 +807,7 @@ mod tests {
                 Harness::CODEX,
                 Instant::now() + Duration::from_secs(2),
                 u64::MAX,
+                None,
             );
             server.join().unwrap();
             assert_eq!(
@@ -821,6 +837,7 @@ mod tests {
             Harness::CODEX,
             started + Duration::from_millis(100),
             u64::MAX,
+            None,
         );
         assert!(matches!(outcome, Outcome::OutcomeUnknown { .. }));
         assert!(started.elapsed() < Duration::from_millis(350));
@@ -853,6 +870,7 @@ mod tests {
                 Harness::CODEX,
                 Instant::now() + Duration::from_millis(300),
                 handoff,
+                None,
             );
             drop(client);
             let seen = server.join().unwrap();

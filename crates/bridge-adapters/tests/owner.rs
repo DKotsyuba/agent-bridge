@@ -1139,19 +1139,46 @@ fn busy_owner_waits_beyond_five_attempts_then_accepts_same_event() {
 /// a Stop hook, and repeated polling cannot make another early owner request.
 #[test]
 fn codex_owner_reconciles_missed_idle_observation() {
+    check_codex_owner_missed_idle(false);
+}
+
+/// A normal event ages past the older urgent event during the owner hold.
+/// The urgent event still reaches the exact idle owner via AUTO.
+#[test]
+fn codex_owner_recheck_honors_aged_normal_before_urgent() {
+    check_codex_owner_missed_idle(true);
+}
+
+/// Exercises both legacy normal ordering and the mixed-class ordering at recheck time.
+fn check_codex_owner_missed_idle(older_event_is_urgent: bool) {
     let mut rig = Rig::new("owner-idle", Harness::CODEX);
     rig.hook("UserPromptSubmit");
     rig.script("known_unsent:not_idle");
-    rig.lab
-        .publish("first", &rig.address, Mode::Auto, "first held marker");
+    rig.lab.publish_class(
+        "first",
+        &rig.address,
+        if older_event_is_urgent {
+            Mode::Message
+        } else {
+            Mode::Auto
+        },
+        "first held marker",
+        older_event_is_urgent,
+    );
     rig.lab
         .publish("second", &rig.address, Mode::Message, "second held marker");
+    let (checked_first, checked_second) = if older_event_is_urgent {
+        ("second", "first")
+    } else {
+        ("first", "second")
+    };
     let start = now();
     let busy = "native owner recipient is not positively idle";
     for at in [start, start + 59_999] {
         assert_eq!(dispatch_at(&mut rig, at), DispatchReport::Held(busy.into()));
         assert_eq!(rig.frames(), 0);
-        assert!(rig.state("first").is_none());
+        assert!(rig.state(checked_first).is_none());
+        assert!(rig.state(checked_second).is_none());
     }
     assert!(matches!(
         dispatch_at(&mut rig, start + 60_000),
@@ -1168,16 +1195,50 @@ fn codex_owner_reconciles_missed_idle_observation() {
     {
         let storage = rig.lab.storage.lock().unwrap();
         let evidence = storage
-            .delivery_evidence(PUBLISHER, "first")
+            .delivery_evidence(PUBLISHER, checked_first)
             .unwrap()
             .unwrap();
         assert_eq!(evidence.attempts_made, 0);
+        let requested_mode = if older_event_is_urgent {
+            Mode::Message
+        } else {
+            Mode::Auto
+        };
+        assert_eq!(evidence.attempt.unwrap().requested_mode, requested_mode);
+        assert_eq!(
+            evidence.delivery,
+            bridge_core::recovery::DeliveryState::Unhanded
+        );
         assert_eq!(evidence.hold_reason.as_deref(), Some(busy));
     }
 
     // Only the native owner's decision changes. No lifecycle hook is sent.
     rig.script("codex_accept");
-    for (event, at) in [("first", start + 120_000), ("second", start + 180_000)] {
+    for (event, at) in [
+        (checked_first, start + 120_000),
+        (checked_second, start + 180_000),
+    ] {
+        let at = if older_event_is_urgent && event == checked_second {
+            rig.script("known_unsent:not_idle");
+            assert!(matches!(
+                dispatch_at(&mut rig, at),
+                DispatchReport::Sent {
+                    state: AttemptState::KnownUnsent,
+                    ..
+                },
+            ));
+            let attempt = rig.lab.attempt(event).unwrap();
+            assert_eq!(attempt.requested_mode, Mode::Auto);
+            assert_eq!(attempt.state, AttemptState::KnownUnsent);
+            assert_eq!(
+                dispatch_at(&mut rig, at + 2_000),
+                DispatchReport::Held(busy.into())
+            );
+            rig.script("codex_accept");
+            at + 60_000
+        } else {
+            at
+        };
         assert!(matches!(
             dispatch_at(&mut rig, at),
             DispatchReport::Sent {
@@ -1186,31 +1247,34 @@ fn codex_owner_reconciles_missed_idle_observation() {
             },
         ));
         assert_eq!(rig.state(event), Some(AttemptState::NativeAccepted));
-        if event == "first" {
+        if event == checked_first {
             assert_eq!(dispatch_at(&mut rig, at), DispatchReport::Held(busy.into()));
-            assert!(rig.state("second").is_none());
+            assert!(rig.state(checked_second).is_none());
+        }
+        if older_event_is_urgent && event == "first" {
+            assert_eq!(rig.lab.attempt(event).unwrap().requested_mode, Mode::Auto);
         }
     }
     let log = rig.log();
     let frames = log["frames"].as_array().unwrap();
-    assert_eq!(frames.len(), 3);
+    let mut expected = vec![checked_first, checked_first, checked_second];
+    if older_event_is_urgent {
+        expected.push(checked_second);
+    }
+    assert_eq!(frames.len(), expected.len());
     assert!(
         frames
             .iter()
             .all(|frame| frame["wake_only"] == true && frame["thread_id"] == SESSION)
     );
-    assert!(
-        frames[1]["text"]
-            .as_str()
-            .unwrap()
-            .contains("first held marker")
-    );
-    assert!(
-        frames[2]["text"]
-            .as_str()
-            .unwrap()
-            .contains("second held marker")
-    );
+    for (frame, event) in frames.iter().zip(expected) {
+        assert!(
+            frame["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{event} held marker"))
+        );
+    }
     assert_eq!(rig.legacy(), 0);
     rig.native.stop();
 }

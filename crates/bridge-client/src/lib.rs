@@ -146,9 +146,17 @@ impl BridgeClient {
         token: &str,
         body: &PublishBody,
     ) -> Result<CustodyReceipt, ProtocolError> {
-        let request = Request::Publish {
-            token: Token::new(token),
-            event: Box::new(body.clone()),
+        let request = if body.urgent {
+            Request::PublishUrgent {
+                token: Token::new(token),
+                event: Box::new(body.clone()),
+                sender: None,
+            }
+        } else {
+            Request::Publish {
+                token: Token::new(token),
+                event: Box::new(body.clone()),
+            }
         };
         match self.round_trip(&request, true)? {
             Response::Published { receipt } => Ok(receipt),
@@ -164,10 +172,18 @@ impl BridgeClient {
         body: &PublishBody,
         sender: &bridge_core::managed::ManagedSender,
     ) -> Result<CustodyReceipt, ProtocolError> {
-        let request = Request::PublishManaged {
-            token: Token::new(token),
-            event: Box::new(body.clone()),
-            sender: sender.clone(),
+        let request = if body.urgent {
+            Request::PublishUrgent {
+                token: Token::new(token),
+                event: Box::new(body.clone()),
+                sender: Some(sender.clone()),
+            }
+        } else {
+            Request::PublishManaged {
+                token: Token::new(token),
+                event: Box::new(body.clone()),
+                sender: sender.clone(),
+            }
         };
         match self.round_trip(&request, true)? {
             Response::Published { receipt } => Ok(receipt),
@@ -574,10 +590,12 @@ fn validate_request_binding(request: &Request, response: &Response) -> Result<()
             ));
         }
         (
-            Request::Publish { event, .. } | Request::PublishManaged { event, .. },
+            Request::Publish { event, .. }
+            | Request::PublishManaged { event, .. }
+            | Request::PublishUrgent { event, .. },
             Response::Published { receipt },
         ) => {
-            let expected = Envelope::new(
+            let mut expected = Envelope::new(
                 PublisherId::new(receipt.publisher.clone())?,
                 EventId::new(event.event_id.clone())?,
                 event.recipient.clone(),
@@ -588,6 +606,8 @@ fn validate_request_binding(request: &Request, response: &Response) -> Result<()
                 event.metadata.clone(),
                 event.expires_at,
             )?;
+            expected.urgent = event.urgent;
+            expected.validate()?;
             if receipt.event_id != event.event_id
                 || receipt.envelope_hash != expected.envelope_hash()
             {
@@ -679,6 +699,8 @@ pub struct PublishRequest {
     kind: Kind,
     /// Requested delivery mode.
     mode: Mode,
+    /// Requests tool-boundary delivery when available.
+    urgent: bool,
     /// Coalescing policy.
     policy: Policy,
     /// Bounded payload.
@@ -711,9 +733,16 @@ impl PublishRequest {
             mode,
             policy,
             payload,
+            urgent: false,
             metadata: Metadata::new(),
             expires_at: None,
         }
+    }
+
+    /// Requests tool-boundary delivery when available, with native message fallback.
+    pub fn with_urgent(mut self, urgent: bool) -> Self {
+        self.urgent = urgent;
+        self
     }
 
     /// Attaches one metadata entry, replacing any earlier value for the key.
@@ -746,7 +775,7 @@ impl PublishRequest {
     /// checks that the event can always be rendered (no forbidden control
     /// characters, rendered size within the manifest bound).
     pub fn validate(&self) -> Result<(), CoreError> {
-        let probe = Envelope::new(
+        let mut probe = Envelope::new(
             PublisherId::new("client-validation")?,
             self.event.clone(),
             self.recipient.clone(),
@@ -757,6 +786,8 @@ impl PublishRequest {
             self.metadata.clone(),
             self.expires_at,
         )?;
+        probe.urgent = self.urgent;
+        probe.validate()?;
         if let Some(predecessor) = self.metadata.get("predecessor") {
             EventId::new(predecessor.clone())?;
         }
@@ -775,6 +806,7 @@ impl PublishRequest {
             recipient: self.recipient,
             kind: self.kind.as_str().to_string(),
             mode: self.mode,
+            urgent: self.urgent,
             policy: self.policy,
             payload: self.payload.as_str().to_string(),
             metadata: self.metadata,
@@ -902,5 +934,99 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod urgent_receipt_tests {
+    //! Exercise request binding through both public legacy publish paths.
+    use super::*;
+    use std::io::{BufRead, Write};
+
+    /// A receipt must bind the exact event and its urgent bit.
+    #[test]
+    fn urgent_receipts_bind_identity_and_urgency_for_both_publish_methods() {
+        let recipient = NativeAddress::new("host", Harness::CODEX, "default", "target").unwrap();
+        let sender = bridge_core::managed::ManagedSender {
+            address: recipient.clone(),
+            request_id: "request".into(),
+        };
+        let body = PublishRequest::new(
+            EventId::new("expected").unwrap(),
+            recipient.clone(),
+            Kind::new("worker.completed").unwrap(),
+            Mode::Message,
+            Policy::KeepAll,
+            Payload::new("event body").unwrap(),
+        )
+        .with_urgent(true)
+        .into_body()
+        .unwrap();
+
+        for managed in [false, true] {
+            for (event_id, urgent, accepted) in [
+                ("foreign", true, false),
+                ("expected", false, false),
+                ("expected", true, true),
+            ] {
+                let mut envelope = Envelope::new(
+                    PublisherId::new("publisher").unwrap(),
+                    EventId::new(event_id).unwrap(),
+                    recipient.clone(),
+                    Kind::new(&body.kind).unwrap(),
+                    body.mode,
+                    body.policy.clone(),
+                    Payload::new(&body.payload).unwrap(),
+                    body.metadata.clone(),
+                    body.expires_at,
+                )
+                .unwrap();
+                envelope.urgent = urgent;
+                let response = Response::Published {
+                    receipt: CustodyReceipt {
+                        publisher: "publisher".into(),
+                        event_id: event_id.into(),
+                        envelope_hash: envelope.envelope_hash(),
+                        acceptance_seq: 1,
+                        accepted_at_ms: 1000,
+                        state: bridge_core::EventState::Pending,
+                        replayed: false,
+                    },
+                };
+                let (stream, mut fixture) = UnixStream::pair().unwrap();
+                let mut client = BridgeClient {
+                    socket: std::path::PathBuf::new(),
+                    connection: Some(Connection {
+                        reader: BufReader::new(stream.try_clone().unwrap()),
+                        stream,
+                    }),
+                };
+                std::thread::scope(|scope| {
+                    let server = scope.spawn(move || {
+                        let mut line = String::new();
+                        BufReader::new(&fixture).read_line(&mut line).unwrap();
+                        let request: Request = serde_json::from_str(&line).unwrap();
+                        assert!(matches!(request, Request::PublishUrgent { event, sender, .. } if event.urgent && sender.is_some() == managed));
+                        writeln!(fixture, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                    });
+                    let result = if managed {
+                        client.publish_managed("fixture-token", &body, &sender)
+                    } else {
+                        client.publish("fixture-token", &body)
+                    };
+                    server.join().unwrap();
+                    if accepted {
+                        assert_eq!(result.unwrap().event_id, "expected");
+                    } else {
+                        assert!(
+                            result
+                                .unwrap_err()
+                                .detail
+                                .contains("requested immutable event")
+                        );
+                    }
+                });
+            }
+        }
     }
 }

@@ -1196,3 +1196,39 @@ fn version_six_adds_bounded_policy_without_enrolling_existing_messages() {
         0
     );
 }
+
+/// A v9 database acquires normal urgency without changing accepted bytes or hashes.
+#[test]
+fn urgent_schema_migration_preserves_v9_custody() {
+    let dir = TempDir::new("v9-urgent");
+    let path = dir.path("state.db");
+    let recipient = codex("legacy-recipient");
+    let envelope = keep_all("agent-run", "legacy-v9", &recipient, Mode::Message);
+    let limits = Limits::new(100);
+    let mut storage = Storage::open(&path, limits).unwrap();
+    let first = storage.publish(&envelope, 1000).unwrap().receipt;
+    drop(storage);
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE events DROP COLUMN urgent;
+         UPDATE schema_meta SET value='9' WHERE key='schema_version';",
+        )
+        .unwrap();
+    drop(connection);
+
+    let mut migrated = Storage::open(&path, limits).unwrap();
+    let replay = migrated.publish(&envelope, 2000).unwrap().receipt;
+    assert!(replay.replayed);
+    assert_eq!(first.envelope_hash, replay.envelope_hash);
+    let connection = Connection::open(&path).unwrap();
+    let (bytes, urgent): (Vec<u8>, bool) = connection
+        .query_row(
+            "SELECT envelope_json, urgent FROM events WHERE event_id='legacy-v9'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(bytes, envelope.canonical_bytes());
+    assert!(!urgent);
+}

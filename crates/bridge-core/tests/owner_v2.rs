@@ -250,7 +250,7 @@ fn schema_seven_gains_empty_owner_ledger_without_changing_events() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(schema, "9");
+    assert_eq!(schema, bridge_core::schema::SCHEMA_VERSION.to_string());
 }
 
 /// Scope retirement accounts for possible owner effects, retains their

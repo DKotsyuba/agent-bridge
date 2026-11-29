@@ -10,10 +10,14 @@ process.
 Agent Bridge is a local durable message service for Codex, Claude Code and managed OpenCode
 sessions: producers publish events to an exact native address, Bridge keeps them
 in SQLite custody and delivers them through native hooks or queues, and every
-uncertain outcome is retained for a manual decision. Source version 0.8.0,
-producer API v1, storage schema 9. macOS Apple silicon is the supported release
+uncertain outcome is retained for a manual decision. Source version 0.9.0,
+producer API v1, storage schema 10. macOS Apple silicon is the supported release
 platform; Linux x86_64/ARM64 are source and local-install candidates with separate
 native qualification requirements.
+
+Before a schema upgrade, stop all daemon writers and take a consistent
+pre-upgrade backup. Rollback requires restoring that backup and reconciling
+subsequent custody and native effects. See [database upgrade and rollback](docs/architecture.md#database-upgrade-and-rollback).
 
 ## Map
 

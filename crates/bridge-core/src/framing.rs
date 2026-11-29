@@ -79,7 +79,8 @@ fn render_member(
 
 /// Keeps a payload readable while preventing it from opening or closing a frame.
 ///
-/// Only a `<` that starts `<tag` or `</tag` (ASCII case-insensitive) is escaped,
+/// Only a `<` opening or closing the source tag or a reserved Bridge prefix
+/// (ASCII case-insensitive) is escaped,
 /// so a sender cannot forge another sender's header or end its own block early.
 fn neutralize_frame_tags(payload: &str, tag: &str) -> String {
     let lower = payload.to_ascii_lowercase();
@@ -89,7 +90,7 @@ fn neutralize_frame_tags(payload: &str, tag: &str) -> String {
         if c == '<' {
             let rest = &lower[index + 1..];
             let rest = rest.strip_prefix('/').unwrap_or(rest);
-            if rest.starts_with(tag.as_str()) {
+            if rest.starts_with(tag.as_str()) || rest.starts_with("bridge") {
                 out.push_str("&lt;");
                 continue;
             }
@@ -262,8 +263,9 @@ pub fn frame(source_tag: &str, envelope: &Envelope) -> Result<String, CoreError>
 /// original order, ids and content, and the batch wrapper only groups
 /// them. A single member renders without a wrapper. The whole result is
 /// bounded by [`MAX_FRAMED_BYTES`]: an oversize manifest is refused, never
-/// truncated. An oversized single compact block can use its original source
-/// block if that fits. An empty member list is refused.
+/// truncated. An oversized single compact block uses its original source
+/// block when it fits, then a fixed Bridge wrapper with the same stamped
+/// source and payload if source-tag escaping is too large. An empty list is refused.
 pub fn frame_manifest(members: &[(&str, &Envelope, u64)]) -> Result<String, CoreError> {
     render_manifest(
         members
@@ -325,6 +327,15 @@ fn render_manifest<'a>(
     {
         body = render_legacy_member(tag, envelope);
         writeln!(body, "[bridge] {PROVENANCE_STATEMENT}").expect("writing to a String");
+        if body.len() > MAX_FRAMED_BYTES {
+            // A short source prefix can escape much more text than "bridge".
+            // This fixed wrapper preserves the full body and stamped source.
+            // Each three-byte expansion consumes at least seven payload bytes
+            // ("<bridge"). The event and publisher are at most 256 bytes
+            // each, the kind 64, and escaping expands attributes at most 6×.
+            body = render_legacy_member("bridge", envelope);
+            writeln!(body, "[bridge] {PROVENANCE_STATEMENT}").expect("writing to a String");
+        }
     }
     if body.len() > MAX_FRAMED_BYTES {
         return Err(CoreError::InvalidEnvelope(format!(
@@ -339,16 +350,19 @@ fn render_manifest<'a>(
 /// An accepted event that could never be framed (forbidden controls, or
 /// frame size past [`MAX_FRAMED_BYTES`] even alone) would sit in
 /// custody forever; refusing it before acceptance keeps that failure with
-/// the producer. The size check uses the longest possible tag, so a later
-/// tag choice cannot make an admitted event unframeable. Compact messages
-/// reserve space for the longest possible generated name, and admission uses
-/// the widest supported timestamp. A compact frame
-/// that exceeds the absolute ceiling may use the original source block if
-/// that fits, preserving custody and handoff for pre-upgrade envelopes.
+/// the producer. This preflight uses the longest tag for header overhead.
+/// Custody checks a registered tag directly. If a tag causes more escaping
+/// than the original source block can fit, the fixed Bridge wrapper keeps
+/// the full payload and stamped source within the limit.
 pub fn check_renderable(envelope: &Envelope) -> Result<(), CoreError> {
     let widest_tag = "a".repeat(MAX_TAG_BYTES);
+    check_renderable_with_tag(envelope, &widest_tag)
+}
+
+/// Checks the single-event frame using the publisher's actual source tag.
+pub(crate) fn check_renderable_with_tag(envelope: &Envelope, tag: &str) -> Result<(), CoreError> {
     let name = (envelope.kind.as_str() == "bridge.message").then(names::widest_name);
-    render_manifest([(widest_tag.as_str(), envelope, u64::MAX, name)].into_iter()).map(|_| ())
+    render_manifest([(tag, envelope, u64::MAX, name)].into_iter()).map(|_| ())
 }
 
 /// Validates an allowlisted source tag's shape.

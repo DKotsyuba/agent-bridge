@@ -551,6 +551,7 @@ impl DispatchCarrier for CodexQueueCarrier {
                         call_id: &client_id,
                         text: &attempt.manifest,
                         deadline_ms: attempt.deadline_ms,
+                        dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
                     },
                     || lock_registry(&self.registry).message_current(&candidate),
                 );
@@ -589,6 +590,7 @@ impl DispatchCarrier for CodexQueueCarrier {
                     &address.native_session_id,
                     &client_id,
                     &attempt.manifest,
+                    Some(crate::timing::Dispatch::from(attempt)),
                     || {
                         if let Some(pause) = &self.gateway_pause {
                             pause();
@@ -619,6 +621,7 @@ impl DispatchCarrier for CodexQueueCarrier {
                         require_idle: false,
                         cold_expected_turn: None,
                         deadline_ms: attempt.deadline_ms,
+                        dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
                         timeout: self.timeout,
                     },
                     || Err("not a resume route".into()),
@@ -654,6 +657,7 @@ impl DispatchCarrier for CodexQueueCarrier {
                         require_idle: true,
                         cold_expected_turn: None,
                         deadline_ms: attempt.deadline_ms,
+                        dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
                         timeout: self.timeout,
                     },
                     || Err("not a resume route".into()),
@@ -720,6 +724,7 @@ impl DispatchCarrier for CodexQueueCarrier {
                         require_idle: false,
                         cold_expected_turn: episode.as_deref(),
                         deadline_ms: attempt.deadline_ms,
+                        dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
                         timeout: self.timeout,
                     },
                     || {
@@ -785,7 +790,12 @@ impl DispatchCarrier for CodexQueueCarrier {
             store: &binding.store,
             timeout: self.timeout,
         };
-        helper.queue_add(&address.native_session_id, &client_id, &attempt.manifest)
+        helper.queue_add_timed(
+            &address.native_session_id,
+            &client_id,
+            &attempt.manifest,
+            Some(crate::timing::Dispatch::from(attempt)),
+        )
     }
 }
 
@@ -1058,6 +1068,17 @@ impl Helper<'_> {
 
     /// Adds `text` to `thread_id`'s native queue with `client_id`.
     pub fn queue_add(&self, thread_id: &str, client_id: &str, text: &str) -> Outcome {
+        self.queue_add_timed(thread_id, client_id, text, None)
+    }
+
+    /// Measures the native queue write and correlated response independently of helper teardown.
+    fn queue_add_timed(
+        &self,
+        thread_id: &str,
+        client_id: &str,
+        text: &str,
+        dispatch_ms: Option<crate::timing::Dispatch>,
+    ) -> Outcome {
         let deadline = Instant::now() + self.timeout;
         let mut running = match self.start(deadline) {
             Ok(running) => running,
@@ -1104,9 +1125,12 @@ impl Helper<'_> {
                 };
             }
         };
+        let written = crate::timing::write("codex_helper", dispatch_ms);
         let response = running.response(id, deadline);
+        let outcome = classify_add(response.as_ref(), client_id);
+        written.receipt(&outcome);
         drop(running);
-        classify_add(response.as_ref(), client_id)
+        outcome
     }
 }
 

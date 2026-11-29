@@ -677,7 +677,7 @@ pub fn start_frontend(channel: &Path) -> std::io::Result<Option<FrontendRelay>> 
             };
         };
         let deadline = Instant::now() + HOST_TIMEOUT;
-        let result = exchange(stream, &body, deadline);
+        let result = exchange(stream, &body, deadline, || {});
         match result {
             Ok(v) if v["call_id"] == request.call_id && v["state"] == "accepted" => {
                 Outcome::NativeAccepted {
@@ -703,10 +703,16 @@ pub fn start_frontend(channel: &Path) -> std::io::Result<Option<FrontendRelay>> 
 /// I/O/JSON error (a reply over the bound is `InvalidData`); callers
 /// conservatively retain any failure after write and check their own
 /// connection or explicit correlation.
-fn exchange(stream: &mut UnixStream, body: &[u8], deadline: Instant) -> std::io::Result<Value> {
+fn exchange(
+    stream: &mut UnixStream,
+    body: &[u8],
+    deadline: Instant,
+    written: impl FnOnce(),
+) -> std::io::Result<Value> {
     stream.set_write_timeout(Some(remaining(deadline)?))?;
     stream.write_all(&(body.len() as u32).to_le_bytes())?;
     stream.write_all(body)?;
+    written();
     let mut head = [0; 4];
     read_exact(stream, &mut head, deadline)?;
     let n = u32::from_le_bytes(head) as usize;
@@ -1003,7 +1009,7 @@ pub fn via_frontend(
     call_id: &str,
     text: &str,
 ) -> Outcome {
-    via_frontend_checked(path, harness, thread_id, call_id, text, || Ok(()))
+    via_frontend_checked(path, harness, thread_id, call_id, text, None, || Ok(()))
 }
 
 /// [`via_frontend`] with a last fence: `before_write` runs after the connection,
@@ -1018,6 +1024,7 @@ pub(crate) fn via_frontend_checked(
     thread_id: &str,
     call_id: &str,
     text: &str,
+    dispatch_ms: Option<crate::timing::Dispatch>,
     before_write: impl FnOnce() -> Result<(), String>,
 ) -> Outcome {
     let deadline = Instant::now() + HOST_TIMEOUT + Duration::from_secs(2);
@@ -1050,9 +1057,16 @@ pub(crate) fn via_frontend_checked(
             evidence: format!("final pre-write fence refused; nothing sent: {reason}"),
         };
     }
-    match exchange(&mut stream, &body, deadline) {
+    let mut written = None;
+    let outcome = match exchange(&mut stream, &body, deadline, || {
+        written = Some(crate::timing::write("codex_frontend", dispatch_ms));
+    }) {
         Ok(v) if v["state"]=="accepted" => Outcome::NativeAccepted{evidence:format!("Codex application frontend accepted {call_id}; source-labelled native route")},
         Ok(v) if v["state"]=="known_unsent" => Outcome::KnownUnsent{evidence:v["detail"].as_str().unwrap_or("frontend refused before host send").to_string()},
         _ => Outcome::OutcomeUnknown{reason:"Codex frontend hand-off may have reached the application; no fallback or automatic resend".into()},
+    };
+    if let Some(written) = written {
+        written.receipt(&outcome);
     }
+    outcome
 }

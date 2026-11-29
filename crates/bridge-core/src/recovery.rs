@@ -432,6 +432,12 @@ pub struct DeliveryEvidence {
     pub effective_mode: String,
     /// Evidence/audit note of the newest attempt, when one was recorded.
     pub note: Option<String>,
+    /// Whether the sender requested tool-boundary delivery.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
+    /// Whether the latest attempt used message because injection was unavailable.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub urgent_fallback: bool,
     /// Per-event delivery state.
     pub delivery: DeliveryState,
     /// Automatic attempts made so far.
@@ -459,6 +465,12 @@ struct RawDeliveryEvidence {
     effective_mode: String,
     /// Legacy note as received.
     note: Option<String>,
+    /// Urgent flag as received.
+    #[serde(default)]
+    urgent: bool,
+    /// Urgent fallback flag as received.
+    #[serde(default)]
+    urgent_fallback: bool,
     /// Delivery state as received; absent on early daemons.
     #[serde(default)]
     delivery: Option<DeliveryState>,
@@ -531,6 +543,8 @@ impl TryFrom<RawDeliveryEvidence> for DeliveryEvidence {
             attempt_state: raw.attempt_state,
             effective_mode: raw.effective_mode,
             note: raw.note,
+            urgent: raw.urgent,
+            urgent_fallback: raw.urgent_fallback,
             delivery: raw.delivery.unwrap_or(DeliveryState::Unhanded),
             attempts_made: raw.attempts_made,
             attempt: raw.attempt,
@@ -1177,33 +1191,42 @@ impl Storage {
         publisher: &str,
         event_id: &str,
     ) -> Result<Option<DeliveryEvidence>, CoreError> {
-        let row: Option<(String, i64, String, Option<String>, i64, bool)> = self
+        let row = self
             .connection
             .query_row(
                 "SELECT delivery, attempts_made, recipient, predecessor, predecessor_waived,
                      EXISTS (SELECT 1 FROM delivery_scopes s
                          WHERE s.producer = e.publisher_id AND s.scope_key = e.delivery_scope_key
-                           AND s.closed_ms IS NOT NULL AND s.action = 'retire_unhanded')
+                           AND s.closed_ms IS NOT NULL AND s.action = 'retire_unhanded'), urgent
                  FROM events e WHERE publisher_id = ?1 AND event_id = ?2",
                 params![publisher, event_id],
                 |row| {
                     Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, bool>(5)?,
+                        row.get::<_, bool>(6)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((state, attempts, recipient, predecessor, waived, retired)) = row else {
+        let Some((state, attempts, recipient, predecessor, waived, retired, urgent)) = row else {
             return Ok(None);
         };
         let state = DeliveryState::parse(&state)?;
         let latest = self.latest_attempt(publisher, event_id)?;
         let legacy_note = latest.as_ref().and_then(|record| record.note.clone());
+        let urgent_fallback = urgent
+            && latest.as_ref().is_some_and(|record| {
+                record.effective_mode == EffectiveMode::Message
+                    && !record
+                        .granted
+                        .split(',')
+                        .any(|capability| capability == "inject")
+            });
         let attempt = latest.map(|record| AttemptSummary {
             attempt_seq: record.fence.attempt_seq,
             state: record.state,
@@ -1292,7 +1315,8 @@ impl Storage {
             _ => None,
         };
         let report = crate::managed::report_in(&self.connection, publisher, event_id)?;
-        if report.is_none()
+        if !urgent
+            && report.is_none()
             && attempt.is_none()
             && tiers.is_empty()
             && incident.is_none()
@@ -1311,6 +1335,8 @@ impl Storage {
                 |a| a.effective_mode.as_str().to_string(),
             ),
             note: legacy_note,
+            urgent,
+            urgent_fallback,
             delivery: state,
             attempts_made: u32::try_from(from_sql(attempts)?).unwrap_or(u32::MAX),
             attempt,

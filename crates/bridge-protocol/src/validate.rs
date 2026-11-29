@@ -188,6 +188,14 @@ impl RegistrationResult {
 impl PublishParams {
     /// Validates immutable generic event intent before custody; never permission.
     pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.urgent
+            && (self.mode != Mode::Message || matches!(self.policy, Policy::Latest { .. }))
+        {
+            return Err(ProtocolError::new(
+                "urgent",
+                "requires message mode and a lossless policy",
+            ));
+        }
         match &self.destination {
             Destination::Route { route_key } => validate_id("route_key", route_key, MAX_ID_BYTES)?,
             Destination::Address { address: a } => address(a)?,
@@ -416,6 +424,15 @@ impl Operation {
             Self::ResolveRecipient(p) => p.validate(),
             Self::RegisterCall(p) => p.validate(),
             Self::Publish(p) => p.validate(),
+            Self::PublishUrgent(p) => {
+                if !p.urgent {
+                    return Err(ProtocolError::new(
+                        "urgent",
+                        "publish_urgent requires urgent=true",
+                    ));
+                }
+                p.validate()
+            }
             Self::Status(p) => p.selector.validate(),
             Self::CloseRoute(p) => p.validate(),
             Self::ConsumeAssertion(p) => p.validate(),
@@ -440,7 +457,7 @@ impl OperationResult {
                 Ok(())
             }
             Self::RegisterCall(r) => r.validate(),
-            Self::Publish(p) => p.receipt.validate(),
+            Self::Publish(p) | Self::PublishUrgent(p) => p.receipt.validate(),
             Self::Status(s) => match s {
                 StatusResult::Registration { receipt } => receipt
                     .as_ref()
@@ -520,7 +537,8 @@ impl OperationResult {
                             && Some(&a.invocation_key) == p.invocation_key.as_ref()
                     })
             }
-            (Operation::Publish(p), Self::Publish(r)) => {
+            (Operation::Publish(p), Self::Publish(r))
+            | (Operation::PublishUrgent(p), Self::PublishUrgent(r)) => {
                 r.receipt.event_id == p.event_id
                     && r.receipt.intent_hash == publication_intent_fingerprint(p)?
                     && match &p.destination {

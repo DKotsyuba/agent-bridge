@@ -90,6 +90,7 @@ fn registration(operation: &str) -> RegisterCallParams {
 /// Opaque generic publication into a route, with optional producer lifetime.
 fn publication(route: &str, event: &str, lifetime: Option<&str>) -> PublishParams {
     PublishParams {
+        urgent: false,
         destination: Destination::Route {
             route_key: route.into(),
         },
@@ -1044,6 +1045,7 @@ fn core_socket_v1_roundtrip_and_unknown_version_refusal() {
         "publish-1",
         Secret::new(TOKEN),
         Operation::Publish(PublishParams {
+            urgent: false,
             destination: Destination::Address {
                 address: codex("socket-caller").to_canonical_string(),
             },
@@ -1982,6 +1984,7 @@ fn auto_only_grant_reaches_a_message_only_recipient_and_nothing_else() {
         .unwrap();
     let recipient = codex("thread-message-only");
     let direct = |event: &str, mode: Mode| PublishParams {
+        urgent: false,
         destination: Destination::Address {
             address: recipient.to_canonical_string(),
         },
@@ -2060,6 +2063,7 @@ fn coordinated_v1_replays_survive_ingress_and_recipient_fences() {
         })
         .unwrap();
     let direct = |event: &str| PublishParams {
+        urgent: false,
         destination: Destination::Address {
             address: codex("caller").to_canonical_string(),
         },
@@ -2185,4 +2189,134 @@ fn coordinated_v1_replays_survive_ingress_and_recipient_fences() {
     let mut lock = socket.into_os_string();
     lock.push(".lock");
     std::fs::remove_file(lock).unwrap();
+}
+
+/// Producer v1 advertises urgency and applies frozen route permissions before custody.
+#[test]
+fn urgent_v1_negotiation_route_permissions_and_fallback_status() {
+    use bridge_core::dispatch::{
+        Attestation, Capabilities as NativeCapabilities, DispatchTiming, Selection,
+    };
+    let dir = TempDir::new("v1-urgent");
+    let mut storage = store(&dir.path("state.db"));
+    let caps = storage.capabilities_v1(TOKEN).unwrap();
+    assert!(
+        caps.operations
+            .iter()
+            .any(|op| op == URGENT_PUBLICATION_CAPABILITY)
+    );
+    let mut restricted = registration("normal-only");
+    restricted.allowed_modes = Some(vec![Mode::Message]);
+    let route = storage
+        .register_call(
+            TOKEN,
+            "register-normal",
+            &restricted,
+            Some(&origin("urgent-proof", "root")),
+            &|| 1000,
+        )
+        .unwrap();
+    let mut urgent = publication(&route.route_key, "urgent-event", None);
+    urgent.urgent = true;
+    assert_eq!(
+        storage
+            .publish_v1(TOKEN, &urgent, &|| 1001)
+            .unwrap_err()
+            .class,
+        ErrorClass::Forbidden
+    );
+
+    let recipient = codex("caller");
+    urgent.destination = Destination::Address {
+        address: recipient.to_canonical_string(),
+    };
+    let accepted = storage.publish_v1(TOKEN, &urgent, &|| 1002).unwrap();
+    let replay = storage.publish_v1(TOKEN, &urgent, &|| 1003).unwrap();
+    assert_eq!(accepted.receipt, replay.receipt);
+    assert!(replay.replayed);
+    let binding = Attestation::verified(
+        recipient,
+        "caller",
+        1,
+        Lifecycle::Active,
+        NativeCapabilities {
+            inject: false,
+            message: true,
+        },
+        "fixture-proof",
+    )
+    .unwrap();
+    assert!(matches!(
+        storage
+            .reserve_next(
+                &binding,
+                bridge_core::dispatch::EffectiveMode::Message,
+                1004,
+                &DispatchTiming::default()
+            )
+            .unwrap(),
+        Selection::Attempt(_)
+    ));
+    let result = storage
+        .status_v1(
+            TOKEN,
+            &StatusSelector::Event {
+                event_id: urgent.event_id,
+            },
+            1005,
+        )
+        .unwrap();
+    let StatusResult::Event { event: Some(event) } = result else {
+        panic!("missing retained event")
+    };
+    assert_eq!(event.delivery.note.as_deref(), Some("urgent_fallback"));
+}
+
+/// The advertised operation accepts a correlated authenticated socket request and replays custody.
+#[test]
+fn urgent_v1_advertised_operation_is_callable() {
+    let dir = TempDir::new("urgent-v1-wire");
+    let socket = std::env::temp_dir().join(format!("uv1-{}.sock", std::process::id()));
+    let service = bridge_core::start_service(bridge_core::Config {
+        database: dir.path("state.db"),
+        socket: socket.clone(),
+        limits: bridge_core::Limits::new(100),
+        grants: vec![grant(TOKEN, "report-maker")],
+        universal_limits: UniversalLimits::default(),
+    })
+    .unwrap();
+    let request =
+        |operation| Request::new("urgent-operation", Secret::new(TOKEN), operation).unwrap();
+    let caps = fixture_exchange(
+        &socket,
+        &request(Operation::Capabilities(CapabilitiesParams {})),
+    )
+    .unwrap();
+    assert!(
+        matches!(caps.result, Some(OperationResult::Capabilities(c)) if c.operations.contains(&URGENT_PUBLICATION_CAPABILITY.to_string()))
+    );
+    let mut params = publication("unused", "wire-urgent", None);
+    params.destination = Destination::Address {
+        address: codex("caller").to_canonical_string(),
+    };
+    assert!(
+        Request::new(
+            "invalid",
+            Secret::new(TOKEN),
+            Operation::PublishUrgent(params.clone())
+        )
+        .is_err()
+    );
+    params.urgent = true;
+    let request = request(Operation::PublishUrgent(params));
+    for replayed in [false, true] {
+        let answer = fixture_exchange(&socket, &request).unwrap();
+        let Some(OperationResult::PublishUrgent(result)) = answer.result else {
+            panic!("missing correlated urgent response")
+        };
+        assert_eq!(result.replayed, replayed);
+        assert_eq!(result.receipt.event_id, "wire-urgent");
+    }
+    service.shutdown();
+    service.join();
 }
