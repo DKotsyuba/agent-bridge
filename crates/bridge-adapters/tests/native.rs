@@ -1295,17 +1295,63 @@ fn disabled_inbox_refuses_before_acceptance_and_absent_inbox_only_holds() {
             report,
             DispatchReport::Sent {
                 state: AttemptState::NativeAccepted,
-                ..
+                events: 1,
             }
         ),
         "{report:?}"
     );
-    let frames = harness.cmd(json!({"cmd": "frames"}));
-    assert_eq!(
-        frames["frames"].as_array().unwrap().len(),
-        3,
-        "no duplicate hand-off"
+    let capture = harness.cmd(json!({"cmd": "frames"}));
+    let frames: Vec<_> = capture["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|frame| frame["message"]["content"].as_str().unwrap())
+        .collect();
+    let backlog = lab.attempt("evt-absent").unwrap();
+    let restored = lab.attempt("evt-after-restore").unwrap();
+    assert_ne!(backlog.fence, restored.fence);
+    assert!(
+        frames == [backlog.manifest.as_str(), restored.manifest.as_str()],
+        "the inbox must see the two exact frozen manifests once each"
     );
+
+    let storage = lab.storage.lock().unwrap();
+    for (attempt, events) in [
+        (&backlog, &["evt-absent", "evt-still-accepted"][..]),
+        (&restored, &["evt-after-restore"][..]),
+    ] {
+        assert_eq!(attempt.state, AttemptState::NativeAccepted);
+        let members: Vec<_> = attempt
+            .members
+            .iter()
+            .map(|member| member.event_id.as_str())
+            .collect();
+        assert_eq!(members, events);
+        for event in events {
+            let id = format!(" id=\"{event}\"");
+            let occurrences: usize = frames.iter().map(|frame| frame.matches(&id).count()).sum();
+            assert_eq!(occurrences, 1, "{event} must reach the native inbox once");
+
+            let evidence = storage
+                .delivery_evidence(PUBLISHER, event)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                evidence.delivery,
+                bridge_core::recovery::DeliveryState::Accepted,
+                "{event}"
+            );
+            assert_eq!(evidence.attempts_made, 1, "{event}");
+            let accepted: Vec<_> = evidence
+                .tiers
+                .iter()
+                .filter(|entry| entry.tier == bridge_core::recovery::EvidenceTier::NativeAccepted)
+                .map(|entry| entry.attempt_seq)
+                .collect();
+            assert_eq!(accepted, [attempt.fence.attempt_seq], "{event}");
+        }
+    }
+    drop(storage);
     harness.stop();
 }
 
