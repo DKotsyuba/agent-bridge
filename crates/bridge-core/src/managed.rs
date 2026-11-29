@@ -298,7 +298,7 @@ pub(crate) fn report_in(
 
 /// One bounded completion candidate, in the SELECT order below: publisher,
 /// event, delivery, owning attempt, sends, deadline and feedback-origin presence.
-type CompletionCandidate = (String, String, String, Option<i64>, u32, i64, bool);
+type CompletionCandidate = (String, String, String, Option<i64>, u32, i64, bool, String);
 
 /// Records completion without erasing historical possible effects. Active root
 /// originals use only their explicit expiry, including rows written by older
@@ -308,7 +308,7 @@ pub(crate) fn complete_in(tx: &Transaction<'_>, now_ms: u64) -> Result<(), CoreE
     let rows: Vec<CompletionCandidate> = tx.prepare(
         "SELECT e.publisher_id,e.event_id,e.delivery,e.attempt_seq,m.sends_made,
          CASE WHEN m.feedback_sender IS NULL THEN m.deadline_ms ELSE COALESCE(e.expires_at_ms,?3) END,
-         m.feedback_sender IS NOT NULL FROM events e JOIN managed_deliveries m USING(publisher_id,event_id)
+         m.feedback_sender IS NOT NULL, e.state FROM events e JOIN managed_deliveries m USING(publisher_id,event_id)
          WHERE m.outcome='active'
          AND (e.delivery NOT IN('held','invoking') OR
               CASE WHEN m.feedback_sender IS NULL THEN m.deadline_ms ELSE COALESCE(e.expires_at_ms,?3) END<=?1)
@@ -316,9 +316,9 @@ pub(crate) fn complete_in(tx: &Transaction<'_>, now_ms: u64) -> Result<(), CoreE
               CASE WHEN m.feedback_sender IS NULL THEN m.deadline_ms ELSE COALESCE(e.expires_at_ms,?3) END<=?1 OR
               (m.feedback_sender IS NULL AND m.sends_made>=5) OR e.state!='pending')
          ORDER BY 6,e.publisher_id,e.event_id LIMIT ?2")?
-        .query_map(params![to_sql(now_ms)?,BATCH,to_sql(crate::MAX_SQLITE_INT)?],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?
+        .query_map(params![to_sql(now_ms)?,BATCH,to_sql(crate::MAX_SQLITE_INT)?],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))?
         .collect::<Result<_,_>>()?;
-    for (publisher, event, mut delivery, owner, sends, deadline, has_sender) in rows {
+    for (publisher, event, mut delivery, owner, sends, deadline, has_sender, state) in rows {
         let deadline = from_sql(deadline)?;
         if matches!(delivery.as_str(), "accepted" | "hook_submitted") {
             tx.execute("UPDATE managed_deliveries SET outcome='accepted',completed_ms=?1 WHERE publisher_id=?2 AND event_id=?3",
@@ -351,6 +351,8 @@ pub(crate) fn complete_in(tx: &Transaction<'_>, now_ms: u64) -> Result<(), CoreE
         let outcome = if possible { "unconfirmed" } else { "failed" };
         let reason = if possible {
             "Automatic delivery stopped; native handoff remains unconfirmed"
+        } else if state == "undeliverable_retired" {
+            "Recipient session retired before native handoff"
         } else if !has_sender && sends >= MAX_SENDS {
             "Five native attempts ended with positive no-send evidence"
         } else if now_ms >= deadline {
@@ -369,8 +371,11 @@ pub(crate) fn complete_in(tx: &Transaction<'_>, now_ms: u64) -> Result<(), CoreE
                     AND state IN('native_held','written_no_receipt')",params![to_sql(now_ms)?,seq])?;
         }
         tx.execute(
-            "UPDATE events SET delivery='disposed' WHERE publisher_id=?1 AND event_id=?2",
-            params![publisher, event],
+            "UPDATE events SET delivery='disposed',
+                 state=CASE WHEN state='pending' AND delivery='unhanded' AND NOT ?3
+                                 AND expires_at_ms<=?4 THEN 'expired' ELSE state END
+             WHERE publisher_id=?1 AND event_id=?2",
+            params![publisher, event, possible, to_sql(now_ms)?],
         )?;
         tx.execute("UPDATE incidents SET state='disposed',resolved_ms=?1,updated_ms=?1,
             resolution='automatic bounded delivery stopped; evidence retained' WHERE publisher_id=?2 AND event_id=?3 AND state='open'",

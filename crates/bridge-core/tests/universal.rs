@@ -101,6 +101,7 @@ fn publication(route: &str, event: &str, lifetime: Option<&str>) -> PublishParam
         policy: Policy::KeepAll,
         metadata: Metadata::new(),
         expires_at_ms: None,
+        ttl_ms: None,
         delivery_scope_key: lifetime.map(str::to_owned),
     }
 }
@@ -2319,4 +2320,110 @@ fn urgent_v1_advertised_operation_is_callable() {
     }
     service.shutdown();
     service.join();
+}
+
+/// Old and negotiated readers can query retirement without changing the original TTL intent.
+#[test]
+fn terminal_status_is_opt_in_and_ttl_is_frozen_at_acceptance() {
+    /// v0.9.0 custody enum has exactly these three wire values.
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum V090Custody {
+        Pending,
+        Superseded,
+        Expired,
+    }
+    let dir = TempDir::new("terminal-states");
+    let mut storage = store(&dir.path("state.db"));
+    let route = storage
+        .register_call(
+            TOKEN,
+            "register",
+            &registration("job"),
+            Some(&origin("use", "root")),
+            &|| 1000,
+        )
+        .unwrap();
+    let mut ttl = publication(&route.route_key, "ttl", None);
+    ttl.ttl_ms = Some(500);
+    let first = storage.publish_v1(TOKEN, &ttl, &|| 1100).unwrap();
+    assert_eq!(
+        storage.publish_v1(TOKEN, &ttl, &|| 1500).unwrap().receipt,
+        first.receipt
+    );
+    storage.run_maintenance(1600).unwrap();
+    assert_eq!(
+        storage
+            .retention(&first.receipt.producer, "ttl")
+            .unwrap()
+            .unwrap()
+            .expires_at_ms,
+        Some(1600)
+    );
+
+    let event = publication(&route.route_key, "retired", None);
+    let report = storage.publish_v1(TOKEN, &event, &|| 1700).unwrap();
+    let recipient = bridge_core::NativeAddress::parse(&report.receipt.destination.address).unwrap();
+    let config = bridge_core::Config {
+        database: dir.path("state.db"),
+        socket: dir.path("core.sock"),
+        limits: bridge_core::Limits::new(100),
+        grants: Vec::new(),
+        universal_limits: UniversalLimits::default(),
+    };
+    drop(storage);
+    assert_eq!(
+        bridge_core::service::apply_retired_backlog_offline(&config, &[recipient], 1800).unwrap(),
+        1
+    );
+    let mut storage = store(&config.database);
+    let old = storage
+        .status_v1(
+            TOKEN,
+            &StatusSelector::Event {
+                event_id: "retired".into(),
+            },
+            1801,
+        )
+        .unwrap();
+    let new = storage
+        .status_v1(
+            TOKEN,
+            &StatusSelector::EventWithTerminalStates {
+                event_id: "retired".into(),
+            },
+            1801,
+        )
+        .unwrap();
+    let StatusResult::Event { event: Some(old) } = old else {
+        panic!("legacy status");
+    };
+    let StatusResult::Event { event: Some(new) } = new else {
+        panic!("negotiated status");
+    };
+    assert_eq!(
+        serde_json::from_value::<V090Custody>(serde_json::to_value(old.custody_state).unwrap())
+            .unwrap(),
+        V090Custody::Expired
+    );
+    assert_eq!(
+        new.custody_state,
+        bridge_protocol::CustodyState::UndeliverableRetired
+    );
+    assert_eq!(old.receipt, new.receipt);
+    let after = publication(&route.route_key, "after-retirement", None);
+    storage.publish_v1(TOKEN, &after, &|| 1802).unwrap();
+    let StatusResult::Event { event: Some(after) } = storage
+        .status_v1(
+            TOKEN,
+            &StatusSelector::EventWithTerminalStates {
+                event_id: "after-retirement".into(),
+            },
+            1803,
+        )
+        .unwrap()
+    else {
+        panic!("future publication status");
+    };
+    assert_eq!(after.custody_state, bridge_protocol::CustodyState::Pending);
 }

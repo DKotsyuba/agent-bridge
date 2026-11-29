@@ -1,6 +1,8 @@
 //! Single integration-test binary: each module is a former `tests/*.rs` crate.
 //! One binary links dependencies once; nextest still runs every test in its own process.
 
+#[path = "../backlog.rs"]
+mod backlog;
 #[cfg_attr(
     not(target_os = "linux"),
     allow(dead_code, reason = "some helpers serve Linux-only test modules")

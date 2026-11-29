@@ -84,7 +84,6 @@ use std::time::{Duration, Instant};
 
 use bridge_core::dispatch::{AttemptRecord, Attestation, DispatchCarrier, Outcome};
 use bridge_core::framing::MAX_FRAMED_BYTES;
-use bridge_core::recovery::EvidenceTier;
 use bridge_core::service::{current_unix_millis, log_event};
 use bridge_core::{Harness, NativeAddress};
 use serde_json::{Value, json};
@@ -177,10 +176,6 @@ enum Waiting {
         /// This hand-off's own `from` value (`uds:<per-attempt callback>`);
         /// a peer entry must name it to count as this attempt's delivery.
         from: String,
-        /// One member `(publisher, event_id)` of the frozen manifest, the
-        /// handle core evidence is recorded against (it applies to the
-        /// whole manifest).
-        member: (String, String),
         /// Closure deadline (Unix epoch ms).
         deadline_ms: u64,
     },
@@ -1071,23 +1066,6 @@ impl Hub {
         }
     }
 
-    /// Routes positive evidence to its original source without holding the pending lock.
-    fn evidence(
-        &self,
-        delivery: &DeliveryRef,
-        member: &(String, String),
-        tier: EvidenceTier,
-        detail: &str,
-    ) {
-        if self
-            .delivery
-            .record_evidence(delivery, member, tier, detail, current_unix_millis())
-            .is_err()
-        {
-            log_event("warn", "claude_transcript_evidence_unrecorded", &[]);
-        }
-    }
-
     /// Checks active writes before bulk reconciliation and signals only the matching send.
     ///
     /// While a callback window is open, cheap metadata checks notice transcript appends.
@@ -1163,9 +1141,7 @@ impl Hub {
         /// map, so transcripts are read without holding its lock: message
         /// id, source and attempt fence, exact manifest, transcript path (if reported),
         /// addressed session id, this attempt's own `from`
-        /// (`uds:<callback>`), the core member `(publisher, event_id)` that
-        /// evidence is recorded against, and the closure deadline (Unix
-        /// epoch ms).
+        /// (`uds:<callback>`) and the closure deadline in Unix milliseconds.
         type Candidate = (
             String,
             DeliveryRef,
@@ -1173,7 +1149,6 @@ impl Hub {
             Option<PathBuf>,
             String,
             String,
-            (String, String),
             u64,
         );
         let mut expired = Vec::new();
@@ -1187,7 +1162,6 @@ impl Hub {
                         transcript,
                         session,
                         from,
-                        member,
                         deadline_ms,
                     } if periodic || entry.close_checks > 0 => {
                         entry.close_checks = entry.close_checks.saturating_sub(1);
@@ -1198,7 +1172,6 @@ impl Hub {
                             transcript.clone(),
                             session.clone(),
                             from.clone(),
-                            member.clone(),
                             *deadline_ms,
                         ))
                     }
@@ -1214,7 +1187,7 @@ impl Hub {
             self.expire_callback(&id, now);
         }
         let mut follow_up = false;
-        for (id, delivery, manifest, transcript, session, from, member, deadline) in candidates {
+        for (id, delivery, manifest, transcript, session, from, deadline) in candidates {
             let found = transcript.as_deref().is_some_and(|path| {
                 transcript_has_handoff(path, &manifest, self.uid, &session, &from)
             });
@@ -1231,11 +1204,11 @@ impl Hub {
                         .is_some_and(|entry| entry.close_checks > 0);
                 }
             } else if found && self.take_observed(&id, &delivery, &manifest, &from, deadline) {
-                self.evidence(
+                self.record(
                     &delivery,
-                    &member,
-                    EvidenceTier::ContextObserved,
-                    TRANSCRIPT_EVIDENCE,
+                    Outcome::ContextObserved {
+                        evidence: TRANSCRIPT_EVIDENCE.into(),
+                    },
                 );
             } else if now > deadline {
                 self.expire_callback(&id, now);
@@ -1625,6 +1598,9 @@ impl ClaudeLaterCarrier {
         };
         match crate::owner::checked_locator(binding.harness, binding.peer_incarnation.as_ref()) {
             Ok(None) => {}
+            Ok(Some(_)) if attempt.proof_ref.starts_with(CLAUDE_INBOX_ROUTE) => {
+                return defer("the Claude inbox route changed before handoff".into());
+            }
             Ok(Some(_)) => return self.send_owner(attempt, &address, delivery.source_uid),
             Err(reason) => return defer(reason),
         }
@@ -1812,11 +1788,6 @@ impl ClaudeLaterCarrier {
                         transcript: binding.transcript.clone(),
                         session: session.clone(),
                         from,
-                        member: attempt
-                            .members
-                            .first()
-                            .map(|member| (member.publisher.clone(), member.event_id.clone()))
-                            .unwrap_or_default(),
                         deadline_ms,
                     };
                 }
@@ -1928,6 +1899,9 @@ impl Drop for ClaudeLaterCarrier {
     }
 }
 
+/// Distinguishes the qualified inbox from legacy or owner hand-off routes.
+const CLAUDE_INBOX_ROUTE: &str = "claude-inbox:";
+
 impl DispatchCarrier for ClaudeLaterCarrier {
     /// Attests Claude recipients from a current registry snapshot, revalidating
     /// exact process, executable and private store outside the lock; anything
@@ -1990,7 +1964,16 @@ impl DispatchCarrier for ClaudeLaterCarrier {
         let candidate = lock_registry(&self.registry).message_candidate(recipient)?;
         let (attestation, _) = candidate.validate()?;
         lock_registry(&self.registry).message_current(&candidate)?;
-        Ok(attestation)
+        Attestation::verified(
+            attestation.address().clone(),
+            attestation.actor_id(),
+            attestation.endpoint_epoch(),
+            attestation.lifecycle(),
+            attestation.capabilities(),
+            format!("{CLAUDE_INBOX_ROUTE}{}", attestation.proof_ref()),
+        )
+        .map(|attestation| attestation.with_multi_event_frames(true))
+        .map_err(|error| error.to_string())
     }
 
     /// One `later` hand-off of the frozen manifest.
@@ -2044,7 +2027,6 @@ mod tests {
             transcript: None,
             session: "session".into(),
             from: "uds:callback".into(),
-            member: ("publisher".into(), "event".into()),
             deadline_ms: 100,
         };
         assert!(same_no_receipt(&waiting, "body", "uds:callback", 100));

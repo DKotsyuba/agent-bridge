@@ -343,6 +343,25 @@ impl CodexQueueCarrier {
             },
             || lock_registry(&self.registry).message_current(&candidate),
         )?;
+        let framed_route = match route {
+            Route::Helper => Some("codex-helper"),
+            #[cfg(target_os = "linux")]
+            Route::LiveAppServer(_) if !candidate.discovered() => Some("codex-live-app-server"),
+            // Provider-selected frontends and native owners retain their existing contract.
+            _ => None,
+        };
+        if let Some(label) = framed_route {
+            attestation = Attestation::verified(
+                attestation.address().clone(),
+                attestation.actor_id(),
+                attestation.endpoint_epoch(),
+                attestation.lifecycle(),
+                attestation.capabilities(),
+                format!("{label}:{}", attestation.proof_ref()),
+            )
+            .map_err(|_| "target attestation failed")?
+            .with_multi_event_frames(true);
+        }
         Ok((attestation, binding, route))
     }
 

@@ -674,7 +674,7 @@ impl RootRelay {
         check_request_id(&args.request_id)?;
         let event = event_id(caller, &args.request_id)?;
         let (receipt, delivery) =
-            self.with_client(|client, token| client.status(token, event.as_str()))?;
+            self.with_client(|client, token| client.status_terminal(token, event.as_str()))?;
         let value = match receipt {
             None => json!({
                 "request_id": args.request_id,

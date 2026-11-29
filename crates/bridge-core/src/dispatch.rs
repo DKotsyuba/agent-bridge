@@ -26,23 +26,45 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use crate::framing::{MAX_FRAMED_BYTES, frame_with_senders};
+use crate::framing::{
+    MAX_FRAMED_BYTES, compact_member_bytes, frame_with_senders, framed_batch_bytes,
+};
 use crate::recovery::{bound_text, open_incident_in, record_evidence_row, resolve_hold_incidents};
 use crate::storage::{Storage, bump_counter, corrupt, delivery, from_sql, source_tag, to_sql};
 use crate::types::{CoreError, Envelope, Mode, NativeAddress, sha256_hex};
 
-/// Shared selection order. Aged normal events go first in acceptance order,
-/// then urgent events. Fresh normal work retains its KEEP_ALL boost.
-/// Parameters match ELIGIBLE: ?1 is the recipient and ?2 is the clock in ms.
-const DISPATCH_ORDER: &str = "CASE WHEN e.urgent = 0 AND e.accepted_at_ms <= ?2 - 30000 THEN 0
-          WHEN e.urgent = 1 THEN 1 ELSE 2 END,
-    e.accepted_at_ms - CASE WHEN e.urgent = 0 AND e.accepted_at_ms > ?2 - 30000
-                       AND e.policy_class = 'keep_all' THEN 30000 ELSE 0 END,
-    CASE WHEN e.urgent = 0 AND e.accepted_at_ms > ?2 - 30000
-               AND e.policy_class = 'keep_all' THEN 0 ELSE 1 END, e.acceptance_seq";
+/// Shared priority buckets. Parameters match ELIGIBLE, with ?2 the clock in ms.
+macro_rules! priority_order {
+    () => {
+        "CASE WHEN e.urgent = 0 AND e.accepted_at_ms <= ?2 - 30000 THEN 0
+              WHEN e.urgent = 1 THEN 1 ELSE 2 END"
+    };
+}
 
-/// Largest number of events frozen into one manifest.
+/// Head selection leaves the existing keep-all boost for fresh normal work.
+const DISPATCH_ORDER: &str = concat!(
+    priority_order!(),
+    ", e.accepted_at_ms - CASE WHEN e.urgent = 0 AND e.accepted_at_ms > ?2 - 30000
+                             AND e.policy_class = 'keep_all' THEN 30000 ELSE 0 END,
+     CASE WHEN e.urgent = 0 AND e.accepted_at_ms > ?2 - 30000
+                    AND e.policy_class = 'keep_all' THEN 0 ELSE 1 END, e.acceptance_seq"
+);
+
+/// A compatible frame follows priority buckets, then durable acceptance order.
+const FRAME_ORDER: &str = concat!(priority_order!(), ", e.acceptance_seq");
+
+/// Largest number of events in an explicit BATCH manifest.
 const MAX_MANIFEST_MEMBERS: usize = 32;
+
+/// Upper bound for serialized member references alongside the rendered manifest.
+/// This leaves room for the escaped manifest, fences and the coordinator RPC in 1 MiB.
+const MEMBER_REFERENCE_BYTES: usize = 512 * 1024;
+
+/// Allows for the hook JSON fields outside the twice-escaped manifest.
+const HOOK_CONTEXT_WIRE_BYTES: usize = 500 * 1024;
+
+/// Allows for coordinator envelopes, correlation tickets and transport framing.
+const HOOK_RECORD_WIRE_BYTES: usize = 900 * 1024;
 
 /// Automatic attempts allowed for one ordinary event before refusal, and
 /// proven no-message outcomes allowed per managed event and endpoint epoch.
@@ -271,6 +293,8 @@ pub struct Attestation {
     pub(crate) capabilities: Capabilities,
     /// Reference to the protected binding record that validated the above.
     pub(crate) proof_ref: String,
+    /// The selected carrier can render multiple keep-all members in one handoff.
+    multi_event_frames: bool,
 }
 
 impl Attestation {
@@ -316,7 +340,21 @@ impl Attestation {
             lifecycle,
             capabilities,
             proof_ref,
+            multi_event_frames: false,
         })
+    }
+
+    /// Sets the selected carrier's keep-all framing capability.
+    ///
+    /// Only a protected adapter can opt in, after selecting a compatible route.
+    pub fn with_multi_event_frames(mut self, enabled: bool) -> Self {
+        self.multi_event_frames = enabled;
+        self
+    }
+
+    /// Whether the protected adapter opted this route into keep-all framing.
+    pub fn multi_event_frames(&self) -> bool {
+        self.multi_event_frames
     }
 
     /// The attested logical address.
@@ -647,7 +685,7 @@ const ELIGIBLE: &str = "e.state = 'pending' AND e.delivery = 'unhanded' AND e.re
     AND (e.predecessor IS NULL OR e.predecessor_waived = 1 OR EXISTS (
         SELECT 1 FROM events p
         WHERE p.publisher_id = e.publisher_id AND p.event_id = e.predecessor
-          AND (p.state = 'superseded'
+          AND (p.state IN ('superseded','expired','undeliverable_retired')
                OR p.delivery IN ('accepted', 'hook_submitted', 'disposed'))))
     AND NOT EXISTS (SELECT 1 FROM delivery_scopes s
         WHERE s.producer = e.publisher_id AND s.scope_key = e.delivery_scope_key
@@ -719,11 +757,7 @@ fn stored_epoch(connection: &Connection, recipient: &str) -> Result<Option<u64>,
 /// smaller epoch is a stale endpoint and is refused before any
 /// reservation. The capabilities are remembered so that publication can
 /// refuse a mode this recipient is known not to support.
-fn fence_binding(
-    tx: &Transaction<'_>,
-    attestation: &Attestation,
-    now_ms: u64,
-) -> Result<(), CoreError> {
+fn fence_binding(tx: &Connection, attestation: &Attestation, now_ms: u64) -> Result<(), CoreError> {
     let recipient = attestation.address.to_canonical_string();
     let epoch = attestation.endpoint_epoch;
     let previous = stored_epoch(tx, &recipient)?;
@@ -1010,7 +1044,7 @@ fn load_envelope(
 /// sees it, dependents stay blocked on it, and the rest of the traffic
 /// proceeds.
 fn quarantine(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     publisher: &str,
     event_id: &str,
     reason: &str,
@@ -1245,7 +1279,13 @@ fn managed_epoch_exhausted(
                  JOIN attempts a ON a.attempt_seq=am.attempt_seq
                  JOIN managed_deliveries m ON m.publisher_id=am.publisher_id AND m.event_id=am.event_id
                  WHERE am.publisher_id=?1 AND am.event_id=?2 AND a.endpoint_epoch=?3
-                   AND a.state=?4 AND m.feedback_sender IS NOT NULL AND m.outcome='active'
+                   AND (a.state=?4 OR (?4='known_unsent'
+                       AND a.state IN ('invoking','native_held','written_no_receipt','outcome_unknown',
+                                       'native_accepted','hook_submitted','permanent_refusal')
+                       AND EXISTS (SELECT 1 FROM evidence e WHERE e.publisher_id=am.publisher_id
+                           AND e.event_id=am.event_id AND e.attempt_seq=am.attempt_seq
+                           AND e.tier='known_unsent')))
+                   AND m.feedback_sender IS NOT NULL AND m.outcome='active'
                    AND NOT (a.state='known_unsent' AND a.proof_ref GLOB ?6
                      AND COALESCE(a.note, '') IN (?7,?8,?9))
                  ORDER BY am.attempt_seq DESC LIMIT 1 OFFSET ?5",
@@ -1271,12 +1311,13 @@ fn managed_epoch_exhausted(
 /// Shared by [`Storage::reserve_next`] and [`Storage::drain_inject`]; see
 /// the former for the full rules.
 fn reserve_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     attestation: &Attestation,
     mode: EffectiveMode,
     now_ms: u64,
     timing: &DispatchTiming,
     tool_boundary: bool,
+    split: &mut bool,
 ) -> Result<Selection, CoreError> {
     attestation.address.validate()?;
     let recipient = attestation.address.to_canonical_string();
@@ -1377,6 +1418,25 @@ fn reserve_in(
     };
 
     let mut candidates = vec![(head_publisher.clone(), head_event.clone())];
+    let keep_all_backlog = attestation.multi_event_frames
+        && policy_class == "keep_all"
+        && (mode == EffectiveMode::Inject || attestation.lifecycle == Lifecycle::Inactive);
+    // Keep the selected head's verified scope even if acceptance clock skew
+    // makes another member precede it by durable acceptance sequence.
+    let frame_scope = if keep_all_backlog {
+        match load_envelope(tx, &head_publisher, &head_event) {
+            Ok((envelope, _, _)) => Some(envelope),
+            Err(CoreError::Integrity(reason)) => {
+                quarantine(tx, &head_publisher, &head_event, &reason, now_ms)?;
+                return Ok(Selection::Held(format!(
+                    "event {head_publisher}/{head_event} was quarantined: {reason}"
+                )));
+            }
+            Err(other) => return Err(other),
+        }
+    } else {
+        None
+    };
     if policy_class == "batch" {
         let mut statement = tx.prepare(&format!(
             "SELECT e.publisher_id, e.event_id FROM events e
@@ -1390,8 +1450,63 @@ fn reserve_in(
             .collect::<Result<_, _>>()?;
     }
 
-    let mut members = Vec::new();
-    for (publisher, event_id) in candidates {
+    let mut keep_all_page = if keep_all_backlog {
+        Some(tx.prepare(&format!(
+            "SELECT e.publisher_id, e.event_id, {bucket}, e.acceptance_seq FROM events e
+             JOIN events h ON h.publisher_id = ?3 AND h.event_id = ?4
+             WHERE {ELIGIBLE}{resume_gate} AND ({modes}) AND e.publisher_id = h.publisher_id
+               AND e.policy_class = 'keep_all' AND e.mode = h.mode
+               AND e.delivery_scope_key = h.delivery_scope_key
+               AND ({bucket}, e.acceptance_seq) > (?5,?6)
+             ORDER BY {FRAME_ORDER} LIMIT 64",
+            bucket = priority_order!()
+        ))?)
+    } else {
+        None
+    };
+    let mut bounded = candidates.into_iter();
+    let mut page = std::collections::VecDeque::new();
+    let mut cursor = (-1_i64, 0_i64);
+    let mut exhausted = false;
+    let candidates = std::iter::from_fn(|| -> Option<Result<(String, String), rusqlite::Error>> {
+        let Some(query) = &mut keep_all_page else {
+            return bounded.next().map(Ok);
+        };
+        if page.is_empty() && !exhausted {
+            let fetched = (|| -> rusqlite::Result<Vec<(String, String, i64, i64)>> {
+                query
+                    .query_map(
+                        params![
+                            recipient,
+                            now,
+                            head_publisher,
+                            head_event,
+                            cursor.0,
+                            cursor.1
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )?
+                    .collect()
+            })();
+            match fetched {
+                Ok(rows) => {
+                    exhausted = rows.len() < 64;
+                    page.extend(rows);
+                }
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        page.pop_front().map(|(publisher, event, rank, seq)| {
+            cursor = (rank, seq);
+            Ok((publisher, event))
+        })
+    });
+
+    let mut members: Vec<FramedMember> = Vec::new();
+    let mut compact_bytes = 0;
+    let mut references = 0;
+    for candidate in candidates {
+        let (publisher, event_id) = candidate?;
         let (envelope, accepted_at_ms, sender_address) =
             match load_envelope(tx, &publisher, &event_id) {
                 Ok(envelope) => envelope,
@@ -1406,6 +1521,25 @@ fn reserve_in(
                 }
                 Err(other) => return Err(other),
             };
+        if let Some(scope) = &frame_scope {
+            if !crate::storage::same_frame_scope(scope, &envelope) {
+                continue;
+            }
+            if let Some(seq) =
+                managed_epoch_exhausted(tx, &publisher, &event_id, attestation.endpoint_epoch)?
+            {
+                open_incident_in(
+                    tx,
+                    &publisher,
+                    &event_id,
+                    Some(seq),
+                    "managed_retry_epoch_exhausted",
+                    "message remains pending until a new attested endpoint epoch",
+                    now_ms,
+                )?;
+                continue;
+            }
+        }
         let Some(tag) = source_tag(tx, &publisher)? else {
             if members.is_empty() {
                 let reason = format!("publisher {publisher} has no registered source tag");
@@ -1414,15 +1548,37 @@ fn reserve_in(
             }
             continue;
         };
-        members.push(FramedMember {
+        let member = FramedMember {
             publisher,
             event_id,
             envelope,
             tag,
             accepted_at_ms,
             sender_address,
-        });
-        if frame_with_senders(members.iter().map(FramedMember::render_input)).is_err() {
+        };
+        if keep_all_backlog {
+            let member_bytes = compact_member_bytes(member.render_input())?;
+            // The two IDs can at most double under JSON escaping. The fixed
+            // reference fields, delimiters and fingerprint need less than 128 bytes.
+            let reference_bytes = (member.publisher.len() + member.event_id.len()) * 2 + 128;
+            if !members.is_empty()
+                && (framed_batch_bytes(
+                    member.envelope.kind.as_str(),
+                    members.len() + 1,
+                    compact_bytes + member_bytes,
+                ) > MAX_FRAMED_BYTES
+                    || references + reference_bytes > MEMBER_REFERENCE_BYTES)
+            {
+                *split = true;
+                break;
+            }
+            compact_bytes += member_bytes;
+            references += reference_bytes;
+        }
+        members.push(member);
+        if (!keep_all_backlog || members.len() == 1)
+            && frame_with_senders(members.iter().map(FramedMember::render_input)).is_err()
+        {
             if members.len() == 1 {
                 let FramedMember {
                     publisher,
@@ -1441,7 +1597,9 @@ fn reserve_in(
     debug_assert!(manifest.len() <= MAX_FRAMED_BYTES);
     let manifest_hash = sha256_hex(manifest.as_bytes());
     // Preserve the carrier's idle-only AUTO fence when injection is available.
-    let requested_mode = if urgent && (attestation.capabilities.inject || conditional_owner) {
+    let requested_mode = if members.iter().any(|member| member.envelope.urgent)
+        && (attestation.capabilities.inject || conditional_owner)
+    {
         Mode::Auto
     } else {
         members[0].envelope.mode
@@ -1451,9 +1609,13 @@ fn reserve_in(
     for FramedMember {
         publisher,
         event_id,
+        envelope,
         ..
     } in &members
     {
+        if envelope.metadata.contains_key("predecessor") {
+            crate::recovery::note_expired_predecessor(tx, publisher, event_id, now_ms)?;
+        }
         let risk: i64 = tx.query_row(
             "SELECT duplicate_risk FROM events WHERE publisher_id = ?1 AND event_id = ?2",
             params![publisher, event_id],
@@ -1636,6 +1798,7 @@ impl Storage {
     /// precedence over fresh normal work. After 30 seconds, eligible normal
     /// events move ahead of all urgent events in acceptance order. Dependents still
     /// wait for predecessors, and expired events are ineligible. Batch siblings
+    /// and compatible keep-all siblings on an opted-in idle or hook carrier
     /// are frozen in acceptance order under each member's
     /// registered source tag, and the attempt is stored as `reserved` with
     /// recipient, actor, endpoint epoch, granted capabilities, effective
@@ -1656,7 +1819,7 @@ impl Storage {
     ) -> Result<Selection, CoreError> {
         timing.validate()?;
         let tx = self.begin()?;
-        let selection = reserve_in(&tx, attestation, mode, now_ms, timing, true)?;
+        let selection = reserve_in(&tx, attestation, mode, now_ms, timing, true, &mut false)?;
         tx.commit()?;
         Ok(selection)
     }
@@ -1697,18 +1860,81 @@ impl Storage {
             now_ms,
             timing,
             tool_boundary,
+            &mut false,
         )?;
         let selection = match selection {
-            Selection::Attempt(record) => {
+            Selection::Attempt(mut record) => {
                 invoke_in(&tx, record.fence.attempt_seq, now_ms)?;
-                let invoking = load_attempt(&tx, record.fence.attempt_seq)?
-                    .ok_or_else(|| corrupt("an invoking attempt disappeared".into()))?;
-                Selection::Attempt(Box::new(invoking))
+                record.state = AttemptState::Invoking;
+                record.lease_expires_ms = None;
+                Selection::Attempt(record)
             }
             other => other,
         };
         tx.commit()?;
         Ok(selection)
+    }
+
+    /// Freezes one hook delivery and any immediately ready keep-all continuation frames.
+    ///
+    /// All frames remain independent attempts within the one native hook flush.
+    /// Stops before the next frame would exceed the bounded hook or coordinator reply.
+    /// All returned attempts are durably invoking, and none may be offered again
+    /// until its own original fence has positive no-effect evidence.
+    pub fn drain_hook_frames(
+        &mut self,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+    ) -> Result<Vec<AttemptRecord>, CoreError> {
+        timing.validate()?;
+        let mut tx = self.begin()?;
+        let mut records = Vec::new();
+        let mut hook_bytes = 0;
+        let mut ipc_bytes = 0;
+        loop {
+            let mut split = false;
+            let savepoint = tx.savepoint()?;
+            let selection = reserve_in(
+                &savepoint,
+                attestation,
+                EffectiveMode::Inject,
+                now_ms,
+                timing,
+                tool_boundary,
+                &mut split,
+            )?;
+            let Selection::Attempt(mut record) = selection else {
+                savepoint.commit()?;
+                break;
+            };
+            // The manifest is escaped twice: as additionalContext inside the
+            // native stdout JSON, then as a string in the channel response.
+            let encoded = serde_json::to_vec(&record.manifest)
+                .expect("a manifest string is serializable")
+                .len();
+            let record_bytes = serde_json::to_vec(&record)
+                .expect("a validated attempt record is serializable")
+                .len();
+            if hook_bytes + encoded * 2 > HOOK_CONTEXT_WIRE_BYTES
+                || ipc_bytes + record_bytes > HOOK_RECORD_WIRE_BYTES
+            {
+                break;
+            }
+            invoke_in(&savepoint, record.fence.attempt_seq, now_ms)?;
+            record.state = AttemptState::Invoking;
+            record.lease_expires_ms = None;
+            savepoint.commit()?;
+            hook_bytes += encoded * 2;
+            ipc_bytes += record_bytes;
+            records.push(*record);
+            if !split {
+                break;
+            }
+        }
+        tx.commit()?;
+        Ok(records)
     }
 
     /// Persists `invoking` for a reserved attempt before any hand-off.
@@ -1770,6 +1996,26 @@ impl Storage {
                 tx,
                 "the fenced native route changed since reservation".into(),
             );
+        }
+        if record.members.len() > 1 {
+            let keep_all: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM attempt_members m
+                   JOIN events e USING (publisher_id,event_id)
+                   WHERE m.attempt_seq=?1 AND e.policy_class='keep_all')",
+                params![to_sql(fence.attempt_seq)?],
+                |row| row.get(0),
+            )?;
+            if keep_all
+                && (!attestation.multi_event_frames
+                    || (record.effective_mode == EffectiveMode::Message
+                        && attestation.lifecycle != Lifecycle::Inactive)
+                    || attestation.proof_ref != record.proof_ref)
+            {
+                return release(
+                    tx,
+                    "the keep-all framing route changed since reservation".into(),
+                );
+            }
         }
         if stored_epoch(&tx, &record.fence.recipient)? != Some(record.fence.endpoint_epoch) {
             return release(
@@ -2170,7 +2416,8 @@ pub(crate) fn apply_outcome(
             None,
         ),
         Outcome::ContextObserved { evidence } => {
-            if let Some(member) = record.members.first() {
+            // This outcome proves the exact manifest reached context.
+            for member in &record.members {
                 record_evidence_row(
                     tx,
                     &member.publisher,
@@ -2270,6 +2517,13 @@ pub(crate) fn apply_outcome(
     )?;
     if !resumed {
         for member in &record.members {
+            if state == AttemptState::OutcomeUnknown && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM evidence WHERE publisher_id=?1 AND event_id=?2
+                    AND attempt_seq=?3 AND tier IN ('native_accepted','hook_emitted','context_observed','application_processed','known_unsent'))",
+                params![member.publisher,member.event_id,to_sql(seq)?], |row| row.get::<_,bool>(0),
+            )? {
+                continue;
+            }
             record_evidence_row(
                 tx,
                 &member.publisher,
@@ -2395,6 +2649,50 @@ pub(crate) fn apply_outcome(
             return Err(corrupt("an outcome mapped to a non-outcome state".into()));
         }
     }
+    crate::managed::complete_in(tx, now_ms)?;
+    Ok(())
+}
+
+/// Settles a single reported member without changing the shared attempt or its siblings.
+pub(crate) fn settle_member_evidence(
+    tx: &Transaction<'_>,
+    mut record: AttemptRecord,
+    publisher: &str,
+    event_id: &str,
+    tier: crate::recovery::EvidenceTier,
+    now_ms: u64,
+) -> Result<(), CoreError> {
+    use crate::recovery::EvidenceTier;
+    record
+        .members
+        .retain(|member| member.publisher == publisher && member.event_id == event_id);
+    let destination = match tier {
+        EvidenceTier::KnownUnsent => {
+            return_unsent(tx, &record, now_ms, false, false, false)?;
+            delivery::UNHANDED
+        }
+        EvidenceTier::HookEmitted => delivery::HOOK_SUBMITTED,
+        _ => delivery::ACCEPTED,
+    };
+    if tier != EvidenceTier::KnownUnsent {
+        tx.execute(
+            "UPDATE events SET delivery=?1,attempt_seq=NULL
+             WHERE publisher_id=?2 AND event_id=?3 AND attempt_seq=?4",
+            params![
+                destination,
+                publisher,
+                event_id,
+                to_sql(record.fence.attempt_seq)?
+            ],
+        )?;
+    }
+    resolve_attempt_incidents(
+        tx,
+        &record,
+        &[&record.members[0]],
+        "positive evidence for this event",
+        now_ms,
+    )?;
     crate::managed::complete_in(tx, now_ms)?;
     Ok(())
 }
@@ -2720,8 +3018,9 @@ pub(crate) fn dispatch_message_selected(
     let attestation = match selected.map_or_else(|| attest_guarded(carrier, recipient), Ok) {
         Ok(attestation) => attestation,
         Err(reason) => {
+            let now_ms = clock();
             let reason = format!("endpoint attestation failed: {reason}");
-            lock_storage(storage).record_hold(recipient, &reason, clock())?;
+            lock_storage(storage).record_hold(recipient, &reason, now_ms)?;
             return Ok(DispatchReport::Held(reason));
         }
     };

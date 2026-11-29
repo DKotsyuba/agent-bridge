@@ -111,13 +111,12 @@ changed identity-content conflicts. Acceptance order is monotonic.
 ### Database upgrade and rollback
 
 1. Stop every process that can write to the database, including any daemon
-   using another socket, and let in-flight transactions settle. A schema 9
-   daemon already running on a different socket may continue to write because
-   it checked the database version only when opening it. A socket lock is
-   local to that socket. The schema 10 migration cannot fence that old process.
+   using another socket, and let in-flight transactions settle. An already
+   running daemon checks the database version only on open. A socket lock
+   covers its own endpoint. Stop the old processes before migrating to schema 11.
 2. Take a consistent SQLite backup after quiescing the writers. Keep it
    separate from the database that the new binary will migrate.
-3. Start schema 10 writers only. Schema 9 binaries refuse to open the upgraded
+3. Start schema 11 writers only. Earlier binaries refuse to open the upgraded
    database. To roll back, stop the new writers, restore the pre-upgrade
    backup and reopen it with the old binary. Reconcile later custody and
    possible native effects against retained evidence before re-publishing.
@@ -187,18 +186,53 @@ Rules enforced by core:
   positive evidence resolves an incident.
 - Dependents declared with `predecessor` metadata are accepted even if the predecessor
   has not arrived, and wait for positive predecessor evidence, a superseding snapshot
-  or an audited disposition or waiver, never for time. A predecessor that expired
-  raises a `predecessor_expired` incident on the dependent, which stays blocked until a
-  waiver or disposition; cycles are refused.
+  an audited disposition or waiver, or the predecessor's terminal expiry or
+  retirement. Expiry releases the dependency and retains a `predecessor_expired`
+  incident on the dependent. Bridge refuses dependency cycles.
 - Urgent work takes precedence over fresh normal work on the same eligible
   recipient path. Normal events waiting at least 30 seconds are selected
   before all urgent events, in acceptance order. Younger normal work keeps
   the `keep_all` boost. Independent traffic is never blocked behind a dependent.
-  Batch siblings are frozen in acceptance order only within one scope
+  Explicit batch siblings are frozen in acceptance order within one scope
   (publisher, recipient, kind, mode, project, task, group, producer lifetime
-  and urgency), and an in-flight manifest is immutable. A late outcome of a batch keeps
-  its evidence for every frozen member but changes state and incidents only for members
-  still owned by that exact attempt; disposed or newer siblings are unchanged.
+  and urgency). Qualified keep-all carriers drain ready compatible members
+  using the same publisher, recipient, kind, mode, project, task and lifetime
+  fences, with priority ordering inside the frame. Byte overflow becomes a
+  separate attempt. The hook can include multiple frames in one native stdout
+  reply within its existing transport budget; all included attempts share
+  the flush observation and retain independent fences. An in-flight manifest
+  is immutable. Evidence that identifies a whole manifest can reconcile all
+  members still owned by that attempt. Evidence naming one event settles only
+  that event, leaving each sibling available for its own reconciliation.
+
+### Retired recipient backlog
+
+SessionEnd and process exit affect native binding and incarnation fences.
+Pending custody can survive either and remains eligible for a later binding
+until its TTL. The offline backlog command marks only events already retained
+for explicitly confirmed addresses. It records `undeliverable_retired`
+without fencing future publications.
+
+For historical backlog, stop all writers to the account's custody database
+and take a consistent backup. Confirm each recipient's definitive retirement
+independently of the hold label. Run the preview as that database's owner using
+its daemon configuration and the confirmed canonical recipient addresses.
+The preview opens schema 10 or 11 read-only and prints aggregate counts.
+
+```sh
+bridge-native-daemon --retire-backlog config.toml '<confirmed-recipient>'
+```
+
+Review the count, then use the same exact addresses to apply the disposition.
+Apply requires schema 11 and records an audit entry for each changed event.
+Complete the normal offline upgrade procedure first if preview shows a
+schema 10 store. Apply takes the daemon's startup lock and a SQLite exclusive
+lock, then recalculates eligibility. A repeat over the same retired backlog
+applies zero changes.
+
+```sh
+bridge-native-daemon --retire-backlog --apply config.toml '<confirmed-recipient>'
+```
 
 ## Service and protocol
 

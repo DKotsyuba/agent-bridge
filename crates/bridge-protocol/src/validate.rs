@@ -222,6 +222,13 @@ impl PublishParams {
             }
         }
         validate_time("expires_at_ms", self.expires_at_ms)?;
+        validate_time("ttl_ms", self.ttl_ms)?;
+        if self.ttl_ms.is_some() && self.expires_at_ms.is_some() {
+            return Err(ProtocolError::new(
+                "ttl_ms",
+                "use TTL or absolute expiration",
+            ));
+        }
         optional_id("delivery_scope_key", self.delivery_scope_key.as_deref())
     }
 }
@@ -276,7 +283,9 @@ impl StatusSelector {
                 validate_id("request_id", request_id, MAX_ID_BYTES)
             }
             Self::Route { route_key } => validate_id("route_key", route_key, MAX_ID_BYTES),
-            Self::Event { event_id } => validate_id("event_id", event_id, MAX_ID_BYTES),
+            Self::Event { event_id } | Self::EventWithTerminalStates { event_id } => {
+                validate_id("event_id", event_id, MAX_ID_BYTES)
+            }
         }
     }
 }
@@ -560,7 +569,16 @@ impl OperationResult {
                 (StatusSelector::Route { route_key }, StatusResult::Route { route }) => route
                     .as_ref()
                     .is_none_or(|r| &r.receipt.route_key == route_key),
-                (StatusSelector::Event { event_id }, StatusResult::Event { event }) => event
+                (StatusSelector::Event { event_id }, StatusResult::Event { event }) => {
+                    event.as_ref().is_none_or(|r| {
+                        &r.receipt.event_id == event_id
+                            && r.custody_state != CustodyState::UndeliverableRetired
+                    })
+                }
+                (
+                    StatusSelector::EventWithTerminalStates { event_id },
+                    StatusResult::Event { event },
+                ) => event
                     .as_ref()
                     .is_none_or(|r| &r.receipt.event_id == event_id),
                 _ => false,

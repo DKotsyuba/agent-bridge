@@ -566,6 +566,14 @@ impl Storage {
                     _ => {}
                 }
             }
+            let expiry = match params.ttl_ms {
+                Some(ttl) => Some(
+                    now.checked_add(ttl)
+                        .filter(|at| *at <= crate::MAX_SQLITE_INT)
+                        .ok_or_else(|| failure(ErrorClass::Invalid, "ttl_exceeds_clock_range"))?,
+                ),
+                None => params.expires_at_ms,
+            };
             let mut envelope = crate::Envelope::new(
                 crate::PublisherId::new(grant.producer()).map_err(storage_error)?,
                 crate::EventId::new(&params.event_id).map_err(storage_error)?,
@@ -575,8 +583,7 @@ impl Storage {
                 core_policy(&params.policy)?,
                 crate::Payload::new(params.payload.as_str()).map_err(storage_error)?,
                 params.metadata.clone(),
-                params
-                    .expires_at_ms
+                expiry
                     .map(crate::ExpiresAt::from_unix_millis)
                     .transpose()
                     .map_err(storage_error)?,
@@ -865,10 +872,11 @@ impl Storage {
                 }).transpose()?;
                 StatusResult::Route { route }
             }
-            StatusSelector::Event { event_id } => {
+            StatusSelector::Event { event_id }
+            | StatusSelector::EventWithTerminalStates { event_id } => {
                 let event = read_intent(&self.connection, grant.producer(), event_id)?
                     .map(|(_, receipt)| -> Result<EventStatus, ApiError> {
-                        let custody = self
+                        let mut custody = self
                             .lookup(
                                 &crate::PublisherId::new(grant.producer())
                                     .map_err(storage_error)?,
@@ -876,6 +884,9 @@ impl Storage {
                             )
                             .map_err(storage_error)?
                             .ok_or_else(integrity)?;
+                        if matches!(selector, StatusSelector::Event { .. }) {
+                            custody.state = custody.state.legacy();
+                        }
                         let delivery = delivery_status(
                             self.delivery_evidence(grant.producer(), event_id)
                                 .map_err(storage_error)?,
@@ -1114,9 +1125,17 @@ impl Storage {
                 .collect::<Result<Vec<ReplyPolicy>, _>>()?,
         );
         let scope = grant.policy().is_some_and(|p| p.delivery_scopes);
-        let mut operations = vec!["capabilities".into(), "status".into()];
+        let mut operations = vec![
+            "capabilities".into(),
+            "status".into(),
+            bridge_protocol::TERMINAL_CUSTODY_STATES_CAPABILITY.into(),
+        ];
         if let Some(policy) = grant.policy() {
-            operations.extend(["publish".into(), "close_route".into()]);
+            operations.extend([
+                "publish".into(),
+                "close_route".into(),
+                bridge_protocol::PUBLICATION_TTL_CAPABILITY.into(),
+            ]);
             if allowed(grant.modes(), "message") && allowed(grant.modes(), "inject") {
                 operations.push(URGENT_PUBLICATION_CAPABILITY.into());
             }
@@ -1171,7 +1190,18 @@ impl Storage {
 /// possible even after their current reservation was proven uninvoked. Held
 /// states are retained conservatively; producer retirement never uses operator
 /// disposal authority to erase uncertainty or accepted handoff history.
-pub(crate) const POSSIBLE_EFFECT: &str = "(e.duplicate_risk != 0 OR e.delivery IN('invoking','held','review','accepted','hook_submitted') OR EXISTS(SELECT 1 FROM attempt_members m JOIN attempts a ON a.attempt_seq=m.attempt_seq WHERE m.publisher_id=e.publisher_id AND m.event_id=e.event_id AND a.state IN('invoking','native_held','written_no_receipt','outcome_unknown','native_accepted','hook_submitted')) OR EXISTS(SELECT 1 FROM evidence v WHERE v.publisher_id=e.publisher_id AND v.event_id=e.event_id AND v.tier IN('unknown','native_held','written_no_receipt','native_accepted','hook_emitted','context_observed','application_processed')))";
+pub(crate) const POSSIBLE_EFFECT: &str = "(e.delivery IN ('invoking','held','review','accepted','hook_submitted')
+    OR e.duplicate_risk != 0
+    OR EXISTS (SELECT 1 FROM attempt_members m JOIN attempts a ON a.attempt_seq=m.attempt_seq
+        WHERE m.publisher_id=e.publisher_id AND m.event_id=e.event_id
+          AND a.state IN ('invoking','native_held','written_no_receipt','outcome_unknown','native_accepted','hook_submitted')
+          AND NOT EXISTS (SELECT 1 FROM evidence n WHERE n.publisher_id=m.publisher_id
+              AND n.event_id=m.event_id AND n.attempt_seq=m.attempt_seq AND n.tier='known_unsent'))
+    OR EXISTS (SELECT 1 FROM evidence v WHERE v.publisher_id=e.publisher_id AND v.event_id=e.event_id
+        AND v.tier IN ('unknown','native_held','written_no_receipt','native_accepted','hook_emitted','context_observed','application_processed')
+        AND (v.tier NOT IN ('unknown','native_held','written_no_receipt')
+             OR NOT EXISTS (SELECT 1 FROM evidence n WHERE n.publisher_id=v.publisher_id
+                 AND n.event_id=v.event_id AND n.attempt_seq=v.attempt_seq AND n.tier='known_unsent'))))";
 /// Reads exact lifecycle request identity; changed target/action/reason conflicts.
 fn replay_lifecycle<T: DeserializeOwned>(
     tx: &Connection,
@@ -1348,6 +1378,7 @@ mod tests {
             policy: Policy::KeepAll,
             metadata: Metadata::new(),
             expires_at_ms: None,
+            ttl_ms: None,
             delivery_scope_key: None,
         };
         let error = storage.publish_v1(token, &request, &|| 1000).unwrap_err();

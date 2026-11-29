@@ -120,6 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             policy: Policy::KeepAll,
                             metadata: Metadata::new(),
                             expires_at_ms: None,
+                            ttl_ms: None,
                             delivery_scope_key: None,
                         },
                     ) {

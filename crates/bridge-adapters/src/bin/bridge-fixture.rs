@@ -1780,6 +1780,7 @@ fn universal_probe(
             policy: Policy::KeepAll,
             metadata: Metadata::new(),
             expires_at_ms: None,
+            ttl_ms: None,
             delivery_scope_key: None,
         }),
     );

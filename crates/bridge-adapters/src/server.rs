@@ -44,7 +44,7 @@ mod owner_v2;
 mod producer;
 
 use bridge_core::dispatch::{
-    AttemptFence, AttemptRecord, Attestation, DispatchTiming, Outcome, Selection, lock_storage,
+    AttemptFence, AttemptRecord, Attestation, DispatchTiming, Outcome, lock_storage,
 };
 use bridge_core::recovery::EvidenceTier;
 use bridge_core::service::{current_unix_millis, log_event};
@@ -217,6 +217,8 @@ pub enum HookSelection {
         /// The exact frozen attempt to emit.
         record: Box<AttemptRecord>,
     },
+    /// Independently fenced frames emitted together by one native hook flush.
+    Frames(Vec<(DeliveryRef, AttemptRecord)>),
     /// No attempt was selected for this hook.
     Idle,
 }
@@ -229,7 +231,7 @@ pub trait DeliverySink: Send + Sync {
     /// Records a verified native binding before it can authorize delivery.
     fn observe_binding(&self, attestation: &Attestation, now_ms: u64) -> Result<(), String>;
 
-    /// Selects at most one attempt for a genuine native hook.
+    /// Selects independently fenced attempts for one genuine native hook.
     fn drain_hook(
         &self,
         attestation: &Attestation,
@@ -290,7 +292,7 @@ impl DeliverySink for LocalDelivery {
         .map_err(|error| error.to_string())
     }
 
-    /// Commits one local hook drain before returning its manifest.
+    /// Commits the local hook frames before returning their manifests.
     fn drain_hook(
         &self,
         attestation: &Attestation,
@@ -298,22 +300,24 @@ impl DeliverySink for LocalDelivery {
         timing: &DispatchTiming,
         tool_boundary: bool,
     ) -> Result<HookSelection, String> {
-        let selected = with_custody(self.custody.as_ref(), |storage| {
-            storage.drain_hook(attestation, now_ms, timing, tool_boundary)
+        let records = with_custody(self.custody.as_ref(), |storage| {
+            storage.drain_hook_frames(attestation, now_ms, timing, tool_boundary)
         })
         .ok_or_else(|| "custody unavailable".to_string())?
         .map_err(|error| error.to_string())?;
-        Ok(match selected {
-            Selection::Attempt(record) => HookSelection::Attempt {
-                delivery: DeliveryRef {
-                    source_uid: None,
-                    ticket: 0,
-                    fence: record.fence.clone(),
-                },
-                record,
-            },
-            Selection::Idle | Selection::Held(_) => HookSelection::Idle,
-        })
+        Ok(HookSelection::Frames(
+            records
+                .into_iter()
+                .map(|record| {
+                    let delivery = DeliveryRef {
+                        source_uid: None,
+                        ticket: 0,
+                        fence: record.fence.clone(),
+                    };
+                    (delivery, record)
+                })
+                .collect(),
+        ))
     }
 
     /// Records an outcome only in this local store.
@@ -1266,22 +1270,44 @@ fn serve_hook(
         &state.timing,
         admission.kind == crate::registry::HookKind::PostToolUse,
     );
-    let (delivery, record) = match drained {
-        Ok(HookSelection::Attempt { delivery, record }) => (delivery, record),
-        Ok(HookSelection::Idle) => {
-            let _ = write_response(writer, &ChannelResponse::Ok);
-            return;
-        }
+    let frames = match drained {
+        Ok(HookSelection::Attempt { delivery, record }) => vec![(delivery, *record)],
+        Ok(HookSelection::Frames(frames)) => frames,
+        Ok(HookSelection::Idle) => Vec::new(),
         Err(_) => {
             log_event("warn", "drain_refused", &[]);
-            let _ = write_response(writer, &ChannelResponse::Ok);
-            return;
+            Vec::new()
         }
     };
+    if frames.is_empty() {
+        let _ = write_response(writer, &ChannelResponse::Ok);
+        return;
+    }
+    let now = current_unix_millis();
+    if frames.iter().any(|(_, record)| record.deadline_ms <= now) {
+        for (delivery, _) in frames {
+            let outcome = Outcome::DeferredKnownUnsent {
+                evidence: "hook frame deadline elapsed before reply".into(),
+            };
+            if state
+                .delivery
+                .record_outcome(&delivery, outcome, now)
+                .is_err()
+            {
+                log_event("error", "hook_outcome_unrecorded", &[]);
+            }
+        }
+        let _ = write_response(writer, &ChannelResponse::Ok);
+        return;
+    }
+    let context: String = frames
+        .iter()
+        .map(|(_, record)| record.manifest.as_str())
+        .collect();
     let stdout = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": admission.kind.as_str(),
-            "additionalContext": record.manifest,
+            "additionalContext": context,
         }
     })
     .to_string();
@@ -1322,12 +1348,15 @@ fn serve_hook(
             reason: "hook reply possibly handed without a flush confirmation".into(),
         },
     };
-    if state
-        .delivery
-        .record_outcome(&delivery, outcome, current_unix_millis())
-        .is_err()
-    {
-        log_event("error", "hook_outcome_unrecorded", &[]);
+    let now = current_unix_millis();
+    for (delivery, _) in frames {
+        if state
+            .delivery
+            .record_outcome(&delivery, outcome.clone(), now)
+            .is_err()
+        {
+            log_event("error", "hook_outcome_unrecorded", &[]);
+        }
     }
 }
 

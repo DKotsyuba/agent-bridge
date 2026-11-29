@@ -142,8 +142,42 @@ Batch policy groups already eligible work in the existing publisher,
 recipient, kind, mode, project/task, group, and delivery lifetime scope.
 Urgency is also matched. Each batch follows acceptance order, with a
 32-member and 96 KiB frame limit, and preserves each member's custody and
-evidence. Bridge does not wait to fill a batch. `keep_all` still selects
-one event per attempt.
+evidence. Bridge does not wait to fill a batch.
+
+Qualified Claude Code hooks and inboxes and qualified Codex hooks, the queue
+helper and the ordinary live App Server route support multi-event `keep_all`
+frames by default. The adapter selects this capability from the verified
+route. Pool and Run can continue using `keep_all`; there is no producer flag.
+Each frame stays within the publisher, exact recipient, kind, requested mode,
+project/task and delivery lifetime. Normal work waiting at least 30 seconds
+comes first, then urgent work, then fresh normal work. Each event keeps its
+own header, custody and evidence. A `<bridge-batch count="N">` wrapper carries
+the ordered event blocks and one provenance line follows it. Bridge starts
+overflow attempts immediately while the native route is still eligible and
+fits the carrier's reply bounds. Other carriers retain one `keep_all` event
+per attempt.
+
+When `capabilities.operations` advertises `publication_ttl`, pass `ttl_ms`
+and replay the same value with the event ID. Bridge freezes the deadline at
+its acceptance time plus the TTL, avoiding dependence on the producer's
+clock and preserving the original deadline across retries. Older endpoints
+use an absolute `expires_at_ms`, which the producer persists with its intent.
+Expiry comparisons still use the daemon's wall clock, so a subsequent clock
+step can advance or delay expiry, including across restart. Suggested starting TTLs are two hours for
+Pool chat, 30 minutes for time-sensitive Pool notices, and 24 hours for Run
+completion and worker-report notifications whose authoritative results live in
+Run. Bridge uses no default TTL when the field is omitted.
+
+A never-handed event becomes `expired` when its deadline passes. The
+offline operator command can mark historical, provably unsent events
+`undeliverable_retired` for confirmed exact addresses. The original event ID
+and custody receipt remain queryable. On `terminal_custody_states` support,
+request the `event_with_terminal_states` selector to distinguish offline
+retirement from expiry. The original selector maps retirement to the
+v0.9.0 `expired` variant. Possible native handoffs retain their evidence
+and reconciliation.
+See the [retirement maintenance procedure](architecture.md#retired-recipient-backlog)
+for historical work.
 
 A successful receipt proves durable Bridge custody for that exact intention. It does
 not prove native acceptance, model visibility or domain processing. Once custody is

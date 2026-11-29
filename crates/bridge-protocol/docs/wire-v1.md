@@ -112,7 +112,7 @@ Request and operation fingerprints are distinct: request fixes requested constra
 
 ## publish
 
-`PublishParams`: `destination: Destination`, `event_id`, `kind`, `payload: Payload`, `mode` default `message`, `policy` default `keep_all`, `metadata` default empty map, `expires_at_ms` optional, `delivery_scope_key` optional (requires feature). Producer authentication/ownership precedes lookup. Exact accepted v1 intent recovery precedes current new-event route/expiry/grant admission; changed intent conflicts. Legacy-only colliding identity is `legacy_event_identity` rather than v1 adoption.
+`PublishParams`: `destination: Destination`, `event_id`, `kind`, `payload: Payload`, `mode` default `message`, `policy` default `keep_all`, `metadata` default empty map, `expires_at_ms` optional, `ttl_ms` optional with `publication_ttl` (mutually exclusive with absolute expiry and frozen at acceptance), `delivery_scope_key` optional (requires feature). Producer authentication/ownership precedes lookup. Exact accepted v1 intent recovery precedes current new-event route/expiry/grant admission; changed intent conflicts. Legacy-only colliding identity is `legacy_event_identity` rather than v1 adoption.
 
 `PublishResult`: `receipt: EventReceipt`, `replayed: bool`.
 
@@ -134,7 +134,7 @@ Null means no committed visible scoped record at observation, never cancellation
 
 `RouteStatus`: original `receipt`, effective `state`, `closed_at_ms` optional.
 
-`EventStatus`: original `receipt`, `custody_state: CustodyState`, `delivery: DeliveryStatus`. Custody states are `pending`, `superseded`, `expired`; disposition belongs to delivery state separately.
+`EventStatus`: original `receipt`, `custody_state: CustodyState`, `delivery: DeliveryStatus`. Custody states are `pending`, `superseded`, and `expired`. The authenticated `terminal_custody_states` operation marker advertises the `event_with_terminal_states` selector, which also decodes `undeliverable_retired`. The original `event` selector projects that state to `expired`. Expiry and offline backlog retirement apply to custody with no possible native handoff; the separately reported delivery evidence remains authoritative.
 
 `DeliveryStatus`: `delivery: DeliveryState`, `attempt_state: Option<AttemptState>`, `effective_mode: Option<EffectiveMode>`, `note: Option<String>`, `attempts_made: u64`, `attempt: Option<u64>`, `tiers: Vec<EvidenceTier>`, `incident: Option<String>`, `hold_reason: Option<String>`, `blocked_by: Option<String>`. Note/hold reason <=512 bytes, opaque incident ID<=256, blocked-by event key<=256. Tiers are unique finite observed set; no raw evidence bodies, payload or secrets. None attempt/mode means no attempt, not a synthetic state.
 
