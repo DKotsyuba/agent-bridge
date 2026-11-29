@@ -116,7 +116,7 @@ pub struct RetainedCounts {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Overview {
-    /// Existing exact per-state global counts.
+    /// Exact per-state global counts. Backlog states count pending custody only.
     pub counts: DeliveryCounts,
     /// Envelope retention and acceptance coverage.
     pub retention: RetainedCounts,
@@ -139,7 +139,8 @@ pub struct DeliveryRow {
     pub route_name: Harness,
     /// Custody disposition, separate from native delivery.
     pub custody_state: EventState,
-    /// Current delivery state, never a claim of comprehension.
+    /// Recorded delivery state, never a claim of comprehension. Only rows with
+    /// pending custody contribute to the backlog, even if this is `unhanded`.
     pub delivery_state: DeliveryState,
     /// Originally requested mode; not proof that any path was invoked.
     pub requested_mode: Mode,

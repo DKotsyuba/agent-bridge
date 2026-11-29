@@ -4,6 +4,21 @@ All notable changes to Agent Bridge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions describe the
 source, and the crates are not published to crates.io.
 
+## [0.10.1]
+
+### Fixed
+
+- Exclude terminal custody from the outstanding delivery counts and hide
+  recipient holds that have no pending work. Retained history still includes
+  superseded and expired events.
+- Fence older `latest` reservations before invocation, supersede them when
+  released without possible hand-off, and reconcile stale snapshots left in
+  rotation by earlier versions.
+- Return expired or superseded retries with possible prior hand-off to review,
+  including historical rows found on reopen after a rollback. Protect any
+  remaining payload from compaction. Both existing retention requests omit
+  repaired compacted rows. Clients can read those rows with `RetentionExact`.
+
 ## [0.10.0] - 2026-11-29
 
 ### Added

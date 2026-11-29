@@ -1604,6 +1604,12 @@ fn latest_supersedes_only_pending_snapshots_and_inflight_manifests_are_immutable
             .unwrap(),
     );
     assert_eq!(inflight.members[0].event_id, "v2");
+    assert!(matches!(
+        storage
+            .mark_invoking(&inflight.fence, &inactive, 2_050)
+            .unwrap(),
+        Invoked::Invoking(_)
+    ));
     storage
         .publish(&latest("agent-ide", "v3", &recipient, "diag", 3), 2_100)
         .unwrap();
@@ -1612,13 +1618,10 @@ fn latest_supersedes_only_pending_snapshots_and_inflight_manifests_are_immutable
         .unwrap()
         .unwrap();
     assert_eq!(stored.manifest, inflight.manifest);
-    assert_eq!(stored.state, AttemptState::Reserved);
+    assert_eq!(stored.state, AttemptState::Invoking);
 
     // If the in-flight snapshot is positively known unsent it is replaced
     // by the newer revision instead of being retried.
-    storage
-        .mark_invoking(&inflight.fence, &inactive, 2_200)
-        .unwrap();
     storage
         .record_outcome(
             &inflight.fence,
@@ -1666,6 +1669,455 @@ fn stale_revision_never_revives_across_restart() {
         reopened.publish(&latest("agent-ide", "v12b", &recipient, "diag", 12), 2_001),
         Err(CoreError::Conflict { .. })
     ));
+}
+
+/// Both hand-off paths retain superseded and expired history without
+/// reporting it as an outstanding delivery or recipient hold.
+#[test]
+fn latest_terminal_custody_is_excluded_from_delivery_backlog() {
+    use bridge_core::observation::{EmptyParams, Observation, ObservationQuery, PageParams};
+
+    let mut storage = store();
+    let recipient = codex("latest-counts");
+    let active = attest(&recipient, Lifecycle::Active, 1);
+    let inactive = attest(&recipient, Lifecycle::Inactive, 1);
+    for (mode, prefix, offset) in [(Mode::Inject, "i", 0), (Mode::Message, "m", 10)] {
+        for revision in [1, 2, 4] {
+            let mut event = latest(
+                "agent-ide",
+                &format!("{prefix}-{revision}"),
+                &recipient,
+                "diag",
+                offset + revision,
+            );
+            event.mode = mode;
+            storage.publish(&event, 1_000 + revision).unwrap();
+        }
+    }
+    let hook = attempt(storage.drain_inject(&active, 2_000, &timing()).unwrap());
+    assert_eq!(hook.members[0].event_id, "i-4");
+    storage
+        .record_outcome(
+            &hook.fence,
+            Outcome::HookSubmitted {
+                evidence: "fixture flush".into(),
+            },
+            2_100,
+        )
+        .unwrap();
+    let message = attempt(
+        storage
+            .reserve_next(&inactive, EffectiveMode::Message, 2_200, &timing())
+            .unwrap(),
+    );
+    assert_eq!(message.members[0].event_id, "m-4");
+    storage
+        .mark_invoking(&message.fence, &inactive, 2_300)
+        .unwrap();
+    storage
+        .record_outcome(&message.fence, ScriptedCarrier::accepted(), 2_400)
+        .unwrap();
+
+    for (mode, id, revision) in [(Mode::Inject, "i-3", 3), (Mode::Message, "m-3", 13)] {
+        let mut late = latest("agent-ide", id, &recipient, "diag", revision);
+        late.mode = mode;
+        assert_eq!(
+            storage.publish(&late, 2_500).unwrap().receipt.state,
+            EventState::Superseded
+        );
+    }
+    let mut expiring = keep_all("agent-run", "expiring", &recipient, Mode::Message);
+    expiring.expires_at = Some(ExpiresAt::from_unix_millis(4_000).unwrap());
+    storage.publish(&expiring, 3_000).unwrap();
+    storage
+        .record_hold(&recipient, "fixture hold", 3_100)
+        .unwrap();
+    assert_eq!(storage.expire_due(4_000).unwrap(), 1);
+    let pending = keep_all(
+        "agent-run",
+        "pending",
+        &codex("latest-other"),
+        Mode::Message,
+    );
+    storage.publish(&pending, 4_100).unwrap();
+
+    let Observation::Overview(view) = storage
+        .observe(&ObservationQuery::Overview(EmptyParams {}))
+        .unwrap()
+    else {
+        panic!("expected overview");
+    };
+    assert_eq!(view.counts.unhanded, 1);
+    assert_eq!(view.counts.hook_submitted, 1);
+    assert_eq!(view.counts.accepted, 1);
+    assert_eq!(view.retention.events, 10);
+    assert!(storage.holds(10).unwrap().is_empty());
+    assert!(
+        storage
+            .delivery_evidence("agent-run", "expiring")
+            .unwrap()
+            .is_none()
+    );
+
+    let Observation::Deliveries(page) = storage
+        .observe(&ObservationQuery::Deliveries(PageParams::default()))
+        .unwrap()
+    else {
+        panic!("expected retained delivery history");
+    };
+    assert_eq!(
+        page.deliveries
+            .iter()
+            .filter(|row| row.custody_state == EventState::Superseded)
+            .count(),
+        6
+    );
+    assert_eq!(
+        page.deliveries
+            .iter()
+            .filter(|row| row.custody_state == EventState::Expired)
+            .count(),
+        1
+    );
+}
+
+/// Superseded reservations cannot invoke or reenter rotation. Recovery
+/// repairs rows previously returned to rotation and preserves possible effects.
+#[test]
+fn latest_watermark_fences_released_reservations_and_repairs_old_rows() {
+    for path in [EffectiveMode::Inject, EffectiveMode::Message] {
+        for repair_on_dispatch in [false, true] {
+            let dir = TempDir::new("latest-repair");
+            let db = dir.path("bridge.db");
+            let mut storage = Storage::open(&db, Limits::new(100)).unwrap();
+            register_tags(&mut storage);
+            let recipient = codex("latest-repair");
+            let attestation = attest(
+                &recipient,
+                match path {
+                    EffectiveMode::Inject => Lifecycle::Active,
+                    EffectiveMode::Message => Lifecycle::Inactive,
+                },
+                1,
+            );
+            let event = |id, revision| {
+                let mut event = latest("agent-ide", id, &recipient, "diag", revision);
+                event.mode = match path {
+                    EffectiveMode::Inject => Mode::Inject,
+                    EffectiveMode::Message => Mode::Message,
+                };
+                event
+            };
+            let reserve = |storage: &mut Storage, now| {
+                attempt(
+                    storage
+                        .reserve_next(&attestation, path, now, &timing())
+                        .unwrap(),
+                )
+            };
+            let uncertain = event("uncertain", 1);
+            storage.publish(&uncertain, 1_000).unwrap();
+            let invoking = reserve(&mut storage, 1_010);
+            storage
+                .mark_invoking(&invoking.fence, &attestation, 1_020)
+                .unwrap();
+            storage
+                .record_outcome(
+                    &invoking.fence,
+                    Outcome::OutcomeUnknown {
+                        reason: "fixture uncertainty".into(),
+                    },
+                    1_030,
+                )
+                .unwrap();
+            if repair_on_dispatch {
+                storage
+                    .authorize_manual_retry(
+                        "agent-ide",
+                        "uncertain",
+                        "operator",
+                        "fixture decision",
+                        1_035,
+                    )
+                    .unwrap();
+            }
+
+            let legacy = event("legacy", 2);
+            storage.publish(&legacy, 1_040).unwrap();
+            let expired_lease = reserve(&mut storage, 1_050);
+            let fenced = event("fenced", 3);
+            storage.publish(&fenced, 1_060).unwrap();
+            let old = reserve(&mut storage, 1_070);
+            let latest = event("latest", 4);
+            storage.publish(&latest, 1_080).unwrap();
+            assert!(matches!(
+                storage
+                    .mark_invoking(&old.fence, &attestation, 1_090)
+                    .unwrap(),
+                Invoked::Released(_)
+            ));
+            assert_eq!(
+                storage
+                    .lookup(&fenced.publisher, &fenced.event_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                EventState::Superseded
+            );
+
+            let handed = match path {
+                EffectiveMode::Inject => attempt(
+                    storage
+                        .drain_inject(&attestation, 1_100, &timing())
+                        .unwrap(),
+                ),
+                EffectiveMode::Message => {
+                    let selected = reserve(&mut storage, 1_100);
+                    storage
+                        .mark_invoking(&selected.fence, &attestation, 1_110)
+                        .unwrap();
+                    selected
+                }
+            };
+            assert_eq!(handed.members[0].event_id, "latest");
+            let outcome = match path {
+                EffectiveMode::Inject => Outcome::HookSubmitted {
+                    evidence: "fixture flush".into(),
+                },
+                EffectiveMode::Message => ScriptedCarrier::accepted(),
+            };
+            storage
+                .record_outcome(&handed.fence, outcome, 1_120)
+                .unwrap();
+            let after_lease = expired_lease.lease_expires_ms.unwrap() + 1;
+            assert_eq!(storage.expire_attempt_leases(after_lease).unwrap().0, 1);
+            assert_eq!(
+                storage
+                    .lookup(&legacy.publisher, &legacy.event_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                EventState::Superseded
+            );
+
+            // Recreate the legacy release bug after the newer hand-off.
+            let fixture = rusqlite::Connection::open(&db).unwrap();
+            assert_eq!(
+                fixture
+                    .execute(
+                        "UPDATE events SET state='pending' WHERE event_id='legacy'",
+                        []
+                    )
+                    .unwrap(),
+                1
+            );
+            if repair_on_dispatch {
+                assert_eq!(
+                    storage
+                        .reserve_next(&attestation, path, after_lease, &timing())
+                        .unwrap(),
+                    Selection::Idle
+                );
+            } else {
+                storage.run_maintenance(after_lease).unwrap();
+            }
+            assert_eq!(
+                storage
+                    .lookup(&legacy.publisher, &legacy.event_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                EventState::Superseded
+            );
+            storage.run_maintenance(after_lease).unwrap();
+            assert_eq!(
+                storage
+                    .lookup(&legacy.publisher, &legacy.event_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                EventState::Superseded
+            );
+            assert_eq!(
+                storage
+                    .lookup(&uncertain.publisher, &uncertain.event_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                EventState::Pending
+            );
+            let evidence = storage
+                .delivery_evidence("agent-ide", "uncertain")
+                .unwrap()
+                .unwrap();
+            assert!(
+                evidence
+                    .tiers
+                    .iter()
+                    .any(|entry| entry.tier == EvidenceTier::Unknown)
+            );
+            assert_eq!(evidence.delivery, DeliveryState::Review);
+            assert!(matches!(
+                storage.authorize_manual_retry(
+                    "agent-ide",
+                    "uncertain",
+                    "operator",
+                    "fixture decision",
+                    after_lease
+                ),
+                Err(CoreError::Fence(_))
+            ));
+        }
+    }
+}
+
+/// Recovery restores legacy uncertainty without promising that already
+/// compacted bytes can be recovered. A live overdue retry also returns to review.
+#[test]
+fn expiry_and_legacy_terminal_custody_preserve_possible_handoffs() {
+    for legacy in [None, Some("superseded"), Some("expired")] {
+        let dir = TempDir::new("terminal-review");
+        let db = dir.path("bridge.db");
+        let mut storage = Storage::open(&db, Limits::new(100)).unwrap();
+        register_tags(&mut storage);
+        let recipient = codex("terminal-review");
+        let inactive = attest(&recipient, Lifecycle::Inactive, 1);
+        let mut event = latest("agent-ide", "old", &recipient, "diag", 1);
+        event.expires_at = Some(ExpiresAt::from_unix_millis(2_000).unwrap());
+        storage.publish(&event, 1_000).unwrap();
+        let selected = attempt(
+            storage
+                .reserve_next(&inactive, EffectiveMode::Message, 1_100, &timing())
+                .unwrap(),
+        );
+        storage
+            .mark_invoking(&selected.fence, &inactive, 1_200)
+            .unwrap();
+        storage
+            .record_outcome(
+                &selected.fence,
+                Outcome::OutcomeUnknown {
+                    reason: "fixture uncertainty".into(),
+                },
+                1_300,
+            )
+            .unwrap();
+        storage
+            .authorize_manual_retry("agent-ide", "old", "operator", "fixture decision", 1_400)
+            .unwrap();
+
+        let was_compacted = legacy == Some("expired");
+        if let Some(state) = legacy {
+            if state == "superseded" {
+                storage
+                    .publish(&latest("agent-ide", "new", &recipient, "diag", 2), 1_500)
+                    .unwrap();
+                assert_eq!(storage.count_delivery(DeliveryState::Review).unwrap(), 1);
+            }
+            // Emulate the previous terminal write, including a store that
+            // had already compacted this row before the upgrade.
+            let fixture = rusqlite::Connection::open(&db).unwrap();
+            assert_eq!(
+                fixture
+                    .execute(
+                        "UPDATE events SET state=?1, delivery='unhanded',
+                 envelope_json=CASE WHEN ?2 THEN x'' ELSE envelope_json END
+                 WHERE event_id='old'",
+                        rusqlite::params![state, was_compacted],
+                    )
+                    .unwrap(),
+                1
+            );
+            assert_eq!(storage.count_delivery(DeliveryState::Review).unwrap(), 0);
+            assert!(
+                !storage
+                    .retention("agent-ide", "old")
+                    .unwrap()
+                    .unwrap()
+                    .gc_eligible
+            );
+        }
+        assert_eq!(storage.compact_payloads(0).unwrap(), 0);
+        drop(storage);
+        let mut storage = Storage::open(&db, Limits::new(100)).unwrap();
+        if legacy.is_some() {
+            assert_eq!(storage.count_delivery(DeliveryState::Review).unwrap(), 1);
+        }
+        for _ in 0..2 {
+            assert_eq!(storage.run_maintenance(2_000).unwrap().expired_events, 0);
+            assert_eq!(storage.count_delivery(DeliveryState::Review).unwrap(), 1);
+        }
+        let retained = storage.retention("agent-ide", "old").unwrap().unwrap();
+        assert_eq!(retained.receipt.state, EventState::Pending);
+        assert_eq!(retained.payload_compacted, was_compacted);
+        assert!(!retained.gc_eligible);
+        let evidence = retained.delivery.unwrap();
+        assert_eq!(evidence.delivery, DeliveryState::Review);
+        assert_eq!(evidence.tiers[0].tier, EvidenceTier::Unknown);
+        assert!(
+            storage
+                .next_pending(&recipient.to_canonical_string(), 10)
+                .unwrap()
+                .iter()
+                .all(|pending| pending.event_id != "old")
+        );
+        assert_eq!(storage.compact_payloads(0).unwrap(), 0);
+        assert!(matches!(
+            storage.authorize_manual_retry(
+                "agent-ide",
+                "old",
+                "operator",
+                "fixture decision",
+                2_001
+            ),
+            Err(CoreError::Fence(_))
+        ));
+        storage
+            .dispose_event("agent-ide", "old", "operator", "fixture disposition", 2_002)
+            .unwrap();
+        storage.run_maintenance(2_003).unwrap();
+        assert_eq!(storage.count_delivery(DeliveryState::Review).unwrap(), 0);
+        assert_eq!(storage.count_delivery(DeliveryState::Disposed).unwrap(), 1);
+        assert_eq!(
+            storage
+                .retention("agent-ide", "old")
+                .unwrap()
+                .unwrap()
+                .payload_compacted,
+            was_compacted
+        );
+
+        if legacy == Some("superseded") {
+            // An older binary writes a second terminal row after rollback.
+            let later = latest("agent-ide", "rollback", &recipient, "diag", 3);
+            storage.publish(&later, 2_100).unwrap();
+            storage
+                .publish(
+                    &latest("agent-ide", "replacement", &recipient, "diag", 4),
+                    2_101,
+                )
+                .unwrap();
+            drop(storage);
+            let fixture = rusqlite::Connection::open(&db).unwrap();
+            assert_eq!(
+                fixture.execute(
+                    "UPDATE events SET state='superseded', duplicate_risk=1 WHERE event_id='rollback'",
+                    [],
+                ).unwrap(),
+                1
+            );
+            drop(fixture);
+            let reopened = Storage::open(&db, Limits::new(100)).unwrap();
+            assert_eq!(reopened.count_delivery(DeliveryState::Review).unwrap(), 1);
+            assert_eq!(reopened.count_delivery(DeliveryState::Disposed).unwrap(), 1);
+            let restored = reopened
+                .retention("agent-ide", "rollback")
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.receipt.state, EventState::Pending);
+            assert_eq!(restored.delivery.unwrap().delivery, DeliveryState::Review);
+        }
+    }
 }
 
 /// Expiry marks only never-handed-off events; an attempt that may have

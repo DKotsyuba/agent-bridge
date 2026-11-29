@@ -329,7 +329,7 @@ impl BridgeClient {
         }
     }
 
-    /// Reads exact retention with terminal custody states from a supporting daemon.
+    /// Reads retention with terminal custody states and v0.10.0 compaction rules.
     pub fn retention_terminal(
         &mut self,
         token: &str,
@@ -344,6 +344,25 @@ impl BridgeClient {
         match self.round_trip(&request, true)? {
             Response::Retention { retention } => Ok(retention.map(|view| *view)),
             other => Err(ProtocolError::unexpected("retention_terminal", &other)),
+        }
+    }
+
+    /// Reads exact retention, including compacted rows restored to review.
+    /// Requires a daemon that supports the distinct `RetentionExact` request.
+    pub fn retention_exact(
+        &mut self,
+        token: &str,
+        publisher: &str,
+        event_id: &str,
+    ) -> Result<Option<RetentionView>, ProtocolError> {
+        let request = Request::RetentionExact {
+            token: Token::new(token),
+            publisher: publisher.into(),
+            event_id: event_id.into(),
+        };
+        match self.round_trip(&request, true)? {
+            Response::Retention { retention } => Ok(retention.map(|view| *view)),
+            other => Err(ProtocolError::unexpected("retention_exact", &other)),
         }
     }
 
@@ -693,6 +712,11 @@ fn validate_request_binding(request: &Request, response: &Response) -> Result<()
                 ..
             }
             | Request::RetentionTerminal {
+                publisher,
+                event_id,
+                ..
+            }
+            | Request::RetentionExact {
                 publisher,
                 event_id,
                 ..
