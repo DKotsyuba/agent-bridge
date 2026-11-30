@@ -787,7 +787,7 @@ impl Drop for Harnessed {
 /// executable or no environment. Every fixture is started with an
 /// environment. Returns at once where there is no `/proc` or the child
 /// already exited.
-fn exec_settled(child: &Child) {
+pub fn exec_settled(child: &Child) {
     let own = std::fs::read_link("/proc/self/exe").ok();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
