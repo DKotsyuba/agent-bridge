@@ -791,14 +791,16 @@ fn absent_locator_preserves_legacy_routes() {
 fn unreadable_environment_is_not_positive_absence() {
     use std::process::{Command, Stdio};
     let spawn = |variable: (&str, &str)| {
-        Command::new(fixture_exe())
+        let child = Command::new(fixture_exe())
             .arg("harness")
             .env_clear()
             .env(variable.0, variable.1)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .unwrap()
+            .unwrap();
+        exec_settled(&child);
+        child
     };
     let name = "BRIDGE_NATIVE_OWNER_SOCKET";
     let mut named = spawn((name, "/x"));
