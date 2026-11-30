@@ -124,6 +124,7 @@ fn observe_cli_is_explicit_read_only_and_content_free() {
             grant(producer, false, false),
         ],
         universal_limits: Default::default(),
+        recipient_note: None,
     })
     .unwrap();
     let config = scratch.0.join("interfaces.toml");

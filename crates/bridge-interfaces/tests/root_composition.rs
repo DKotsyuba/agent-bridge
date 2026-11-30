@@ -428,6 +428,7 @@ fn lab_with_delivery(tag: &str, any: bool, bounded: bool) -> Lab {
                 socket: core_socket.clone(),
                 limits: serde_json::from_value(json!({"max_admitted_events": 1000})).unwrap(),
                 universal_limits: Default::default(),
+                recipient_note: None,
                 grants,
             },
             Vec::new(),

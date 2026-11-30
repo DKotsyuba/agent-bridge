@@ -2017,6 +2017,7 @@ fn sdk_pinned_scope_retirement_against_owned_core() {
         limits: bridge_core::Limits::new(10),
         grants: vec![grant],
         universal_limits: bridge_core::UniversalLimits::default(),
+        recipient_note: None,
     })
     .unwrap();
     let executable = std::env::current_exe().unwrap().canonicalize().unwrap();

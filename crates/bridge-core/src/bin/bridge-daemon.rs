@@ -61,10 +61,7 @@ fn main() -> ExitCode {
                 &[
                     ("path", &config_path),
                     ("line", &line),
-                    (
-                        "detail",
-                        "configuration is invalid; the message is withheld",
-                    ),
+                    ("detail", Config::parse_error_detail(&error)),
                 ],
             );
             return ExitCode::FAILURE;

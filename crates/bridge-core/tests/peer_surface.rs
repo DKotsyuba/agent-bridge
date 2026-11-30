@@ -39,6 +39,7 @@ fn recipient() -> NativeAddress {
 fn config(dir: &TempDir) -> Config {
     Config {
         universal_limits: bridge_core::UniversalLimits::default(),
+        recipient_note: None,
         database: dir.path("bridge.db"),
         socket: short_socket("peer"),
         limits: Limits::new(1_000),

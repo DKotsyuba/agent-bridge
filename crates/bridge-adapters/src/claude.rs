@@ -1456,7 +1456,7 @@ impl ClaudeLaterCarrier {
             &crate::owner::Handoff {
                 thread_id: &address.native_session_id,
                 call_id: &owner_call_id(attempt, source_uid),
-                text: &attempt.manifest,
+                text: &attempt.recipient_text(),
                 deadline_ms: attempt.deadline_ms,
                 dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
             },
@@ -1607,7 +1607,8 @@ impl ClaudeLaterCarrier {
         if binding.epoch != attempt.fence.endpoint_epoch {
             return defer("the endpoint epoch changed since the reservation".into());
         }
-        if attempt.manifest.len() > MAX_MESSAGE_BYTES {
+        let recipient_text = attempt.recipient_text();
+        if recipient_text.len() > MAX_MESSAGE_BYTES {
             return Outcome::PermanentRefusal {
                 reason: format!(
                     "manifest exceeds the inbox carrier bound of {MAX_MESSAGE_BYTES} bytes"
@@ -1668,7 +1669,7 @@ impl ClaudeLaterCarrier {
             session,
             msg_id: &msg_id,
             from: &callback,
-            manifest: &attempt.manifest,
+            manifest: &recipient_text,
             deadline_ms: attempt.deadline_ms,
         };
         if let Err(outcome) = self.write_frames(&frame) {
@@ -1691,7 +1692,7 @@ impl ClaudeLaterCarrier {
                     path,
                     session: session.clone(),
                     from: from.clone(),
-                    manifest: attempt.manifest.clone(),
+                    manifest: recipient_text.to_string(),
                 })
             });
         }
@@ -1784,7 +1785,7 @@ impl ClaudeLaterCarrier {
                 if let Some(entry) = pending.get_mut(&msg_id) {
                     entry.close_checks = 2;
                     entry.waiting = Waiting::NoReceipt {
-                        manifest: attempt.manifest.clone(),
+                        manifest: recipient_text.to_string(),
                         transcript: binding.transcript.clone(),
                         session: session.clone(),
                         from,

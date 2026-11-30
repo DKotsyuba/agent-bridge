@@ -557,6 +557,7 @@ impl DispatchCarrier for CodexQueueCarrier {
                 prefix_within(&attempt.fence.manifest_hash, 16)
             ),
         };
+        let recipient_text = attempt.recipient_text();
         match route {
             Route::Owner(socket, candidate) => {
                 return crate::owner::deliver_fenced(
@@ -568,7 +569,7 @@ impl DispatchCarrier for CodexQueueCarrier {
                     &crate::owner::Handoff {
                         thread_id: &address.native_session_id,
                         call_id: &client_id,
-                        text: &attempt.manifest,
+                        text: &recipient_text,
                         deadline_ms: attempt.deadline_ms,
                         dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
                     },
@@ -608,7 +609,7 @@ impl DispatchCarrier for CodexQueueCarrier {
                     binding.harness,
                     &address.native_session_id,
                     &client_id,
-                    &attempt.manifest,
+                    &recipient_text,
                     Some(crate::timing::Dispatch::from(attempt)),
                     || {
                         if let Some(pause) = &self.gateway_pause {
@@ -634,7 +635,7 @@ impl DispatchCarrier for CodexQueueCarrier {
                     &crate::codex_live::Handoff {
                         thread: &address.native_session_id,
                         client_id: &client_id,
-                        text: &attempt.manifest,
+                        text: &recipient_text,
                         mode: attempt.requested_mode,
                         allow_resume: false,
                         require_idle: false,
@@ -670,7 +671,7 @@ impl DispatchCarrier for CodexQueueCarrier {
                     &crate::codex_live::Handoff {
                         thread: &address.native_session_id,
                         client_id: &client_id,
-                        text: &attempt.manifest,
+                        text: &recipient_text,
                         mode: attempt.requested_mode,
                         allow_resume: false,
                         require_idle: true,
@@ -737,7 +738,7 @@ impl DispatchCarrier for CodexQueueCarrier {
                     &crate::codex_live::Handoff {
                         thread: &address.native_session_id,
                         client_id: &client_id,
-                        text: &attempt.manifest,
+                        text: &recipient_text,
                         mode: attempt.requested_mode,
                         allow_resume: true,
                         require_idle: false,
@@ -812,7 +813,7 @@ impl DispatchCarrier for CodexQueueCarrier {
         helper.queue_add_timed(
             &address.native_session_id,
             &client_id,
-            &attempt.manifest,
+            &recipient_text,
             Some(crate::timing::Dispatch::from(attempt)),
         )
     }

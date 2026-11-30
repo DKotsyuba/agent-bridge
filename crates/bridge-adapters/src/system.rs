@@ -334,7 +334,8 @@ impl Coordinator {
 
     /// Validates facts against the fixed worker identity before trusting them.
     fn valid_binding(&self, peer: u32, binding: &BindingFacts) -> bool {
-        self.target(&binding.address) == Some(peer)
+        binding.recipient_note_bytes <= bridge_core::framing::MAX_RECIPIENT_NOTE_BYTES
+            && self.target(&binding.address) == Some(peer)
             && Attestation::verified(
                 binding.address.clone(),
                 binding.actor.clone(),
@@ -2046,6 +2047,7 @@ mod tests {
             },
             proof_ref: "proof".into(),
             multi_event_frames: false,
+            recipient_note_bytes: 0,
         }
     }
 
@@ -2070,6 +2072,7 @@ mod tests {
                 envelope_hash: "hash".into(),
             }],
             manifest: "payload".into(),
+            recipient_note: None,
             deadline_ms: current_unix_millis() + 60_000,
             lease_expires_ms: None,
             recheck_ms: None,

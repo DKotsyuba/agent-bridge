@@ -56,6 +56,9 @@ pub(crate) struct BindingFacts {
     /// Whether this specific native output supports multiple keep-all members.
     #[serde(default)]
     pub multi_event_frames: bool,
+    /// UTF-8 bytes reserved for the destination's configured note, including its newline.
+    #[serde(default)]
+    pub recipient_note_bytes: usize,
 }
 
 /// An explicitly scoped coordinator operation, never an arbitrary command.

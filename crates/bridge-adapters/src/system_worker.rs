@@ -31,6 +31,7 @@ use crate::server::{
 };
 use crate::system_ipc::{BindingFacts, Event, Request, Response};
 use crate::system_link::{Incoming, Link};
+use bridge_core::framing::RecipientNote;
 
 /// Bounded simultaneous incoming operations, including startup and delivery.
 const MAX_HANDLERS: usize = 32;
@@ -118,7 +119,7 @@ pub(crate) fn safe_hold_reason(reason: &str) -> &'static str {
 }
 
 /// Converts locally verified observations to non-authoritative wire data.
-fn facts(attestation: &Attestation) -> BindingFacts {
+fn facts(attestation: &Attestation, note: Option<&RecipientNote>) -> BindingFacts {
     BindingFacts {
         address: attestation.address().clone(),
         actor: attestation.actor_id().to_owned(),
@@ -127,18 +128,19 @@ fn facts(attestation: &Attestation) -> BindingFacts {
         capabilities: attestation.capabilities(),
         proof_ref: attestation.proof_ref().to_owned(),
         multi_event_frames: attestation.multi_event_frames(),
+        recipient_note_bytes: note.map_or(0, RecipientNote::framed_bytes),
     }
 }
 
 /// Restores facts only from the fixed parent socket after coordinator validation.
-fn verified(binding: BindingFacts) -> Result<Attestation, &'static str> {
+fn verified(binding: &BindingFacts) -> Result<Attestation, &'static str> {
     Attestation::verified(
-        binding.address,
-        binding.actor,
+        binding.address.clone(),
+        binding.actor.clone(),
         binding.endpoint_epoch,
         binding.lifecycle,
         binding.capabilities,
-        binding.proof_ref,
+        binding.proof_ref.clone(),
     )
     .map(|attestation| attestation.with_multi_event_frames(binding.multi_event_frames))
     .map_err(|_| "invalid binding")
@@ -221,6 +223,8 @@ fn wait_for_relay(
 
 /// Routes native hooks and Claude callbacks back to their source via the parent.
 struct RemoteDelivery {
+    /// Owner line used only when this worker delivers to its native account.
+    recipient_note: Option<RecipientNote>,
     /// Fixed parent connection for synchronized delivery.
     link: Link,
 }
@@ -230,7 +234,7 @@ impl DeliverySink for RemoteDelivery {
     fn observe_binding(&self, attestation: &Attestation, now_ms: u64) -> Result<(), String> {
         match self.link.call(
             Request::ApplyBinding {
-                binding: facts(attestation),
+                binding: facts(attestation, self.recipient_note.as_ref()),
                 now_ms,
             },
             Duration::from_secs(5),
@@ -253,7 +257,7 @@ impl DeliverySink for RemoteDelivery {
     ) -> Result<HookSelection, String> {
         match self.link.call(
             Request::HookDrain {
-                binding: facts(attestation),
+                binding: facts(attestation, self.recipient_note.as_ref()),
                 tool_boundary,
             },
             Duration::from_secs(3),
@@ -274,7 +278,8 @@ impl DeliverySink for RemoteDelivery {
                 Ok(HookSelection::Frames(
                     frames
                         .into_iter()
-                        .map(|frame| {
+                        .map(|mut frame| {
+                            frame.record.recipient_note = self.recipient_note.clone();
                             let delivery = DeliveryRef {
                                 source_uid: Some(source_uid),
                                 ticket: frame.ticket,
@@ -374,6 +379,8 @@ struct Lifecycle {
 
 /// Shared account state, never holding registry or custody locks over IPC.
 struct Worker {
+    /// Owner line applied at the destination after validating the frozen attempt.
+    recipient_note: Option<RecipientNote>,
     /// Kernel-reported account identity.
     uid: u32,
     /// Coordinator generation for this worker.
@@ -499,7 +506,7 @@ impl Worker {
         source_uid: u32,
         ticket: u64,
         binding: BindingFacts,
-        attempt: &AttemptRecord,
+        attempt: &mut AttemptRecord,
     ) -> Outcome {
         let unsent = || Outcome::DeferredKnownUnsent {
             evidence: "target or deadline changed before native handoff".into(),
@@ -512,6 +519,11 @@ impl Worker {
             || attempt.state != AttemptState::Invoking
             || attempt.effective_mode != EffectiveMode::Message
             || !valid_manifest(attempt)
+            || binding.recipient_note_bytes
+                != self
+                    .recipient_note
+                    .as_ref()
+                    .map_or(0, RecipientNote::framed_bytes)
             || ticket == 0
             || attempt.deadline_ms <= current_unix_millis()
             || attempt.fence.recipient != binding.address.to_canonical_string()
@@ -519,7 +531,7 @@ impl Worker {
         {
             return unsent();
         }
-        let Ok(expected) = verified(binding) else {
+        let Ok(expected) = verified(&binding) else {
             return unsent();
         };
         let Ok(fresh) = self.attest(expected.address()) else {
@@ -534,6 +546,8 @@ impl Worker {
         {
             return unsent();
         }
+        attempt.recipient_note = self.recipient_note.clone();
+        let attempt = &*attempt;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if fresh.address().harness == Harness::CODEX {
                 self.codex
@@ -624,7 +638,7 @@ impl Worker {
                 self.running
                     .with_storage(|storage| storage.unfreeze_recipient(&target)),
             ),
-            Request::ApplyBinding { binding, now_ms } => match verified(binding) {
+            Request::ApplyBinding { binding, now_ms } => match verified(&binding) {
                 Ok(attestation) => response(
                     self.running
                         .with_storage(|storage| storage.observe_binding(&attestation, now_ms)),
@@ -646,9 +660,9 @@ impl Worker {
                 now_ms,
                 lease_ms,
                 handoff_ms,
-            } => match verified(binding) {
+            } => match verified(&binding) {
                 Ok(attestation) => selection(self.running.with_storage(|storage| {
-                    storage.reserve_next(
+                    storage.reserve_next_with_note_budget(
                         &attestation,
                         EffectiveMode::Message,
                         now_ms,
@@ -656,6 +670,7 @@ impl Worker {
                             lease_ms,
                             handoff_ms,
                         },
+                        binding.recipient_note_bytes,
                     )
                 })),
                 Err(_) => Response::Failed {},
@@ -666,9 +681,9 @@ impl Worker {
                 now_ms,
                 lease_ms,
                 handoff_ms,
-            } => match verified(binding) {
+            } => match verified(&binding) {
                 Ok(attestation) => match self.running.with_storage(|storage| {
-                    storage.drain_hook_frames(
+                    storage.drain_hook_frames_with_note_budget(
                         &attestation,
                         now_ms,
                         &DispatchTiming {
@@ -676,6 +691,7 @@ impl Worker {
                             handoff_ms,
                         },
                         tool_boundary,
+                        binding.recipient_note_bytes,
                     )
                 }) {
                     Ok(records) => Response::InjectFrames { records },
@@ -687,7 +703,7 @@ impl Worker {
                 fence,
                 binding,
                 now_ms,
-            } => match verified(binding) {
+            } => match verified(&binding) {
                 Ok(attestation) => match self
                     .running
                     .with_storage(|storage| storage.mark_invoking(&fence, &attestation, now_ms))
@@ -754,7 +770,7 @@ impl Worker {
             }),
             Request::AttestMessage { target } => match self.attest(&target) {
                 Ok(attestation) => Response::Binding {
-                    binding: facts(&attestation),
+                    binding: facts(&attestation, self.recipient_note.as_ref()),
                 },
                 Err(reason) => Response::Held {
                     reason: safe_hold_reason(reason).into(),
@@ -764,9 +780,9 @@ impl Worker {
                 source_uid,
                 ticket,
                 binding,
-                attempt,
+                mut attempt,
             } => Response::Outcome {
-                outcome: self.send(source_uid, ticket, binding, &attempt).into(),
+                outcome: self.send(source_uid, ticket, binding, &mut attempt).into(),
             },
             _ => Response::Failed {},
         }
@@ -943,8 +959,9 @@ pub(crate) fn run(
         return Err("worker must be unprivileged".into());
     }
     let text = fs::read_to_string(daemon_config).map_err(|_| "configuration unreadable")?;
-    let mut config: NativeConfig = toml::from_str(&text).map_err(|_| "configuration invalid")?;
+    let mut config = NativeConfig::parse(&text)?;
     drop(text);
+    let recipient_note = config.core.recipient_note.clone();
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("worker home unavailable")?);
     if let Some(path) = new_database {
         prepare_new_database(path, &home, uid)?;
@@ -1005,7 +1022,10 @@ pub(crate) fn run(
     ));
     let (tx, rx) = mpsc::sync_channel(2 * MAX_HANDLERS);
     let link = Link::new(stream, generation, 0, tx).map_err(str::to_owned)?;
-    let delivery: Arc<dyn DeliverySink> = Arc::new(RemoteDelivery { link: link.clone() });
+    let delivery: Arc<dyn DeliverySink> = Arc::new(RemoteDelivery {
+        link: link.clone(),
+        recipient_note: recipient_note.clone(),
+    });
     let claude = ClaudeLaterCarrier::new_with_delivery(
         Arc::clone(&registry),
         Arc::clone(&delivery),
@@ -1032,6 +1052,7 @@ pub(crate) fn run(
         }
     };
     let worker = Arc::new(Worker {
+        recipient_note,
         uid,
         generation,
         scopes,
@@ -1443,6 +1464,7 @@ mod tests {
                 envelope_hash: "hash".into(),
             }],
             manifest,
+            recipient_note: None,
             deadline_ms: 1,
             lease_expires_ms: None,
             recheck_ms: None,

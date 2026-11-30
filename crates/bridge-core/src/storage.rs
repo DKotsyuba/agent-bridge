@@ -455,6 +455,8 @@ pub struct Storage {
     pub(crate) producer_authorizer: Option<std::sync::Arc<crate::ProducerAuthorizer>>,
     /// Durable v1 identity admission capacities, never a product job TTL.
     pub(crate) universal_limits: crate::UniversalLimits,
+    /// Owner presentation line for this daemon boot.
+    pub(crate) recipient_note: Option<crate::framing::RecipientNote>,
     /// Coalesced notification after durable acceptance.
     pub(crate) accepted: Option<std::sync::mpsc::SyncSender<()>>,
     /// In-memory admission fences, serialized with publications by the owner.
@@ -548,6 +550,7 @@ impl Storage {
             limits,
             producer_authorizer: None,
             universal_limits: crate::UniversalLimits::default(),
+            recipient_note: None,
             accepted: None,
             admission: Admission::default(),
         }
@@ -588,6 +591,7 @@ impl Storage {
             producer_authorizer: None,
             accepted: None,
             universal_limits: crate::UniversalLimits::default(),
+            recipient_note: None,
             admission: Admission::default(),
         })
     }
@@ -604,6 +608,7 @@ impl Storage {
             limits,
             producer_authorizer: None,
             universal_limits: crate::UniversalLimits::default(),
+            recipient_note: None,
             accepted: None,
             admission: Admission::default(),
         }

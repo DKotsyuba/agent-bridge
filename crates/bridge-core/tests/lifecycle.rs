@@ -41,6 +41,7 @@ fn config(dir: &TempDir, tag: &str) -> Config {
     let allowed = vec![recipient().to_canonical_string()];
     Config {
         universal_limits: bridge_core::UniversalLimits::default(),
+        recipient_note: None,
         database: dir.path("bridge.db"),
         socket: short_socket(tag),
         limits: Limits::new(1_000),
