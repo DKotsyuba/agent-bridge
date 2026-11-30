@@ -1300,10 +1300,13 @@ fn serve_hook(
         let _ = write_response(writer, &ChannelResponse::Ok);
         return;
     }
-    let context: String = frames
-        .iter()
-        .map(|(_, record)| record.manifest.as_str())
-        .collect();
+    let mut context = String::new();
+    let mut includes_note = false;
+    for (_, record) in &frames {
+        let text = record.recipient_text();
+        includes_note |= text.len() != record.manifest.len();
+        context.push_str(&text);
+    }
     let stdout = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": admission.kind.as_str(),
@@ -1331,15 +1334,19 @@ fn serve_hook(
     };
     let outcome = match confirmation {
         Some(ChannelRequest::Flushed { digest: echoed }) if echoed == digest => {
-            Outcome::HookSubmitted {
-                evidence: format!(
-                    "hook {} pid {} flushed {} digest {}",
-                    admission.kind.as_str(),
-                    peer.pid,
-                    harness.as_str(),
-                    &digest[..16]
-                ),
+            let mut evidence = format!(
+                "hook {} pid {} flushed {}",
+                admission.kind.as_str(),
+                peer.pid,
+                harness.as_str(),
+            );
+            // The wire digest confirms the rendered bytes. Keep the owner
+            // note and its derived digest out of durable evidence.
+            if !includes_note {
+                use std::fmt::Write as _;
+                let _ = write!(evidence, " digest {}", &digest[..16]);
             }
+            Outcome::HookSubmitted { evidence }
         }
         Some(_) => Outcome::OutcomeUnknown {
             reason: "hook confirmation did not match the handed reply".into(),

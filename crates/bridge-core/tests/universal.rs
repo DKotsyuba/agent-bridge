@@ -1040,6 +1040,7 @@ fn core_socket_v1_roundtrip_and_unknown_version_refusal() {
         limits: bridge_core::Limits::new(100),
         grants: vec![grant(TOKEN, "report-maker")],
         universal_limits: UniversalLimits::default(),
+        recipient_note: None,
     })
     .unwrap();
     let request = Request::new(
@@ -1688,6 +1689,7 @@ fn public_status_diagnostics_normalize_controls_without_rewriting_history() {
         limits: bridge_core::Limits::new(100),
         grants: vec![grant(TOKEN, "report-maker")],
         universal_limits: UniversalLimits::default(),
+        recipient_note: None,
     })
     .unwrap();
     let reason = "native\nuncertain\t\u{0000}\u{007f}\u{0085}";
@@ -1802,6 +1804,7 @@ fn public_capabilities_normalize_valid_legacy_duplicate_grants() {
         limits: bridge_core::Limits::new(100),
         grants: vec![legacy],
         universal_limits: UniversalLimits::default(),
+        recipient_note: None,
     })
     .unwrap();
     let request = Request::new(
@@ -2049,6 +2052,7 @@ fn coordinated_v1_replays_survive_ingress_and_recipient_fences() {
         limits: bridge_core::Limits::new(100),
         grants: vec![grant(TOKEN, "report-maker")],
         universal_limits: UniversalLimits::default(),
+        recipient_note: None,
     })
     .unwrap();
     service.activate_ingress().unwrap();
@@ -2284,6 +2288,7 @@ fn urgent_v1_advertised_operation_is_callable() {
         limits: bridge_core::Limits::new(100),
         grants: vec![grant(TOKEN, "report-maker")],
         universal_limits: UniversalLimits::default(),
+        recipient_note: None,
     })
     .unwrap();
     let request =
@@ -2370,6 +2375,7 @@ fn terminal_status_is_opt_in_and_ttl_is_frozen_at_acceptance() {
         limits: bridge_core::Limits::new(100),
         grants: Vec::new(),
         universal_limits: UniversalLimits::default(),
+        recipient_note: None,
     };
     drop(storage);
     assert_eq!(

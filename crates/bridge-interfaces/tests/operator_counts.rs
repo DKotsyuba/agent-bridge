@@ -136,6 +136,7 @@ fn lab() -> Lab {
             socket: socket.clone(),
             limits: serde_json::from_value(json!({"max_admitted_events": 1000})).unwrap(),
             universal_limits: Default::default(),
+            recipient_note: None,
             grants: vec![
                 producer(PRODUCER_A, "producer-a"),
                 producer(PRODUCER_B, "producer-b"),

@@ -6,12 +6,70 @@
 
 mod names;
 
-use std::fmt::Write;
+use std::{borrow::Cow, fmt::Write};
+
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{CoreError, Envelope};
 
 /// Maximum rendered size of one framed manifest, in bytes of UTF-8.
 pub const MAX_FRAMED_BYTES: usize = 96 * 1024;
+
+/// Largest configured note line, including its trailing newline.
+pub const MAX_RECIPIENT_NOTE_BYTES: usize = 513;
+
+/// A validated, owner-configured line for recipient presentation.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct RecipientNote(String);
+
+/// Value-free error shared by the daemon configuration loaders.
+pub(crate) const INVALID_RECIPIENT_NOTE: &str =
+    "recipient_note must be one nonblank line of at most 512 UTF-8 bytes without controls";
+
+impl<'de> Deserialize<'de> for RecipientNote {
+    /// Validates configured strings, replacing value-bearing deserializer errors.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = String::deserialize(deserializer)
+            .map_err(|_| D::Error::custom(INVALID_RECIPIENT_NOTE))?;
+        Self::new(&value).map_err(|_| D::Error::custom(INVALID_RECIPIENT_NOTE))
+    }
+}
+
+impl std::fmt::Debug for RecipientNote {
+    /// Keeps owner text out of diagnostic output.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecipientNote(<redacted>)")
+    }
+}
+
+impl RecipientNote {
+    /// Validates a nonblank UTF-8 line without quoting its contents on error.
+    pub fn new(value: &str) -> Result<Self, CoreError> {
+        if value.trim().is_empty()
+            || value.len() >= MAX_RECIPIENT_NOTE_BYTES
+            || value.contains(['\t', '\n', '\r', '\u{2028}', '\u{2029}'])
+        {
+            return Err(CoreError::InvalidEnvelope(INVALID_RECIPIENT_NOTE.into()));
+        }
+        reject_forbidden_controls("recipient_note", value)?;
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Returns the exact UTF-8 byte cost of the note and its newline.
+    pub fn framed_bytes(&self) -> usize {
+        self.0.len() + 1
+    }
+
+    /// Appends the owner line after provenance when it fits the frame bound.
+    pub(crate) fn append_to<'a>(&self, manifest: &'a str) -> Cow<'a, str> {
+        if manifest.len() + self.framed_bytes() > MAX_FRAMED_BYTES {
+            return Cow::Borrowed(manifest);
+        }
+        Cow::Owned(format!("{manifest}{}\n", self.0))
+    }
+}
 
 /// Maximum length of an allowlisted source tag.
 ///
@@ -297,10 +355,15 @@ pub(crate) fn compact_member_bytes(
     .len())
 }
 
-/// Returns the byte count of an ordered batch whose members have one kind.
-pub(crate) fn framed_batch_bytes(kind: &str, count: usize, member_bytes: usize) -> usize {
+/// Returns the byte count of a same-kind batch including its owner note.
+pub(crate) fn framed_batch_bytes(
+    kind: &str,
+    count: usize,
+    member_bytes: usize,
+    note_bytes: usize,
+) -> usize {
     let (prefix, suffix) = batch_wrapper(count);
-    prefix.len() + member_bytes + suffix.len() + trust_line(Some(kind)).len()
+    prefix.len() + member_bytes + suffix.len() + trust_line(Some(kind)).len() + note_bytes
 }
 
 /// Returns the opening and closing lines shared by all batch frames.
@@ -592,6 +655,53 @@ mod tests {
                 "<bridge-batch count=\"2\">\n{service_block}<bridge from=\"Agent\" sent=\"1970-01-02 00:00:01Z\" id=\"#123456\" priority=\"normal\" type=\"message\">\nReady.\n</bridge>\n</bridge-batch>\n{service_trust}"
             ),
         );
+    }
+
+    /// Owner text follows each provenance line, including after a mixed batch.
+    #[test]
+    fn recipient_note_follows_provenance_once_for_every_frame_kind() {
+        let mut message = envelope("msg", "Ready.");
+        message.kind = Kind::new("bridge.message").unwrap();
+        let mut report = envelope("report", "Delivered.");
+        report.kind = Kind::new("bridge.delivery_report").unwrap();
+        let notice = envelope("notice", "Completed.");
+        let value = "  Ответ пользователю формируй на русском языке. <&>  ";
+        let note = RecipientNote::new(value).unwrap();
+        for (members, kind) in [
+            (vec![("bridge-root", &message, 0)], Some("bridge.message")),
+            (
+                vec![("bridge-root", &report, 0)],
+                Some("bridge.delivery_report"),
+            ),
+            (vec![("agent-run", &notice, 0)], None),
+            (
+                vec![("bridge-root", &message, 0), ("agent-run", &notice, 1)],
+                None,
+            ),
+        ] {
+            let framed = frame_manifest(&members).unwrap();
+            let presented = note.append_to(&framed);
+            assert_eq!(presented, format!("{framed}{value}\n"));
+            assert_eq!(presented.matches(value).count(), 1);
+            if members.len() > 1 {
+                assert!(framed.ends_with(&format!("</bridge-batch>\n{}", trust_line(kind))));
+            } else {
+                assert!(framed.ends_with(trust_line(kind)));
+            }
+        }
+    }
+
+    /// An otherwise valid single frame keeps all its bytes when the note cannot fit.
+    #[test]
+    fn recipient_note_is_omitted_whole_at_the_single_frame_limit() {
+        let note = RecipientNote::new("Привет").unwrap();
+        let exactly_fits = format!(
+            "{}\n",
+            "x".repeat(MAX_FRAMED_BYTES - note.framed_bytes() - 1)
+        );
+        assert_eq!(note.append_to(&exactly_fits).len(), MAX_FRAMED_BYTES);
+        let too_close = format!("x{exactly_fits}");
+        assert_eq!(note.append_to(&too_close), too_close);
     }
 
     /// UTC date formatting handles leap days and drops fractional seconds.

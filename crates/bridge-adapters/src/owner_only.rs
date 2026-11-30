@@ -117,7 +117,7 @@ impl DispatchCarrier for OwnerOnlyCarrier {
             &crate::owner::Handoff {
                 thread_id: &address.native_session_id,
                 call_id: &call_id,
-                text: &attempt.manifest,
+                text: &attempt.recipient_text(),
                 deadline_ms: attempt.deadline_ms,
                 dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
             },

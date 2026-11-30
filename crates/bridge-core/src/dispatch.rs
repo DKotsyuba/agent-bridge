@@ -27,7 +27,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::framing::{
-    MAX_FRAMED_BYTES, compact_member_bytes, frame_with_senders, framed_batch_bytes,
+    MAX_FRAMED_BYTES, MAX_RECIPIENT_NOTE_BYTES, RecipientNote, compact_member_bytes,
+    frame_with_senders, framed_batch_bytes,
 };
 use crate::recovery::{bound_text, open_incident_in, record_evidence_row, resolve_hold_incidents};
 use crate::storage::{
@@ -421,9 +422,8 @@ pub struct MemberRef {
 
 /// One durable attempt as read back from storage.
 ///
-/// Everything a carrier or hook may emit is in this record; core never lets
-/// a caller substitute different bytes, a different recipient or a different
-/// path after the reservation.
+/// Core freezes the source content, recipient and route. The delivering daemon
+/// may attach an in-memory presentation note at hand-off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptRecord {
     /// The fence owning this attempt.
@@ -442,8 +442,11 @@ pub struct AttemptRecord {
     pub granted: String,
     /// Ordered member events frozen into the manifest.
     pub members: Vec<MemberRef>,
-    /// The exact source-wrapped, escaped bytes handed to the carrier.
+    /// The frozen source-wrapped content covered by the attempt fence.
     pub manifest: String,
+    /// Presentation line attached by the delivering daemon, outside the durable fence.
+    #[serde(skip)]
+    pub recipient_note: Option<RecipientNote>,
     /// Absolute deadline after which a silent `invoking` attempt becomes
     /// an unknown outcome (Unix epoch milliseconds).
     pub deadline_ms: u64,
@@ -463,6 +466,17 @@ pub struct AttemptRecord {
     pub updated_ms: u64,
     /// Free-form evidence/audit note (never a secret).
     pub note: Option<String>,
+}
+
+impl AttemptRecord {
+    /// Returns recipient text, omitting the note if the frame has no room for it.
+    pub fn recipient_text(&self) -> std::borrow::Cow<'_, str> {
+        self.recipient_note
+            .as_ref()
+            .map_or(std::borrow::Cow::Borrowed(&self.manifest), |note| {
+                note.append_to(&self.manifest)
+            })
+    }
 }
 
 /// A carrier outcome with its evidence tier.
@@ -609,7 +623,7 @@ pub trait DispatchCarrier {
     /// Performs the one hand-off of the frozen attempt.
     ///
     /// Called at most once per attempt, after `invoking` is durable. The
-    /// carrier must send exactly [`AttemptRecord::manifest`] to the
+    /// carrier must send [`AttemptRecord::recipient_text`] to the
     /// attested endpoint; any return (including a panic, which the driver
     /// converts to an unknown outcome) is reconciled as evidence and never
     /// silently retried.
@@ -1187,6 +1201,7 @@ pub(crate) fn load_attempt(
         granted,
         members,
         manifest,
+        recipient_note: None,
         deadline_ms: from_sql(deadline)?,
         lease_expires_ms: lease.map(from_sql).transpose()?,
         recheck_ms: recheck.map(from_sql).transpose()?,
@@ -1321,8 +1336,13 @@ fn reserve_in(
     now_ms: u64,
     timing: &DispatchTiming,
     tool_boundary: bool,
-    split: &mut bool,
+    (note_bytes, split): (usize, &mut bool),
 ) -> Result<Selection, CoreError> {
+    if note_bytes > MAX_RECIPIENT_NOTE_BYTES {
+        return Err(CoreError::InvalidEnvelope(
+            "invalid recipient_note byte budget".into(),
+        ));
+    }
     attestation.address.validate()?;
     let recipient = attestation.address.to_canonical_string();
     let now = to_sql(now_ms)?;
@@ -1572,6 +1592,7 @@ fn reserve_in(
                     member.envelope.kind.as_str(),
                     members.len() + 1,
                     compact_bytes + member_bytes,
+                    note_bytes,
                 ) > MAX_FRAMED_BYTES
                     || references + reference_bytes > MEMBER_REFERENCE_BYTES)
             {
@@ -1583,7 +1604,10 @@ fn reserve_in(
         }
         members.push(member);
         if (!keep_all_backlog || members.len() == 1)
-            && frame_with_senders(members.iter().map(FramedMember::render_input)).is_err()
+            && frame_with_senders(members.iter().map(FramedMember::render_input))
+                .map_or(true, |frame| {
+                    members.len() > 1 && frame.len() + note_bytes > MAX_FRAMED_BYTES
+                })
         {
             if members.len() == 1 {
                 let FramedMember {
@@ -1823,9 +1847,33 @@ impl Storage {
         now_ms: u64,
         timing: &DispatchTiming,
     ) -> Result<Selection, CoreError> {
+        let note_bytes = self
+            .recipient_note
+            .as_ref()
+            .map_or(0, RecipientNote::framed_bytes);
+        self.reserve_next_with_note_budget(attestation, mode, now_ms, timing, note_bytes)
+    }
+
+    /// Reserves with the destination daemon's presentation budget for coordinated delivery.
+    pub fn reserve_next_with_note_budget(
+        &mut self,
+        attestation: &Attestation,
+        mode: EffectiveMode,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        note_bytes: usize,
+    ) -> Result<Selection, CoreError> {
         timing.validate()?;
         let tx = self.begin()?;
-        let selection = reserve_in(&tx, attestation, mode, now_ms, timing, true, &mut false)?;
+        let selection = reserve_in(
+            &tx,
+            attestation,
+            mode,
+            now_ms,
+            timing,
+            true,
+            (note_bytes, &mut false),
+        )?;
         tx.commit()?;
         Ok(selection)
     }
@@ -1834,7 +1882,7 @@ impl Storage {
     /// in one transaction.
     ///
     /// The returned attempt is already `invoking`, so the caller may write
-    /// [`AttemptRecord::manifest`] to the hook reply only after this
+    /// [`AttemptRecord::recipient_text`] to the hook reply only after this
     /// returns: the possible hand-off is committed before any payload
     /// leaves. On any error or hold nothing was committed and no payload may
     /// be written. The hook then reports `HookSubmitted` with
@@ -1858,6 +1906,10 @@ impl Storage {
         tool_boundary: bool,
     ) -> Result<Selection, CoreError> {
         timing.validate()?;
+        let recipient_note = self.recipient_note.clone();
+        let note_bytes = recipient_note
+            .as_ref()
+            .map_or(0, RecipientNote::framed_bytes);
         let tx = self.begin()?;
         let selection = reserve_in(
             &tx,
@@ -1866,13 +1918,14 @@ impl Storage {
             now_ms,
             timing,
             tool_boundary,
-            &mut false,
+            (note_bytes, &mut false),
         )?;
         let selection = match selection {
             Selection::Attempt(mut record) => {
                 invoke_in(&tx, record.fence.attempt_seq, now_ms)?;
                 record.state = AttemptState::Invoking;
                 record.lease_expires_ms = None;
+                record.recipient_note = recipient_note;
                 Selection::Attempt(record)
             }
             other => other,
@@ -1894,6 +1947,30 @@ impl Storage {
         timing: &DispatchTiming,
         tool_boundary: bool,
     ) -> Result<Vec<AttemptRecord>, CoreError> {
+        let note = self.recipient_note.clone();
+        let note_bytes = note.as_ref().map_or(0, RecipientNote::framed_bytes);
+        let mut records = self.drain_hook_frames_with_note_budget(
+            attestation,
+            now_ms,
+            timing,
+            tool_boundary,
+            note_bytes,
+        )?;
+        for record in &mut records {
+            record.recipient_note = note.clone();
+        }
+        Ok(records)
+    }
+
+    /// Drains hooks using the destination's note budget without sharing its note text.
+    pub fn drain_hook_frames_with_note_budget(
+        &mut self,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+        note_bytes: usize,
+    ) -> Result<Vec<AttemptRecord>, CoreError> {
         timing.validate()?;
         let mut tx = self.begin()?;
         let mut records = Vec::new();
@@ -1909,7 +1986,7 @@ impl Storage {
                 now_ms,
                 timing,
                 tool_boundary,
-                &mut split,
+                (note_bytes, &mut split),
             )?;
             let Selection::Attempt(mut record) = selection else {
                 savepoint.commit()?;
@@ -1923,7 +2000,15 @@ impl Storage {
             let record_bytes = serde_json::to_vec(&record)
                 .expect("a validated attempt record is serializable")
                 .len();
-            if hook_bytes + encoded * 2 > HOOK_CONTEXT_WIRE_BYTES
+            // Each note byte can expand to at most four bytes across two JSON
+            // encodings. IPC carries only the frozen source content.
+            let note_wire_bytes = if record.manifest.len() + note_bytes <= MAX_FRAMED_BYTES {
+                note_bytes * 4
+            } else {
+                0
+            };
+            let hook_frame_bytes = encoded * 2 + note_wire_bytes;
+            if hook_bytes + hook_frame_bytes > HOOK_CONTEXT_WIRE_BYTES
                 || ipc_bytes + record_bytes > HOOK_RECORD_WIRE_BYTES
             {
                 break;
@@ -1932,7 +2017,7 @@ impl Storage {
             record.state = AttemptState::Invoking;
             record.lease_expires_ms = None;
             savepoint.commit()?;
-            hook_bytes += encoded * 2;
+            hook_bytes += hook_frame_bytes;
             ipc_bytes += record_bytes;
             records.push(*record);
             if !split {
@@ -2103,9 +2188,10 @@ impl Storage {
             );
         }
         invoke_in(&tx, fence.attempt_seq, now_ms)?;
-        let invoking = load_attempt(&tx, fence.attempt_seq)?
+        let mut invoking = load_attempt(&tx, fence.attempt_seq)?
             .ok_or_else(|| corrupt("an invoking attempt disappeared".into()))?;
         tx.commit()?;
+        invoking.recipient_note = self.recipient_note.clone();
         Ok(Invoked::Invoking(Box::new(invoking)))
     }
 

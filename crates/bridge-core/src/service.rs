@@ -92,6 +92,20 @@ pub struct Config {
     /// Separate bounded v1 identities; never an implicit producer job timeout.
     #[serde(default)]
     pub universal_limits: crate::UniversalLimits,
+    /// Optional owner-written final line in recipient-visible frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_note: Option<crate::framing::RecipientNote>,
+}
+
+impl Config {
+    /// Gives a value-free diagnostic without logging TOML snippets.
+    pub fn parse_error_detail(error: &toml::de::Error) -> &'static str {
+        if error.message() == crate::framing::INVALID_RECIPIENT_NOTE {
+            crate::framing::INVALID_RECIPIENT_NOTE
+        } else {
+            "configuration is invalid; the message is withheld"
+        }
+    }
 }
 
 /// One authenticated grant.
@@ -845,6 +859,7 @@ fn start_inner(
         storage.accepted = Some(dispatch_wake.clone());
     }
     storage.universal_limits = config.universal_limits;
+    storage.recipient_note = config.recipient_note;
     storage
         .install_producer_authorizer(Arc::clone(&authorizer))
         .map_err(|_| CoreError::InvalidEnvelope("cannot install producer authority".into()))?;
@@ -2293,6 +2308,7 @@ mod retirement_contract_tests {
             limits: crate::Limits::new(100),
             grants: Vec::new(),
             universal_limits: crate::UniversalLimits::default(),
+            recipient_note: None,
         };
         let mut storage = Storage::open(&config.database, config.limits).unwrap();
         let address = NativeAddress::parse("host/codex/store/retired").unwrap();

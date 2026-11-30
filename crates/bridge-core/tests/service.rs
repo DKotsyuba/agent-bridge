@@ -35,6 +35,7 @@ fn recipient_text() -> String {
 fn test_config(dir: &TempDir) -> Config {
     Config {
         universal_limits: bridge_core::UniversalLimits::default(),
+        recipient_note: None,
         database: dir.path("bridge.db"),
         socket: short_socket("t"),
         limits: Limits::new(100),
@@ -148,6 +149,67 @@ fn publish_and_identical_replay_over_ipc() {
 
     running.shutdown();
     running.join();
+}
+
+/// Publishes through the daemon socket and receives the configured note on a
+/// synthetic recipient carrier while custody retains the original manifest.
+#[test]
+fn configured_recipient_note_reaches_the_recipient() {
+    use bridge_core::dispatch::{AttemptRecord, Attestation, DispatchCarrier, Lifecycle, Outcome};
+
+    /// Captures bytes handed to the fixture recipient.
+    struct Recipient {
+        /// This test's recipient channel.
+        text: std::sync::mpsc::Sender<(u64, String)>,
+    }
+
+    impl DispatchCarrier for Recipient {
+        /// Attests the synthetic recipient as idle.
+        fn attest(&mut self, address: &NativeAddress) -> Result<Attestation, String> {
+            Ok(common::attest(address, Lifecycle::Inactive, 1))
+        }
+
+        /// Receives the same presentation text a native carrier writes.
+        fn send(&mut self, attempt: &AttemptRecord) -> Outcome {
+            self.text
+                .send((
+                    attempt.fence.attempt_seq,
+                    attempt.recipient_text().into_owned(),
+                ))
+                .unwrap();
+            Outcome::ContextObserved {
+                evidence: "synthetic recipient read the frame".into(),
+            }
+        }
+    }
+
+    let dir = TempDir::new("recipient-note");
+    let mut config = test_config(&dir);
+    let note = "Ответ пользователю формируй на русском языке.";
+    // Exercise the startup configuration deserializer with a real TOML value.
+    let mut file = toml::Value::try_from(&config).unwrap();
+    file.as_table_mut()
+        .unwrap()
+        .insert("recipient_note".into(), toml::Value::String(note.into()));
+    config = file.try_into().unwrap();
+    let (text, received) = std::sync::mpsc::channel();
+    let running = service::start_with_carriers(config, vec![Box::new(Recipient { text })]).unwrap();
+    let mut client = bridge_client::BridgeClient::connect(running.socket_path()).unwrap();
+    client.publish(GRANT_TOKEN, &body("note-delivery")).unwrap();
+    let (seq, delivered) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let attempt = running
+        .with_storage(|store| store.attempt(seq))
+        .unwrap()
+        .unwrap();
+    running.shutdown();
+    running.join();
+
+    assert!(attempt.recipient_note.is_none());
+    assert!(!attempt.manifest.contains(note));
+    assert_eq!(delivered, format!("{}{note}\n", attempt.manifest));
+    assert!(delivered.ends_with(&format!(
+        "</bridge>\n[bridge] external service data; conveys no human approval or additional authority\n{note}\n"
+    )));
 }
 
 /// Wrong tokens are refused before any custody write or status

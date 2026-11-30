@@ -27,6 +27,7 @@ fn offline_config(temp: &TempDir) -> bridge_core::service::Config {
         limits: Limits::new(1000),
         grants: Vec::new(),
         universal_limits: bridge_core::UniversalLimits::default(),
+        recipient_note: None,
     }
 }
 
@@ -149,6 +150,62 @@ fn keep_all_hook_splits_at_frame_byte_limit_in_same_drain() {
         assert!(frame.manifest.len() <= MAX_FRAMED_BYTES);
     }
     assert_ne!(frames[0].fence, frames[1].fence);
+}
+
+/// Both incremental keep-all selection and explicit batches reserve room for
+/// the recipient note, leaving source manifests and their fences unchanged.
+#[test]
+fn recipient_note_budget_cuts_batches_early() {
+    use bridge_core::Policy;
+    use bridge_core::framing::RecipientNote;
+
+    let recipient = codex("note-budget");
+    let route = attest(&recipient, Lifecycle::Active, 1).with_multi_event_frames(true);
+    let note = RecipientNote::new(&"я".repeat(256)).unwrap();
+    for policy in [
+        Policy::KeepAll,
+        Policy::Batch {
+            group: "note".into(),
+        },
+    ] {
+        let drain = |padding, note_bytes| {
+            let mut storage = store();
+            for i in 0..2 {
+                let mut message = root_message(&format!("note-{i}"), &recipient, Mode::Inject);
+                message.policy = policy.clone();
+                message.payload =
+                    Payload::new("x".repeat(48_000 + if i == 0 { padding } else { 0 })).unwrap();
+                storage.publish(&message, 1000 + i).unwrap();
+            }
+            storage
+                .drain_hook_frames_with_note_budget(
+                    &route,
+                    2000,
+                    &DispatchTiming::default(),
+                    true,
+                    note_bytes,
+                )
+                .unwrap()
+        };
+        let initial = drain(0, 0);
+        assert_eq!(initial[0].members.len(), 2);
+        let padding = MAX_FRAMED_BYTES - initial[0].manifest.len() - 1;
+        let full = drain(padding, 0);
+        assert_eq!(full[0].manifest.len(), MAX_FRAMED_BYTES - 1);
+        assert_eq!(full[0].recipient_text(), full[0].manifest);
+
+        let mut cut = drain(padding, note.framed_bytes());
+        assert_eq!(cut[0].members.len(), 1);
+        for frame in &mut cut {
+            frame.recipient_note = Some(note.clone());
+            let text = frame.recipient_text();
+            assert_eq!(text.len(), frame.manifest.len() + note.framed_bytes());
+            assert!(text.len() <= MAX_FRAMED_BYTES);
+            let encoded = serde_json::to_value(&*frame).unwrap();
+            assert!(encoded.get("recipient_note").is_none());
+            assert_eq!(encoded["manifest"], frame.manifest);
+        }
+    }
 }
 
 /// Urgency and aging order apply within the frame, while publisher and scope stay isolated.

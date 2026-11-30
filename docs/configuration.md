@@ -55,6 +55,7 @@ idle-only native operation.
 ```toml
 database = "/ABS/state/bridge.db"       # SQLite custody database
 socket   = "/ABS/state/core.sock"       # created 0600; a live endpoint is refused
+# recipient_note = "Ответ пользователю формируй на русском языке."
 
 [limits]
 max_admitted_events = 10000             # required
@@ -78,6 +79,15 @@ max_admitted_events = 10000             # required
 The last `max_admitted_events / 4` slots (at least one) admit `keep_all` events
 only. Every limit must be positive; `max_open_routes` may not exceed
 `max_retained_routes`. Exhaustion refuses new admission; nothing is evicted.
+
+The optional top-level `recipient_note` adds an owner-written line after the
+provenance statement, outside any source or batch wrapper. The delivering
+account's daemon uses its own setting for messages, delivery reports and service
+notices. The text is preserved verbatim and followed by a newline. It must be
+one nonblank UTF-8 line of at most 512 bytes, with no control characters.
+Restart the daemon after changing it. Bridge budgets room for the note when
+forming batches and omits it on a single frame if the full note would exceed the
+frame limit. The note is presentation only and stays outside durable custody.
 
 ### Grants
 

@@ -84,11 +84,9 @@ fn retire_backlog(arguments: &[String]) -> ExitCode {
     let Ok(config) = std::fs::read_to_string(config) else {
         return fail("config_read_failed", "configuration unreadable");
     };
-    let Ok(config) = toml::from_str::<NativeConfig>(&config) else {
-        return fail(
-            "config_parse_failed",
-            "configuration is invalid; the message is withheld",
-        );
+    let config = match NativeConfig::parse(&config) {
+        Ok(config) => config,
+        Err(detail) => return fail("config_parse_failed", detail),
     };
     let preview = bridge_core::Storage::preview_retired_backlog(&config.core.database, &recipients);
     let Ok(count) = preview else {
@@ -146,11 +144,9 @@ fn main() -> ExitCode {
         return fail("config_read_failed", "configuration unreadable");
     };
     // The parse error can quote a grant token; it is withheld.
-    let Ok(config) = toml::from_str::<NativeConfig>(&text) else {
-        return fail(
-            "config_parse_failed",
-            "configuration is invalid; the message is withheld",
-        );
+    let config = match NativeConfig::parse(&text) {
+        Ok(config) => config,
+        Err(detail) => return fail("config_parse_failed", detail),
     };
     let Some(directory) = config.adapters.channel.parent() else {
         return fail("channel_invalid", "channel socket has no directory");
