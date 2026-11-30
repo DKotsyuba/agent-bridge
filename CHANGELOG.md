@@ -4,6 +4,13 @@ All notable changes to Agent Bridge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions describe the
 source, and the crates are not published to crates.io.
 
+## [0.10.2] - 2026-11-30
+
+### Added
+
+- Daemon configuration can set an optional `recipient_note` as the final line of
+  recipient-visible delivery frames.
+
 ## [0.10.1] - 2026-11-29
 
 ### Fixed
