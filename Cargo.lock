@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "agent-mcp-names"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=e9363cfea62b7930267d64bd30245969fb9a88d7#e9363cfea62b7930267d64bd30245969fb9a88d7"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -58,6 +66,7 @@ dependencies = [
 name = "bridge-core"
 version = "0.10.2"
 dependencies = [
+ "agent-mcp-names",
  "bridge-client",
  "bridge-protocol",
  "rusqlite",
