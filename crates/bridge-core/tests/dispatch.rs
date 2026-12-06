@@ -1268,7 +1268,8 @@ fn successful_hook_drain_preserves_no_wake_hold() {
 }
 
 /// Maintenance between reservation, invocation and a known-unsent owner result
-/// keeps the original hold. A later positive owner receipt resolves it.
+/// keeps one incident on the oldest event. Hooks during its retry delay keep
+/// the hold, and a later positive owner receipt resolves it.
 #[test]
 fn maintenance_preserves_hold_during_conditional_owner_recheck() {
     let mut storage = store();
@@ -1317,11 +1318,17 @@ fn maintenance_preserves_hold_during_conditional_owner_recheck() {
     storage
         .mark_invoking(&first.fence, &owner, 601_003)
         .unwrap();
-    storage.run_maintenance(601_004).unwrap();
-    assert_eq!(
-        storage.open_incidents(601_004, 10).unwrap()[0].incident_seq,
-        incident
-    );
+    storage
+        .publish(
+            &keep_all("agent-run", "younger", &recipient, Mode::Message),
+            601_004,
+        )
+        .unwrap();
+    assert_eq!(storage.run_maintenance(601_004).unwrap().escalated_holds, 0);
+    let open = storage.open_incidents(601_004, 10).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].incident_seq, incident);
+    assert_eq!(open[0].event_id, "message");
     assert_eq!(storage.holds(10).unwrap()[0].since_ms, 1_000);
 
     storage
@@ -1334,10 +1341,38 @@ fn maintenance_preserves_hold_during_conditional_owner_recheck() {
         )
         .unwrap();
     assert_eq!(storage.holds(10).unwrap()[0].since_ms, 1_000);
+    let open = storage.open_incidents(601_005, 10).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].incident_seq, incident);
+    storage
+        .dispose_event(
+            "agent-run",
+            "younger",
+            "ops",
+            "isolate retry delay",
+            601_006,
+        )
+        .unwrap();
+
+    // The owner requeued the original, but its retry delay rules out dispatch.
     assert_eq!(
-        storage.open_incidents(601_005, 10).unwrap()[0].incident_seq,
-        incident
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 601_007, &timing())
+            .unwrap(),
+        Selection::Idle
     );
+    storage
+        .publish(
+            &keep_all("agent-run", "hook", &recipient, Mode::Inject),
+            601_008,
+        )
+        .unwrap();
+    let hook = attempt(storage.drain_inject(&owner, 601_009, &timing()).unwrap());
+    assert_eq!(hook.members[0].event_id, "hook");
+    assert_eq!(storage.holds(10).unwrap()[0].since_ms, 1_000);
+    let open = storage.open_incidents(601_009, 10).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].incident_seq, incident);
 
     let second = attempt(
         storage

@@ -683,15 +683,14 @@ pub fn lock_storage(storage: &Mutex<Storage>) -> MutexGuard<'_, Storage> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The SQL predicate selecting events a path may take right now.
+/// The SQL predicate for unhanded dispatch candidates, independent of retry delay.
 ///
-/// Parameters: `?1` recipient text, `?2` current time. An event is eligible
-/// when it is pending and unhanded, past its retry delay, not expired, and
-/// either independent or released by its predecessor (a superseded
-/// predecessor, one with positive delivery evidence, an audited
-/// disposition, or an operator waiver — never time alone).
-const ELIGIBLE: &str = "e.state = 'pending' AND e.delivery = 'unhanded' AND e.recipient = ?1
-    AND e.not_before_ms <= ?2 AND (e.expires_at_ms IS NULL OR e.expires_at_ms > ?2)
+/// Parameters: `?1` recipient text, `?2` current time. A candidate is pending
+/// and unexpired. It is independent or released by a predecessor's custody
+/// state, positive delivery evidence, audited disposition or operator waiver.
+const DISPATCH_CANDIDATE: &str =
+    "e.state = 'pending' AND e.delivery = 'unhanded' AND e.recipient = ?1
+    AND (e.expires_at_ms IS NULL OR e.expires_at_ms > ?2)
     AND NOT EXISTS (SELECT 1 FROM managed_deliveries m
         WHERE m.publisher_id=e.publisher_id AND m.event_id=e.event_id
           AND (m.outcome!='active' OR
@@ -707,6 +706,9 @@ const ELIGIBLE: &str = "e.state = 'pending' AND e.delivery = 'unhanded' AND e.re
     AND NOT EXISTS (SELECT 1 FROM delivery_scopes s
         WHERE s.producer = e.publisher_id AND s.scope_key = e.delivery_scope_key
           AND s.closed_ms IS NOT NULL AND s.action = 'retire_unhanded')";
+
+/// A dispatch candidate can be reserved after its retry delay elapses.
+const RETRY_READY: &str = " AND e.not_before_ms <= ?2";
 
 /// A resume-tagged route cannot spend another wake on an event that already
 /// has a positively accepted resume. The tag is supplied by the protected
@@ -1324,7 +1326,8 @@ fn managed_epoch_exhausted(
     Ok(None)
 }
 
-/// Clears a reservation path's hold unless a hook still leaves message work waiting.
+/// Clears a path's hold unless a hook leaves message work waiting, including
+/// candidates in retry backoff.
 fn clear_path_hold(
     tx: &Connection,
     recipient: &str,
@@ -1334,7 +1337,7 @@ fn clear_path_hold(
     if mode == EffectiveMode::Inject {
         let waiting: bool = tx.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM events e WHERE {ELIGIBLE}
+                "SELECT EXISTS (SELECT 1 FROM events e WHERE {DISPATCH_CANDIDATE}
                  AND NOT {NEWER_SNAPSHOT} AND e.mode IN {})",
                 widest_modes(EffectiveMode::Message)
             ),
@@ -1382,7 +1385,7 @@ fn reserve_in(
     if let Some(reason) = hold {
         let waiting: bool = tx.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM events e WHERE {ELIGIBLE}{resume_gate}
+                "SELECT EXISTS (SELECT 1 FROM events e WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate}
                  AND NOT {NEWER_SNAPSHOT} AND (e.mode IN {} OR (e.urgent = 1 AND {})))",
                 widest_modes(mode),
                 tool_boundary
@@ -1411,7 +1414,7 @@ fn reserve_in(
                 &format!(
                     "SELECT e.publisher_id, e.event_id, e.policy_class, e.scope_key, e.lineage_key, e.urgent
                      FROM events e
-                     WHERE {ELIGIBLE}{resume_gate} AND NOT {NEWER_SNAPSHOT} AND ({modes})
+                     WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate} AND NOT {NEWER_SNAPSHOT} AND ({modes})
                      ORDER BY {DISPATCH_ORDER}
                      LIMIT 1"
                 ),
@@ -1490,7 +1493,7 @@ fn reserve_in(
     if policy_class == "batch" {
         let mut statement = tx.prepare(&format!(
             "SELECT e.publisher_id, e.event_id FROM events e
-             WHERE {ELIGIBLE}{resume_gate} AND ({modes}) AND e.scope_key = ?3 AND e.urgent = ?4
+             WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate} AND ({modes}) AND e.scope_key = ?3 AND e.urgent = ?4
              ORDER BY e.acceptance_seq LIMIT {MAX_MANIFEST_MEMBERS}"
         ))?;
         candidates = statement
@@ -1504,7 +1507,7 @@ fn reserve_in(
         Some(tx.prepare(&format!(
             "SELECT e.publisher_id, e.event_id, {bucket}, e.acceptance_seq FROM events e
              JOIN events h ON h.publisher_id = ?3 AND h.event_id = ?4
-             WHERE {ELIGIBLE}{resume_gate} AND ({modes}) AND e.publisher_id = h.publisher_id
+             WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate} AND ({modes}) AND e.publisher_id = h.publisher_id
                AND e.policy_class = 'keep_all' AND e.mode = h.mode
                AND e.delivery_scope_key = h.delivery_scope_key
                AND ({bucket}, e.acceptance_seq) > (?5,?6)

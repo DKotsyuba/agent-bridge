@@ -2164,8 +2164,8 @@ impl Storage {
 
     /// Escalates holds older than the hold threshold to incidents on the
     /// recipient's oldest waiting event, resolves incidents for events that
-    /// stopped waiting, and removes holds with no unhanded or reserved work
-    /// or current owner recheck.
+    /// stopped waiting, and removes holds with no waiting events. An event
+    /// owned by a current owner recheck still waits.
     ///
     /// Also raises `predecessor_missing` for a dependent whose predecessor
     /// was never accepted (after the hold threshold) and retains
@@ -2186,6 +2186,9 @@ impl Storage {
         let threshold = to_sql(now_ms.saturating_sub(HOLD_INCIDENT_AFTER_MS))?;
         let tx = self.begin()?;
         let owner_route = format!("{CODEX_OWNER_RECHECK_ROUTE}*");
+        let waiting = format!(
+            "e.state = 'pending' AND (e.delivery = 'unhanded' OR ({OWNER_RECHECK_IN_FLIGHT}))"
+        );
         tx.execute(
             &format!(
                 "UPDATE incidents SET state = 'resolved', resolved_ms = :now, updated_ms = :now,
@@ -2193,9 +2196,7 @@ impl Storage {
                  WHERE kind = 'recipient_held' AND state = 'open'
                    AND NOT EXISTS (SELECT 1 FROM events e
                                    WHERE e.publisher_id = incidents.publisher_id
-                                     AND e.event_id = incidents.event_id
-                                     AND e.state = 'pending'
-                                     AND (e.delivery = 'unhanded' OR ({OWNER_RECHECK_IN_FLIGHT})))"
+                                     AND e.event_id = incidents.event_id AND {waiting})"
             ),
             named_params! { ":now": to_sql(now_ms)?, ":owner_route": owner_route },
         )?;
@@ -2203,28 +2204,23 @@ impl Storage {
             &format!(
                 "DELETE FROM recipient_holds WHERE NOT EXISTS (
                      SELECT 1 FROM events e WHERE e.recipient = recipient_holds.recipient
-                       AND e.state = 'pending'
-                       AND (e.delivery IN ('unhanded','reserved') OR ({OWNER_RECHECK_IN_FLIGHT})))"
+                       AND {waiting})"
             ),
             named_params! { ":owner_route": owner_route },
         )?;
         let holds: Vec<(String, String)> = tx
-            .prepare(
+            .prepare(&format!(
                 "SELECT h.recipient, h.reason FROM recipient_holds h
-                 WHERE h.since_ms <= ?1
+                 WHERE h.since_ms <= :threshold
                    AND NOT EXISTS (
-                       SELECT 1 FROM incidents i
+                       SELECT 1 FROM incidents i JOIN events e USING (publisher_id, event_id)
                        WHERE i.kind = 'recipient_held' AND i.state = 'open'
-                         AND (i.publisher_id, i.event_id) = (
-                             SELECT o.publisher_id, o.event_id FROM events o
-                             WHERE o.state = 'pending' AND o.delivery = 'unhanded'
-                               AND o.recipient = h.recipient
-                             ORDER BY o.acceptance_seq LIMIT 1))
-                 ORDER BY h.since_ms LIMIT ?2",
-            )?
-            .query_map(params![threshold, MAINTENANCE_BATCH], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
+                         AND e.recipient = h.recipient AND {waiting})
+                 ORDER BY h.since_ms LIMIT :batch"
+            ))?
+            .query_map(named_params! {
+                ":threshold": threshold, ":batch": MAINTENANCE_BATCH, ":owner_route": owner_route,
+            }, |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let mut escalated = 0;
         let missing: Vec<(String, String, String)> = tx
@@ -2330,10 +2326,12 @@ impl Storage {
         for (recipient, reason) in holds {
             let oldest: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT publisher_id, event_id FROM events
-                     WHERE state = 'pending' AND delivery = 'unhanded' AND recipient = ?1
-                     ORDER BY acceptance_seq LIMIT 1",
-                    params![recipient],
+                    &format!(
+                        "SELECT e.publisher_id, e.event_id FROM events e
+                         WHERE e.recipient = :recipient AND {waiting}
+                         ORDER BY e.acceptance_seq LIMIT 1"
+                    ),
+                    named_params! { ":recipient": recipient, ":owner_route": owner_route },
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
