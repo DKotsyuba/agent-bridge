@@ -1324,6 +1324,30 @@ fn managed_epoch_exhausted(
     Ok(None)
 }
 
+/// Clears an idle path's hold unless a hook still leaves message work waiting.
+fn clear_idle_hold(
+    tx: &Connection,
+    recipient: &str,
+    mode: EffectiveMode,
+    now_ms: u64,
+) -> Result<(), CoreError> {
+    if mode == EffectiveMode::Inject {
+        let waiting: bool = tx.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM events e WHERE {ELIGIBLE}
+                 AND NOT {NEWER_SNAPSHOT} AND e.mode IN {})",
+                widest_modes(EffectiveMode::Message)
+            ),
+            params![recipient, to_sql(now_ms)?],
+            |row| row.get(0),
+        )?;
+        if waiting {
+            return Ok(());
+        }
+    }
+    set_hold(tx, recipient, None, now_ms)
+}
+
 /// Reserves the next attempt inside the caller's transaction.
 ///
 /// Shared by [`Storage::reserve_next`] and [`Storage::drain_inject`]; see
@@ -1370,7 +1394,7 @@ fn reserve_in(
             set_hold(tx, &recipient, Some(&reason), now_ms)?;
             return Ok(Selection::Held(reason));
         }
-        set_hold(tx, &recipient, None, now_ms)?;
+        clear_idle_hold(tx, &recipient, mode, now_ms)?;
         return Ok(Selection::Idle);
     }
 
@@ -1406,7 +1430,7 @@ fn reserve_in(
             .optional()?;
         let Some((publisher, event, policy_class, scope, lineage_key, urgent)) = head else {
             if !conditional_owner {
-                set_hold(tx, &recipient, None, now_ms)?;
+                clear_idle_hold(tx, &recipient, mode, now_ms)?;
             }
             return Ok(Selection::Idle);
         };

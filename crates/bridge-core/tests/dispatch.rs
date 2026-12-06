@@ -2172,6 +2172,83 @@ fn expiry_applies_only_before_hand_off() {
     assert_eq!(storage.expire_due(50_000).unwrap(), 0);
 }
 
+/// Rechecks follow the remaining owners of a written frame after dispositions.
+#[test]
+fn disposed_frame_members_do_not_reopen_receipt_incidents() {
+    let mut storage = store();
+    let recipient = codex("thread-disposed-frame");
+    for id in ["dispose-first", "dispose-last"] {
+        storage
+            .publish(&keep_all("agent-run", id, &recipient, Mode::Message), 1_000)
+            .unwrap();
+    }
+    let idle = attest(&recipient, Lifecycle::Inactive, 1).with_multi_event_frames(true);
+    let record = attempt(
+        storage
+            .reserve_next(&idle, EffectiveMode::Message, 2_000, &timing())
+            .unwrap(),
+    );
+    assert_eq!(record.members.len(), 2);
+    storage.mark_invoking(&record.fence, &idle, 2_001).unwrap();
+    storage
+        .record_outcome(
+            &record.fence,
+            Outcome::WrittenNoReceipt {
+                evidence: "synthetic native write".into(),
+                receipt_deadline_ms: 10_000,
+            },
+            2_002,
+        )
+        .unwrap();
+    assert_eq!(storage.run_maintenance(10_000).unwrap().overdue_rechecks, 1);
+    assert_eq!(storage.open_incidents(10_000, 10).unwrap().len(), 2);
+    storage
+        .dispose_event(
+            "agent-run",
+            "dispose-first",
+            "ops",
+            "fixture disposition",
+            11_000,
+        )
+        .unwrap();
+
+    let recheck = 10_000 + 3_600_000;
+    storage.run_maintenance(recheck).unwrap();
+    let incidents = storage.open_incidents(recheck, 10).unwrap();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].event_id, "dispose-last");
+    assert_eq!(incidents[0].kind, "receipt_overdue");
+
+    storage
+        .dispose_event(
+            "agent-run",
+            "dispose-last",
+            "ops",
+            "fixture disposition",
+            recheck + 1,
+        )
+        .unwrap();
+    storage.run_maintenance(recheck + 3_600_000).unwrap();
+    assert!(
+        storage
+            .open_incidents(recheck + 3_600_000, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .run_maintenance(recheck + 7_200_000)
+            .unwrap()
+            .overdue_rechecks,
+        0
+    );
+    let preserved = storage
+        .latest_attempt("agent-run", "dispose-first")
+        .unwrap()
+        .unwrap();
+    assert_eq!(preserved.state, AttemptState::WrittenNoReceipt);
+}
+
 /// Held and written-no-receipt hand-offs are non-terminal tiers with
 /// overdue escalation to incidents and positive closure, never silent
 /// losses.
@@ -2753,6 +2830,80 @@ fn long_holds_escalate_to_an_incident_that_clears_with_the_hold() {
     assert_eq!(reserved.members[0].event_id, "evt-longhold");
     assert!(storage.holds(10).unwrap().is_empty());
     assert!(storage.open_incidents(700_001, 10).unwrap().is_empty());
+}
+
+/// Empty tool drains preserve the age and incident of a message-path hold.
+#[test]
+fn empty_tool_drains_preserve_message_hold() {
+    let mut storage = store();
+    let recipient = codex("thread-tool-message-hold");
+    storage
+        .publish(
+            &keep_all("agent-run", "message", &recipient, Mode::Message),
+            1_000,
+        )
+        .unwrap();
+    let active = attest(&recipient, Lifecycle::Active, 1);
+    let unknown = attest(&recipient, Lifecycle::Unknown, 1);
+    for now in [1_000, 301_000, 600_000] {
+        assert!(matches!(
+            storage
+                .reserve_next(&unknown, EffectiveMode::Message, now, &timing())
+                .unwrap(),
+            Selection::Held(_)
+        ));
+        assert_eq!(
+            storage.drain_inject(&active, now + 1, &timing()).unwrap(),
+            Selection::Idle
+        );
+    }
+    assert_eq!(storage.holds(10).unwrap()[0].since_ms, 1_000);
+    assert_eq!(storage.run_maintenance(601_000).unwrap().escalated_holds, 1);
+    assert_eq!(
+        storage.drain_inject(&active, 602_000, &timing()).unwrap(),
+        Selection::Idle
+    );
+    assert_eq!(
+        storage.open_incidents(602_000, 10).unwrap()[0].kind,
+        "recipient_held"
+    );
+}
+
+/// An expired head closes its incident, and expiry of the last event clears the hold.
+#[test]
+fn expiry_reconciles_recipient_hold_and_incidents() {
+    let mut storage = store();
+    let recipient = codex("thread-expiring-hold");
+    for (id, deadline) in [("first", 610_000), ("last", 620_000)] {
+        let mut envelope = keep_all("agent-run", id, &recipient, Mode::Message);
+        envelope.expires_at = Some(ExpiresAt::from_unix_millis(deadline).unwrap());
+        storage.publish(&envelope, 1_000).unwrap();
+    }
+    storage
+        .record_hold(&recipient, "fixture busy", 1_000)
+        .unwrap();
+    assert_eq!(storage.run_maintenance(601_000).unwrap().escalated_holds, 1);
+    assert_eq!(
+        storage.open_incidents(601_000, 10).unwrap()[0].event_id,
+        "first"
+    );
+
+    assert_eq!(storage.run_maintenance(610_000).unwrap().expired_events, 1);
+    let incidents = storage.open_incidents(610_000, 10).unwrap();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].event_id, "last");
+    assert_eq!(storage.holds(10).unwrap()[0].since_ms, 1_000);
+
+    assert_eq!(storage.run_maintenance(620_000).unwrap().expired_events, 1);
+    assert!(storage.holds(10).unwrap().is_empty());
+    assert!(storage.open_incidents(620_000, 10).unwrap().is_empty());
+    let history = storage.incidents(true, 620_000, 10).unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(
+        history
+            .iter()
+            .all(|incident| incident.state == IncidentState::Resolved)
+    );
 }
 
 /// An attestation of `recipient` with exactly the given loaded paths.

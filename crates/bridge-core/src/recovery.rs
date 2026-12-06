@@ -1949,8 +1949,9 @@ impl Storage {
     /// hand-off deadline may have handed off: it becomes `outcome_unknown`
     /// with a retained incident and is never retried automatically. A held
     /// or unreceipted attempt past its recheck deadline becomes an overdue
-    /// incident (the event stays held; nothing is resent). A late hold whose
-    /// managed members already completed becomes retained unknown evidence without
+    /// incident for each event still owned by the attempt. A detached attempt
+    /// keeps its evidence and stops rechecking. A late hold whose managed
+    /// members already completed becomes retained unknown evidence without
     /// reopening incidents or renewing rechecks. Returns `(reclaimed, unknown, overdue)`.
     pub fn expire_attempt_leases(
         &mut self,
@@ -2018,16 +2019,29 @@ impl Storage {
                 )
             };
             let mut waiting = Vec::new();
+            let mut has_owner = false;
             for member in &record.members {
-                let completed: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM managed_deliveries
-                     WHERE publisher_id=?1 AND event_id=?2 AND outcome!='active')",
-                    params![member.publisher, member.event_id],
+                let completed: Option<bool> = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM managed_deliveries m
+                     WHERE m.publisher_id=e.publisher_id AND m.event_id=e.event_id AND m.outcome!='active')
+                     FROM events e WHERE e.publisher_id=?1 AND e.event_id=?2 AND e.attempt_seq=?3",
+                    params![member.publisher, member.event_id, seq],
                     |row| row.get(0),
-                )?;
-                if !completed {
-                    waiting.push(member);
+                ).optional()?;
+                if let Some(completed) = completed {
+                    has_owner = true;
+                    if !completed {
+                        waiting.push(member);
+                    }
                 }
+            }
+            if !has_owner {
+                // Keep the attempt's evidence for late receipts, with no further rechecks.
+                tx.execute(
+                    "UPDATE attempts SET recheck_ms = NULL, updated_ms = ?1 WHERE attempt_seq = ?2",
+                    params![now, seq],
+                )?;
+                continue;
             }
             if waiting.is_empty() {
                 // A callback can report a hold after the original's policy deadline.
@@ -2133,7 +2147,8 @@ impl Storage {
     }
 
     /// Escalates holds older than the hold threshold to incidents on the
-    /// recipient's oldest waiting event and resolves stale ones.
+    /// recipient's oldest waiting event, resolves incidents for events that
+    /// stopped waiting, and removes holds with no unhanded or reserved work.
     ///
     /// Also raises `predecessor_missing` for a dependent whose predecessor
     /// was never accepted (after the hold threshold) and retains
@@ -2153,6 +2168,22 @@ impl Storage {
     fn escalate_holds(&mut self, now_ms: u64) -> Result<usize, CoreError> {
         let threshold = to_sql(now_ms.saturating_sub(HOLD_INCIDENT_AFTER_MS))?;
         let tx = self.begin()?;
+        tx.execute(
+            "UPDATE incidents SET state = 'resolved', resolved_ms = ?1, updated_ms = ?1,
+                 resolution = 'the event is no longer waiting for the recipient'
+             WHERE kind = 'recipient_held' AND state = 'open'
+               AND NOT EXISTS (SELECT 1 FROM events e
+                               WHERE e.publisher_id = incidents.publisher_id
+                                 AND e.event_id = incidents.event_id
+                                 AND e.state = 'pending' AND e.delivery = 'unhanded')",
+            params![to_sql(now_ms)?],
+        )?;
+        tx.execute(
+            "DELETE FROM recipient_holds WHERE NOT EXISTS (
+                 SELECT 1 FROM events e WHERE e.recipient = recipient_holds.recipient
+                   AND e.state = 'pending' AND e.delivery IN ('unhanded','reserved'))",
+            [],
+        )?;
         let holds: Vec<(String, String)> = tx
             .prepare(
                 "SELECT h.recipient, h.reason FROM recipient_holds h

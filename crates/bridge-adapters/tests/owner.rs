@@ -676,6 +676,44 @@ fn send_fences_epoch_and_remaining_budget_before_any_write() {
     }
 }
 
+/// A single idle window sends a Claude owner backlog in one receipted frame.
+#[test]
+fn idle_claude_owner_drains_backlog_in_one_frame() {
+    let mut rig = Rig::new("ow-backlog", Harness::CLAUDE_CODE);
+    rig.script(rig.accept());
+    let ids = ["evt-first", "evt-second", "evt-third"];
+    for id in ids {
+        rig.lab.publish(id, &rig.address, Mode::Message, id);
+    }
+    let report = dispatch_message(
+        &rig.lab.storage,
+        rig.carrier.as_mut(),
+        &rig.address,
+        &now,
+        &DispatchTiming::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        report,
+        DispatchReport::Sent {
+            state: AttemptState::NativeAccepted,
+            ..
+        }
+    ));
+    let first = rig.lab.attempt(ids[0]).unwrap();
+    assert_eq!(first.members.len(), ids.len());
+    for id in ids {
+        let attempt = rig.lab.attempt(id).unwrap();
+        assert_eq!(attempt.fence.attempt_seq, first.fence.attempt_seq);
+        assert_eq!(attempt.state, AttemptState::NativeAccepted);
+    }
+    let log = rig.log();
+    assert_eq!(log["frames"].as_array().unwrap().len(), 1);
+    assert_eq!(log["frames"][0]["text"], first.recipient_text().as_ref());
+    assert_eq!(rig.legacy(), 0);
+    rig.native.stop();
+}
+
 /// JSON escaping of the frozen manifest is accounted for: quotes, backslashes,
 /// newlines and non-ASCII text in a large payload round-trip byte-exact in the
 /// request, and the encoded frame is larger than the decoded text.
