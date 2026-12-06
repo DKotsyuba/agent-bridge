@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dispatch::{
     AttemptState, CODEX_OWNER_RECHECK_ROUTE, EffectiveMode, OWNER_AWAITING_INPUT, OWNER_FINISHED,
-    OWNER_NOT_IDLE, Outcome, apply_outcome, load_attempt, release_reservation,
+    OWNER_NOT_IDLE, OWNER_RECHECK_IN_FLIGHT, Outcome, apply_outcome, load_attempt,
+    release_reservation,
 };
 use crate::storage::{
     NEWER_SNAPSHOT, Storage, bump_counter, compactable, corrupt, count, delivery, from_sql,
@@ -33,13 +34,6 @@ const CHECK_INTERVAL_MS: u64 = 300_000;
 
 /// How long a recipient may stay held before the hold becomes an incident.
 const HOLD_INCIDENT_AFTER_MS: u64 = 600_000;
-
-/// A pending event (alias `e`) still owned by the current Codex owner recheck.
-const OWNER_RECHECK_IN_FLIGHT: &str = "e.delivery IN ('reserved','invoking') AND EXISTS (
-    SELECT 1 FROM attempts a JOIN bindings b ON b.recipient = a.recipient
-    WHERE a.attempt_seq = e.attempt_seq AND a.recipient = e.recipient
-      AND a.endpoint_epoch = b.endpoint_epoch AND a.state = e.delivery
-      AND a.effective_mode = 'message' AND a.proof_ref GLOB :owner_route)";
 
 /// Largest number of rows one maintenance step handles in a transaction.
 const MAINTENANCE_BATCH: i64 = 500;

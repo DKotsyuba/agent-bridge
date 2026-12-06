@@ -1269,7 +1269,8 @@ fn successful_hook_drain_preserves_no_wake_hold() {
 
 /// Maintenance between reservation, invocation and a known-unsent owner result
 /// keeps one incident on the oldest event. Hooks during its retry delay keep
-/// the hold, and a later positive owner receipt resolves it.
+/// the hold, as does a local hook during native invocation. A later positive
+/// owner receipt resolves it.
 #[test]
 fn maintenance_preserves_hold_during_conditional_owner_recheck() {
     let mut storage = store();
@@ -1318,6 +1319,19 @@ fn maintenance_preserves_hold_during_conditional_owner_recheck() {
     storage
         .mark_invoking(&first.fence, &owner, 601_003)
         .unwrap();
+    // The local service drains the hook directly while the native send is in flight.
+    let hook_attestation = attest(&recipient, Lifecycle::Active, 1);
+    assert!(
+        storage
+            .drain_hook_frames(&hook_attestation, 601_004, &timing(), true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(storage.holds(10).unwrap()[0].since_ms, 1_000);
+    let open = storage.open_incidents(601_004, 10).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].incident_seq, incident);
+
     storage
         .publish(
             &keep_all("agent-run", "younger", &recipient, Mode::Message),

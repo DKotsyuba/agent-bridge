@@ -85,6 +85,14 @@ const LIVE_RESUME_ROUTE: &str = "codex-live-resume:";
 /// eligibility at handoff. This tag does not attest an idle lifecycle.
 pub const CODEX_OWNER_RECHECK_ROUTE: &str = "codex-owner-recheck:";
 
+/// Matches an event (alias `e`) still owned by the current Codex owner recheck.
+pub(crate) const OWNER_RECHECK_IN_FLIGHT: &str =
+    "e.delivery IN ('reserved','invoking') AND EXISTS (
+    SELECT 1 FROM attempts a JOIN bindings b ON b.recipient = a.recipient
+    WHERE a.attempt_seq = e.attempt_seq AND a.recipient = e.recipient
+      AND a.endpoint_epoch = b.endpoint_epoch AND a.state = e.delivery
+      AND a.effective_mode = 'message' AND a.proof_ref GLOB :owner_route)";
+
 /// Minimum delay between conditional handoffs in a source store, in milliseconds.
 const OWNER_RECHECK_MS: u64 = 60_000;
 
@@ -1327,7 +1335,7 @@ fn managed_epoch_exhausted(
 }
 
 /// Clears a path's hold unless a hook leaves message work waiting, including
-/// candidates in retry backoff.
+/// candidates in retry backoff and work owned by a current owner recheck.
 fn clear_path_hold(
     tx: &Connection,
     recipient: &str,
@@ -1337,11 +1345,16 @@ fn clear_path_hold(
     if mode == EffectiveMode::Inject {
         let waiting: bool = tx.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM events e WHERE {DISPATCH_CANDIDATE}
-                 AND NOT {NEWER_SNAPSHOT} AND e.mode IN {})",
+                "SELECT EXISTS (SELECT 1 FROM events e
+                 WHERE ({DISPATCH_CANDIDATE} AND NOT {NEWER_SNAPSHOT} AND e.mode IN {})
+                    OR (e.recipient = ?1 AND e.state = 'pending' AND {OWNER_RECHECK_IN_FLIGHT}))",
                 widest_modes(EffectiveMode::Message)
             ),
-            params![recipient, to_sql(now_ms)?],
+            params![
+                recipient,
+                to_sql(now_ms)?,
+                format!("{CODEX_OWNER_RECHECK_ROUTE}*")
+            ],
             |row| row.get(0),
         )?;
         if waiting {
