@@ -6,6 +6,16 @@ source, and the crates are not published to crates.io.
 
 ## Unreleased
 
+## [0.10.3] - 2026-12-06
+
+### Fixed
+
+- Recipient holds keep their age while message work waits: hook drains, retry backoff and an in-flight owner recheck no longer clear them, so a starving busy recipient escalates after 10 minutes.
+- Disposing an event settles its attempt; no recurring receipt_overdue incident.
+- Expiry resolves recipient_held incidents and drops holds with no waiting events; one hold has one incident.
+
+### Deferred
+
 - Claude owner-route batching is deferred until native qualification verifies
   multi-event acceptance and receipts.
 
