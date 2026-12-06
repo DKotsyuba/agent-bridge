@@ -1324,8 +1324,8 @@ fn managed_epoch_exhausted(
     Ok(None)
 }
 
-/// Clears an idle path's hold unless a hook still leaves message work waiting.
-fn clear_idle_hold(
+/// Clears a reservation path's hold unless a hook still leaves message work waiting.
+fn clear_path_hold(
     tx: &Connection,
     recipient: &str,
     mode: EffectiveMode,
@@ -1394,7 +1394,7 @@ fn reserve_in(
             set_hold(tx, &recipient, Some(&reason), now_ms)?;
             return Ok(Selection::Held(reason));
         }
-        clear_idle_hold(tx, &recipient, mode, now_ms)?;
+        clear_path_hold(tx, &recipient, mode, now_ms)?;
         return Ok(Selection::Idle);
     }
 
@@ -1430,7 +1430,7 @@ fn reserve_in(
             .optional()?;
         let Some((publisher, event, policy_class, scope, lineage_key, urgent)) = head else {
             if !conditional_owner {
-                clear_idle_hold(tx, &recipient, mode, now_ms)?;
+                clear_path_hold(tx, &recipient, mode, now_ms)?;
             }
             return Ok(Selection::Idle);
         };
@@ -1752,7 +1752,11 @@ fn reserve_in(
             params![to_sql(attempt_seq)?, publisher, event_id],
         )?;
     }
-    set_hold(tx, &recipient, owner_hold_reason.as_deref(), now_ms)?;
+    if let Some(reason) = owner_hold_reason {
+        set_hold(tx, &recipient, Some(&reason), now_ms)?;
+    } else {
+        clear_path_hold(tx, &recipient, mode, now_ms)?;
+    }
     let record = load_attempt(tx, attempt_seq)?
         .ok_or_else(|| corrupt("a freshly inserted attempt disappeared".into()))?;
     Ok(Selection::Attempt(Box::new(record)))

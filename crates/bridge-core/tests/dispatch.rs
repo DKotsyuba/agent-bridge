@@ -10,9 +10,9 @@ use crate::common;
 use std::sync::{Arc, Barrier, Mutex};
 
 use bridge_core::dispatch::{
-    AttemptFence, AttemptState, Attestation, Capabilities, DispatchCarrier, DispatchReport,
-    DispatchTiming, EffectiveMode, Invoked, Lifecycle, Outcome, Selection, dispatch_message,
-    resolve_mode,
+    AttemptFence, AttemptState, Attestation, CODEX_OWNER_RECHECK_ROUTE, Capabilities,
+    DispatchCarrier, DispatchReport, DispatchTiming, EffectiveMode, Invoked, Lifecycle,
+    OWNER_NOT_IDLE, Outcome, Selection, dispatch_message, resolve_mode,
 };
 use bridge_core::framing::PROVENANCE_STATEMENT;
 use bridge_core::recovery::{DeliveryState, EvidenceEffect, EvidenceTier, IncidentState};
@@ -1236,6 +1236,134 @@ fn no_wake_policy_blocks_the_message_path_but_not_a_hook_drain() {
     assert_eq!(message.effective_mode, EffectiveMode::Message);
 }
 
+/// A successful hook drain leaves an unrelated no-wake message hold intact.
+#[test]
+fn successful_hook_drain_preserves_no_wake_hold() {
+    let mut storage = store();
+    let recipient = codex("thread-hook-no-wake");
+    for (id, mode) in [("message", Mode::Message), ("hook", Mode::Inject)] {
+        storage
+            .publish(&keep_all("agent-run", id, &recipient, mode), 1_000)
+            .unwrap();
+    }
+    storage
+        .set_no_wake(&recipient.to_canonical_string(), true, None, "ops", 1_000)
+        .unwrap();
+    let active = attest(&recipient, Lifecycle::Active, 1);
+    assert!(matches!(
+        storage
+            .reserve_next(&active, EffectiveMode::Message, 1_000, &timing())
+            .unwrap(),
+        Selection::Held(_)
+    ));
+    storage.run_maintenance(601_000).unwrap();
+    let incident = storage.open_incidents(601_000, 10).unwrap().remove(0);
+    assert_eq!(incident.event_id, "message");
+
+    let hook = attempt(storage.drain_inject(&active, 601_001, &timing()).unwrap());
+    assert_eq!(hook.members[0].event_id, "hook");
+    let still_open = storage.open_incidents(601_001, 10).unwrap().remove(0);
+    assert_eq!(still_open.incident_seq, incident.incident_seq);
+    assert_eq!(storage.holds(10).unwrap()[0].since_ms, 1_000);
+}
+
+/// Maintenance between reservation, invocation and a known-unsent owner result
+/// keeps the original hold. A later positive owner receipt resolves it.
+#[test]
+fn maintenance_preserves_hold_during_conditional_owner_recheck() {
+    let mut storage = store();
+    let recipient = codex("thread-owner-hold-recheck");
+    storage
+        .publish(
+            &keep_all("agent-run", "message", &recipient, Mode::Message),
+            1_000,
+        )
+        .unwrap();
+    let owner = Attestation::verified(
+        recipient.clone(),
+        recipient.native_session_id.clone(),
+        1,
+        Lifecycle::Active,
+        Capabilities {
+            inject: true,
+            message: true,
+        },
+        format!("{CODEX_OWNER_RECHECK_ROUTE}fixture"),
+    )
+    .unwrap();
+    assert_eq!(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 1_000, &timing())
+            .unwrap(),
+        Selection::Held(OWNER_NOT_IDLE.into())
+    );
+    assert_eq!(storage.run_maintenance(601_000).unwrap().escalated_holds, 1);
+    let incident = storage
+        .open_incidents(601_000, 10)
+        .unwrap()
+        .remove(0)
+        .incident_seq;
+
+    let first = attempt(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 601_001, &timing())
+            .unwrap(),
+    );
+    storage.run_maintenance(601_002).unwrap();
+    assert_eq!(
+        storage.open_incidents(601_002, 10).unwrap()[0].incident_seq,
+        incident
+    );
+    storage
+        .mark_invoking(&first.fence, &owner, 601_003)
+        .unwrap();
+    storage.run_maintenance(601_004).unwrap();
+    assert_eq!(
+        storage.open_incidents(601_004, 10).unwrap()[0].incident_seq,
+        incident
+    );
+    assert_eq!(storage.holds(10).unwrap()[0].since_ms, 1_000);
+
+    storage
+        .record_outcome(
+            &first.fence,
+            Outcome::DeferredKnownUnsent {
+                evidence: OWNER_NOT_IDLE.into(),
+            },
+            601_005,
+        )
+        .unwrap();
+    assert_eq!(storage.holds(10).unwrap()[0].since_ms, 1_000);
+    assert_eq!(
+        storage.open_incidents(601_005, 10).unwrap()[0].incident_seq,
+        incident
+    );
+
+    let second = attempt(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 661_005, &timing())
+            .unwrap(),
+    );
+    storage
+        .mark_invoking(&second.fence, &owner, 661_006)
+        .unwrap();
+    storage
+        .record_outcome(
+            &second.fence,
+            Outcome::NativeAccepted {
+                evidence: "synthetic owner receipt".into(),
+            },
+            661_007,
+        )
+        .unwrap();
+    assert!(storage.holds(10).unwrap().is_empty());
+    assert!(storage.open_incidents(661_007, 10).unwrap().is_empty());
+    assert_eq!(
+        storage.incidents(true, 661_007, 10).unwrap()[0].state,
+        IncidentState::Resolved
+    );
+}
+
 /// keep_all events of similar age win the dispatch head, while aged
 /// replaceable snapshots are not starved indefinitely.
 #[test]
@@ -2213,7 +2341,10 @@ fn disposed_frame_members_do_not_reopen_receipt_incidents() {
         .unwrap();
 
     let recheck = 10_000 + 3_600_000;
-    storage.run_maintenance(recheck).unwrap();
+    assert_eq!(
+        storage.run_maintenance(recheck).unwrap().overdue_rechecks,
+        0
+    );
     let incidents = storage.open_incidents(recheck, 10).unwrap();
     assert_eq!(incidents.len(), 1);
     assert_eq!(incidents[0].event_id, "dispose-last");
@@ -2228,7 +2359,13 @@ fn disposed_frame_members_do_not_reopen_receipt_incidents() {
             recheck + 1,
         )
         .unwrap();
-    storage.run_maintenance(recheck + 3_600_000).unwrap();
+    assert_eq!(
+        storage
+            .run_maintenance(recheck + 3_600_000)
+            .unwrap()
+            .overdue_rechecks,
+        0
+    );
     assert!(
         storage
             .open_incidents(recheck + 3_600_000, 10)

@@ -10,12 +10,12 @@
 //! evidence that settles the uncertainty without another send. Nothing in
 //! this module re-sends anything by itself.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 use serde::{Deserialize, Serialize};
 
 use crate::dispatch::{
-    AttemptState, EffectiveMode, OWNER_AWAITING_INPUT, OWNER_FINISHED, OWNER_NOT_IDLE, Outcome,
-    apply_outcome, load_attempt, release_reservation,
+    AttemptState, CODEX_OWNER_RECHECK_ROUTE, EffectiveMode, OWNER_AWAITING_INPUT, OWNER_FINISHED,
+    OWNER_NOT_IDLE, Outcome, apply_outcome, load_attempt, release_reservation,
 };
 use crate::storage::{
     NEWER_SNAPSHOT, Storage, bump_counter, compactable, corrupt, count, delivery, from_sql,
@@ -33,6 +33,13 @@ const CHECK_INTERVAL_MS: u64 = 300_000;
 
 /// How long a recipient may stay held before the hold becomes an incident.
 const HOLD_INCIDENT_AFTER_MS: u64 = 600_000;
+
+/// A pending event (alias `e`) still owned by the current Codex owner recheck.
+const OWNER_RECHECK_IN_FLIGHT: &str = "e.delivery IN ('reserved','invoking') AND EXISTS (
+    SELECT 1 FROM attempts a JOIN bindings b ON b.recipient = a.recipient
+    WHERE a.attempt_seq = e.attempt_seq AND a.recipient = e.recipient
+      AND a.endpoint_epoch = b.endpoint_epoch AND a.state = e.delivery
+      AND a.effective_mode = 'message' AND a.proof_ref GLOB :owner_route)";
 
 /// Largest number of rows one maintenance step handles in a transaction.
 const MAINTENANCE_BATCH: i64 = 500;
@@ -897,16 +904,21 @@ impl Storage {
     /// Lists visible recipient holds with pending work, oldest first (bounded
     /// by `limit`).
     pub fn holds(&self, limit: usize) -> Result<Vec<HoldView>, CoreError> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare(&format!(
             "SELECT recipient, reason, since_ms, updated_ms FROM recipient_holds h
              WHERE EXISTS (SELECT 1 FROM events e WHERE e.recipient = h.recipient
-                 AND e.state = 'pending' AND e.delivery IN ('unhanded','reserved','held'))
-             ORDER BY since_ms LIMIT ?1",
-        )?;
+                 AND e.state = 'pending'
+                 AND (e.delivery IN ('unhanded','reserved','held') OR ({OWNER_RECHECK_IN_FLIGHT})))
+             ORDER BY since_ms LIMIT :limit"
+        ))?;
         let rows: Vec<(String, String, i64, i64)> = statement
-            .query_map(params![to_sql(limit as u64)?], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?
+            .query_map(
+                named_params! {
+                    ":limit": to_sql(limit as u64)?,
+                    ":owner_route": format!("{CODEX_OWNER_RECHECK_ROUTE}*"),
+                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?
             .collect::<Result<_, _>>()?;
         rows.into_iter()
             .map(|(recipient, reason, since, updated)| {
@@ -1952,7 +1964,8 @@ impl Storage {
     /// incident for each event still owned by the attempt. A detached attempt
     /// keeps its evidence and stops rechecking. A late hold whose managed
     /// members already completed becomes retained unknown evidence without
-    /// reopening incidents or renewing rechecks. Returns `(reclaimed, unknown, overdue)`.
+    /// reopening incidents or renewing rechecks. Returns `(reclaimed, unknown, overdue)`,
+    /// counting attempts that opened at least one new overdue incident.
     pub fn expire_attempt_leases(
         &mut self,
         now_ms: u64,
@@ -2004,6 +2017,7 @@ impl Storage {
             )?
             .query_map(params![now, MAINTENANCE_BATCH], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
+        let mut overdue = 0;
         for seq in &rechecks {
             let record = load_attempt(&tx, from_sql(*seq)?)?
                 .ok_or_else(|| corrupt("a held attempt disappeared".into()))?;
@@ -2056,8 +2070,9 @@ impl Storage {
                 )?;
                 continue;
             }
+            let mut opened = false;
             for member in waiting {
-                open_incident_in(
+                opened |= open_incident_in(
                     &tx,
                     &member.publisher,
                     &member.event_id,
@@ -2067,6 +2082,7 @@ impl Storage {
                     now_ms,
                 )?;
             }
+            overdue += usize::from(opened);
             tx.execute(
                 "UPDATE attempts SET recheck_ms = ?1, updated_ms = ?2 WHERE attempt_seq = ?3",
                 params![
@@ -2077,7 +2093,7 @@ impl Storage {
             )?;
         }
         tx.commit()?;
-        Ok((reserved.len(), invoking.len(), rechecks.len()))
+        Ok((reserved.len(), invoking.len(), overdue))
     }
 
     /// Previews the operator's exact retirement targets without opening a writer.
@@ -2148,7 +2164,8 @@ impl Storage {
 
     /// Escalates holds older than the hold threshold to incidents on the
     /// recipient's oldest waiting event, resolves incidents for events that
-    /// stopped waiting, and removes holds with no unhanded or reserved work.
+    /// stopped waiting, and removes holds with no unhanded or reserved work
+    /// or current owner recheck.
     ///
     /// Also raises `predecessor_missing` for a dependent whose predecessor
     /// was never accepted (after the hold threshold) and retains
@@ -2168,21 +2185,28 @@ impl Storage {
     fn escalate_holds(&mut self, now_ms: u64) -> Result<usize, CoreError> {
         let threshold = to_sql(now_ms.saturating_sub(HOLD_INCIDENT_AFTER_MS))?;
         let tx = self.begin()?;
+        let owner_route = format!("{CODEX_OWNER_RECHECK_ROUTE}*");
         tx.execute(
-            "UPDATE incidents SET state = 'resolved', resolved_ms = ?1, updated_ms = ?1,
-                 resolution = 'the event is no longer waiting for the recipient'
-             WHERE kind = 'recipient_held' AND state = 'open'
-               AND NOT EXISTS (SELECT 1 FROM events e
-                               WHERE e.publisher_id = incidents.publisher_id
-                                 AND e.event_id = incidents.event_id
-                                 AND e.state = 'pending' AND e.delivery = 'unhanded')",
-            params![to_sql(now_ms)?],
+            &format!(
+                "UPDATE incidents SET state = 'resolved', resolved_ms = :now, updated_ms = :now,
+                     resolution = 'the event is no longer waiting for the recipient'
+                 WHERE kind = 'recipient_held' AND state = 'open'
+                   AND NOT EXISTS (SELECT 1 FROM events e
+                                   WHERE e.publisher_id = incidents.publisher_id
+                                     AND e.event_id = incidents.event_id
+                                     AND e.state = 'pending'
+                                     AND (e.delivery = 'unhanded' OR ({OWNER_RECHECK_IN_FLIGHT})))"
+            ),
+            named_params! { ":now": to_sql(now_ms)?, ":owner_route": owner_route },
         )?;
         tx.execute(
-            "DELETE FROM recipient_holds WHERE NOT EXISTS (
-                 SELECT 1 FROM events e WHERE e.recipient = recipient_holds.recipient
-                   AND e.state = 'pending' AND e.delivery IN ('unhanded','reserved'))",
-            [],
+            &format!(
+                "DELETE FROM recipient_holds WHERE NOT EXISTS (
+                     SELECT 1 FROM events e WHERE e.recipient = recipient_holds.recipient
+                       AND e.state = 'pending'
+                       AND (e.delivery IN ('unhanded','reserved') OR ({OWNER_RECHECK_IN_FLIGHT})))"
+            ),
+            named_params! { ":owner_route": owner_route },
         )?;
         let holds: Vec<(String, String)> = tx
             .prepare(

@@ -1954,7 +1954,7 @@ impl DispatchCarrier for ClaudeLaterCarrier {
             if attestation.lifecycle() != bridge_core::dispatch::Lifecycle::Inactive {
                 return Err("native owner recipient is not positively idle".into());
             }
-            return Ok(attestation.with_multi_event_frames(true));
+            return Ok(attestation);
         }
         if !candidate.discovered() {
             self.hub.sync_message(&self.registry, recipient, &binding)?;
