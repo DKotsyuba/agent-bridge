@@ -10,12 +10,13 @@
 //! evidence that settles the uncertainty without another send. Nothing in
 //! this module re-sends anything by itself.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 use serde::{Deserialize, Serialize};
 
 use crate::dispatch::{
-    AttemptState, EffectiveMode, OWNER_AWAITING_INPUT, OWNER_FINISHED, OWNER_NOT_IDLE, Outcome,
-    apply_outcome, load_attempt, release_reservation,
+    AttemptState, CODEX_OWNER_RECHECK_ROUTE, EffectiveMode, OWNER_AWAITING_INPUT, OWNER_FINISHED,
+    OWNER_NOT_IDLE, OWNER_RECHECK_IN_FLIGHT, Outcome, apply_outcome, load_attempt,
+    release_reservation,
 };
 use crate::storage::{
     NEWER_SNAPSHOT, Storage, bump_counter, compactable, corrupt, count, delivery, from_sql,
@@ -897,16 +898,21 @@ impl Storage {
     /// Lists visible recipient holds with pending work, oldest first (bounded
     /// by `limit`).
     pub fn holds(&self, limit: usize) -> Result<Vec<HoldView>, CoreError> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare(&format!(
             "SELECT recipient, reason, since_ms, updated_ms FROM recipient_holds h
              WHERE EXISTS (SELECT 1 FROM events e WHERE e.recipient = h.recipient
-                 AND e.state = 'pending' AND e.delivery IN ('unhanded','reserved','held'))
-             ORDER BY since_ms LIMIT ?1",
-        )?;
+                 AND e.state = 'pending'
+                 AND (e.delivery IN ('unhanded','reserved','held') OR ({OWNER_RECHECK_IN_FLIGHT})))
+             ORDER BY since_ms LIMIT :limit"
+        ))?;
         let rows: Vec<(String, String, i64, i64)> = statement
-            .query_map(params![to_sql(limit as u64)?], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?
+            .query_map(
+                named_params! {
+                    ":limit": to_sql(limit as u64)?,
+                    ":owner_route": format!("{CODEX_OWNER_RECHECK_ROUTE}*"),
+                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?
             .collect::<Result<_, _>>()?;
         rows.into_iter()
             .map(|(recipient, reason, since, updated)| {
@@ -1949,9 +1955,11 @@ impl Storage {
     /// hand-off deadline may have handed off: it becomes `outcome_unknown`
     /// with a retained incident and is never retried automatically. A held
     /// or unreceipted attempt past its recheck deadline becomes an overdue
-    /// incident (the event stays held; nothing is resent). A late hold whose
-    /// managed members already completed becomes retained unknown evidence without
-    /// reopening incidents or renewing rechecks. Returns `(reclaimed, unknown, overdue)`.
+    /// incident for each event still owned by the attempt. A detached attempt
+    /// keeps its evidence and stops rechecking. A late hold whose managed
+    /// members already completed becomes retained unknown evidence without
+    /// reopening incidents or renewing rechecks. Returns `(reclaimed, unknown, overdue)`,
+    /// counting attempts that opened at least one new overdue incident.
     pub fn expire_attempt_leases(
         &mut self,
         now_ms: u64,
@@ -2003,6 +2011,7 @@ impl Storage {
             )?
             .query_map(params![now, MAINTENANCE_BATCH], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
+        let mut overdue = 0;
         for seq in &rechecks {
             let record = load_attempt(&tx, from_sql(*seq)?)?
                 .ok_or_else(|| corrupt("a held attempt disappeared".into()))?;
@@ -2018,16 +2027,29 @@ impl Storage {
                 )
             };
             let mut waiting = Vec::new();
+            let mut has_owner = false;
             for member in &record.members {
-                let completed: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM managed_deliveries
-                     WHERE publisher_id=?1 AND event_id=?2 AND outcome!='active')",
-                    params![member.publisher, member.event_id],
+                let completed: Option<bool> = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM managed_deliveries m
+                     WHERE m.publisher_id=e.publisher_id AND m.event_id=e.event_id AND m.outcome!='active')
+                     FROM events e WHERE e.publisher_id=?1 AND e.event_id=?2 AND e.attempt_seq=?3",
+                    params![member.publisher, member.event_id, seq],
                     |row| row.get(0),
-                )?;
-                if !completed {
-                    waiting.push(member);
+                ).optional()?;
+                if let Some(completed) = completed {
+                    has_owner = true;
+                    if !completed {
+                        waiting.push(member);
+                    }
                 }
+            }
+            if !has_owner {
+                // Keep the attempt's evidence for late receipts, with no further rechecks.
+                tx.execute(
+                    "UPDATE attempts SET recheck_ms = NULL, updated_ms = ?1 WHERE attempt_seq = ?2",
+                    params![now, seq],
+                )?;
+                continue;
             }
             if waiting.is_empty() {
                 // A callback can report a hold after the original's policy deadline.
@@ -2042,8 +2064,9 @@ impl Storage {
                 )?;
                 continue;
             }
+            let mut opened = false;
             for member in waiting {
-                open_incident_in(
+                opened |= open_incident_in(
                     &tx,
                     &member.publisher,
                     &member.event_id,
@@ -2053,6 +2076,7 @@ impl Storage {
                     now_ms,
                 )?;
             }
+            overdue += usize::from(opened);
             tx.execute(
                 "UPDATE attempts SET recheck_ms = ?1, updated_ms = ?2 WHERE attempt_seq = ?3",
                 params![
@@ -2063,7 +2087,7 @@ impl Storage {
             )?;
         }
         tx.commit()?;
-        Ok((reserved.len(), invoking.len(), rechecks.len()))
+        Ok((reserved.len(), invoking.len(), overdue))
     }
 
     /// Previews the operator's exact retirement targets without opening a writer.
@@ -2133,7 +2157,9 @@ impl Storage {
     }
 
     /// Escalates holds older than the hold threshold to incidents on the
-    /// recipient's oldest waiting event and resolves stale ones.
+    /// recipient's oldest waiting event, resolves incidents for events that
+    /// stopped waiting, and removes holds with no waiting events. An event
+    /// owned by a current owner recheck still waits.
     ///
     /// Also raises `predecessor_missing` for a dependent whose predecessor
     /// was never accepted (after the hold threshold) and retains
@@ -2153,23 +2179,42 @@ impl Storage {
     fn escalate_holds(&mut self, now_ms: u64) -> Result<usize, CoreError> {
         let threshold = to_sql(now_ms.saturating_sub(HOLD_INCIDENT_AFTER_MS))?;
         let tx = self.begin()?;
+        let owner_route = format!("{CODEX_OWNER_RECHECK_ROUTE}*");
+        let waiting = format!(
+            "e.state = 'pending' AND (e.delivery = 'unhanded' OR ({OWNER_RECHECK_IN_FLIGHT}))"
+        );
+        tx.execute(
+            &format!(
+                "UPDATE incidents SET state = 'resolved', resolved_ms = :now, updated_ms = :now,
+                     resolution = 'the event is no longer waiting for the recipient'
+                 WHERE kind = 'recipient_held' AND state = 'open'
+                   AND NOT EXISTS (SELECT 1 FROM events e
+                                   WHERE e.publisher_id = incidents.publisher_id
+                                     AND e.event_id = incidents.event_id AND {waiting})"
+            ),
+            named_params! { ":now": to_sql(now_ms)?, ":owner_route": owner_route },
+        )?;
+        tx.execute(
+            &format!(
+                "DELETE FROM recipient_holds WHERE NOT EXISTS (
+                     SELECT 1 FROM events e WHERE e.recipient = recipient_holds.recipient
+                       AND {waiting})"
+            ),
+            named_params! { ":owner_route": owner_route },
+        )?;
         let holds: Vec<(String, String)> = tx
-            .prepare(
+            .prepare(&format!(
                 "SELECT h.recipient, h.reason FROM recipient_holds h
-                 WHERE h.since_ms <= ?1
+                 WHERE h.since_ms <= :threshold
                    AND NOT EXISTS (
-                       SELECT 1 FROM incidents i
+                       SELECT 1 FROM incidents i JOIN events e USING (publisher_id, event_id)
                        WHERE i.kind = 'recipient_held' AND i.state = 'open'
-                         AND (i.publisher_id, i.event_id) = (
-                             SELECT o.publisher_id, o.event_id FROM events o
-                             WHERE o.state = 'pending' AND o.delivery = 'unhanded'
-                               AND o.recipient = h.recipient
-                             ORDER BY o.acceptance_seq LIMIT 1))
-                 ORDER BY h.since_ms LIMIT ?2",
-            )?
-            .query_map(params![threshold, MAINTENANCE_BATCH], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
+                         AND e.recipient = h.recipient AND {waiting})
+                 ORDER BY h.since_ms LIMIT :batch"
+            ))?
+            .query_map(named_params! {
+                ":threshold": threshold, ":batch": MAINTENANCE_BATCH, ":owner_route": owner_route,
+            }, |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let mut escalated = 0;
         let missing: Vec<(String, String, String)> = tx
@@ -2275,10 +2320,12 @@ impl Storage {
         for (recipient, reason) in holds {
             let oldest: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT publisher_id, event_id FROM events
-                     WHERE state = 'pending' AND delivery = 'unhanded' AND recipient = ?1
-                     ORDER BY acceptance_seq LIMIT 1",
-                    params![recipient],
+                    &format!(
+                        "SELECT e.publisher_id, e.event_id FROM events e
+                         WHERE e.recipient = :recipient AND {waiting}
+                         ORDER BY e.acceptance_seq LIMIT 1"
+                    ),
+                    named_params! { ":recipient": recipient, ":owner_route": owner_route },
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;

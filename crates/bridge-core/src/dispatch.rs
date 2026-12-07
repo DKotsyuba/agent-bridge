@@ -85,6 +85,14 @@ const LIVE_RESUME_ROUTE: &str = "codex-live-resume:";
 /// eligibility at handoff. This tag does not attest an idle lifecycle.
 pub const CODEX_OWNER_RECHECK_ROUTE: &str = "codex-owner-recheck:";
 
+/// Matches an event (alias `e`) still owned by the current Codex owner recheck.
+pub(crate) const OWNER_RECHECK_IN_FLIGHT: &str =
+    "e.delivery IN ('reserved','invoking') AND EXISTS (
+    SELECT 1 FROM attempts a JOIN bindings b ON b.recipient = a.recipient
+    WHERE a.attempt_seq = e.attempt_seq AND a.recipient = e.recipient
+      AND a.endpoint_epoch = b.endpoint_epoch AND a.state = e.delivery
+      AND a.effective_mode = 'message' AND a.proof_ref GLOB :owner_route)";
+
 /// Minimum delay between conditional handoffs in a source store, in milliseconds.
 const OWNER_RECHECK_MS: u64 = 60_000;
 
@@ -683,15 +691,14 @@ pub fn lock_storage(storage: &Mutex<Storage>) -> MutexGuard<'_, Storage> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The SQL predicate selecting events a path may take right now.
+/// The SQL predicate for unhanded dispatch candidates, independent of retry delay.
 ///
-/// Parameters: `?1` recipient text, `?2` current time. An event is eligible
-/// when it is pending and unhanded, past its retry delay, not expired, and
-/// either independent or released by its predecessor (a superseded
-/// predecessor, one with positive delivery evidence, an audited
-/// disposition, or an operator waiver — never time alone).
-const ELIGIBLE: &str = "e.state = 'pending' AND e.delivery = 'unhanded' AND e.recipient = ?1
-    AND e.not_before_ms <= ?2 AND (e.expires_at_ms IS NULL OR e.expires_at_ms > ?2)
+/// Parameters: `?1` recipient text, `?2` current time. A candidate is pending
+/// and unexpired. It is independent or released by a predecessor's custody
+/// state, positive delivery evidence, audited disposition or operator waiver.
+const DISPATCH_CANDIDATE: &str =
+    "e.state = 'pending' AND e.delivery = 'unhanded' AND e.recipient = ?1
+    AND (e.expires_at_ms IS NULL OR e.expires_at_ms > ?2)
     AND NOT EXISTS (SELECT 1 FROM managed_deliveries m
         WHERE m.publisher_id=e.publisher_id AND m.event_id=e.event_id
           AND (m.outcome!='active' OR
@@ -707,6 +714,9 @@ const ELIGIBLE: &str = "e.state = 'pending' AND e.delivery = 'unhanded' AND e.re
     AND NOT EXISTS (SELECT 1 FROM delivery_scopes s
         WHERE s.producer = e.publisher_id AND s.scope_key = e.delivery_scope_key
           AND s.closed_ms IS NOT NULL AND s.action = 'retire_unhanded')";
+
+/// A dispatch candidate can be reserved after its retry delay elapses.
+const RETRY_READY: &str = " AND e.not_before_ms <= ?2";
 
 /// A resume-tagged route cannot spend another wake on an event that already
 /// has a positively accepted resume. The tag is supplied by the protected
@@ -1324,6 +1334,36 @@ fn managed_epoch_exhausted(
     Ok(None)
 }
 
+/// Clears a path's hold unless a hook leaves message work waiting, including
+/// candidates in retry backoff and work owned by a current owner recheck.
+fn clear_path_hold(
+    tx: &Connection,
+    recipient: &str,
+    mode: EffectiveMode,
+    now_ms: u64,
+) -> Result<(), CoreError> {
+    if mode == EffectiveMode::Inject {
+        let waiting: bool = tx.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM events e
+                 WHERE ({DISPATCH_CANDIDATE} AND NOT {NEWER_SNAPSHOT} AND e.mode IN {})
+                    OR (e.recipient = ?1 AND e.state = 'pending' AND {OWNER_RECHECK_IN_FLIGHT}))",
+                widest_modes(EffectiveMode::Message)
+            ),
+            params![
+                recipient,
+                to_sql(now_ms)?,
+                format!("{CODEX_OWNER_RECHECK_ROUTE}*")
+            ],
+            |row| row.get(0),
+        )?;
+        if waiting {
+            return Ok(());
+        }
+    }
+    set_hold(tx, recipient, None, now_ms)
+}
+
 /// Reserves the next attempt inside the caller's transaction.
 ///
 /// Shared by [`Storage::reserve_next`] and [`Storage::drain_inject`]; see
@@ -1358,7 +1398,7 @@ fn reserve_in(
     if let Some(reason) = hold {
         let waiting: bool = tx.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM events e WHERE {ELIGIBLE}{resume_gate}
+                "SELECT EXISTS (SELECT 1 FROM events e WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate}
                  AND NOT {NEWER_SNAPSHOT} AND (e.mode IN {} OR (e.urgent = 1 AND {})))",
                 widest_modes(mode),
                 tool_boundary
@@ -1370,7 +1410,7 @@ fn reserve_in(
             set_hold(tx, &recipient, Some(&reason), now_ms)?;
             return Ok(Selection::Held(reason));
         }
-        set_hold(tx, &recipient, None, now_ms)?;
+        clear_path_hold(tx, &recipient, mode, now_ms)?;
         return Ok(Selection::Idle);
     }
 
@@ -1387,7 +1427,7 @@ fn reserve_in(
                 &format!(
                     "SELECT e.publisher_id, e.event_id, e.policy_class, e.scope_key, e.lineage_key, e.urgent
                      FROM events e
-                     WHERE {ELIGIBLE}{resume_gate} AND NOT {NEWER_SNAPSHOT} AND ({modes})
+                     WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate} AND NOT {NEWER_SNAPSHOT} AND ({modes})
                      ORDER BY {DISPATCH_ORDER}
                      LIMIT 1"
                 ),
@@ -1406,7 +1446,7 @@ fn reserve_in(
             .optional()?;
         let Some((publisher, event, policy_class, scope, lineage_key, urgent)) = head else {
             if !conditional_owner {
-                set_hold(tx, &recipient, None, now_ms)?;
+                clear_path_hold(tx, &recipient, mode, now_ms)?;
             }
             return Ok(Selection::Idle);
         };
@@ -1466,7 +1506,7 @@ fn reserve_in(
     if policy_class == "batch" {
         let mut statement = tx.prepare(&format!(
             "SELECT e.publisher_id, e.event_id FROM events e
-             WHERE {ELIGIBLE}{resume_gate} AND ({modes}) AND e.scope_key = ?3 AND e.urgent = ?4
+             WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate} AND ({modes}) AND e.scope_key = ?3 AND e.urgent = ?4
              ORDER BY e.acceptance_seq LIMIT {MAX_MANIFEST_MEMBERS}"
         ))?;
         candidates = statement
@@ -1480,7 +1520,7 @@ fn reserve_in(
         Some(tx.prepare(&format!(
             "SELECT e.publisher_id, e.event_id, {bucket}, e.acceptance_seq FROM events e
              JOIN events h ON h.publisher_id = ?3 AND h.event_id = ?4
-             WHERE {ELIGIBLE}{resume_gate} AND ({modes}) AND e.publisher_id = h.publisher_id
+             WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate} AND ({modes}) AND e.publisher_id = h.publisher_id
                AND e.policy_class = 'keep_all' AND e.mode = h.mode
                AND e.delivery_scope_key = h.delivery_scope_key
                AND ({bucket}, e.acceptance_seq) > (?5,?6)
@@ -1728,7 +1768,11 @@ fn reserve_in(
             params![to_sql(attempt_seq)?, publisher, event_id],
         )?;
     }
-    set_hold(tx, &recipient, owner_hold_reason.as_deref(), now_ms)?;
+    if let Some(reason) = owner_hold_reason {
+        set_hold(tx, &recipient, Some(&reason), now_ms)?;
+    } else {
+        clear_path_hold(tx, &recipient, mode, now_ms)?;
+    }
     let record = load_attempt(tx, attempt_seq)?
         .ok_or_else(|| corrupt("a freshly inserted attempt disappeared".into()))?;
     Ok(Selection::Attempt(Box::new(record)))
