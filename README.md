@@ -142,3 +142,7 @@ Desktop regressions (CI uses the runner's preinstalled Node). Node is not needed
 build, run or integrate Bridge or the SDK. Native qualification probes
 need real harness builds and paid models, never run in `cargo test` or CI, and
 are described in the [adapter guide](crates/bridge-adapters/README.md).
+
+## Agent skill
+
+[`skills/agent-bridge/SKILL.md`](skills/agent-bridge/SKILL.md) tells a coding agent what this service is, what it enables and where its boundary lies.
