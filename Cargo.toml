@@ -23,8 +23,8 @@ bridge-core = { path = "crates/bridge-core" }
 bridge-protocol = { path = "crates/bridge-protocol" }
 bridge-sdk = { path = "crates/bridge-sdk" }
 rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 signal-hook = "0.3.18"
 socket2 = "0.6.5"
 listenfd = "=1.0.2"
