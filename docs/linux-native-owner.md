@@ -1,6 +1,6 @@
-# Linux Agent Bridge and Agent IDE integration candidate
+# Linux native-owner integration (development candidate)
 
-This is a development handoff, not a native wake qualification. Linux process
+This guide is not a native wake qualification. Linux process
 fixtures prove the protected MCP transport and owner boundary; a real Codex
 0.164.0 or OpenCode 2.2.5 session must still produce the receipts below. No
 provider credential, previous session store or model response belongs in this
@@ -24,12 +24,12 @@ unsupported `/dev/fd` socket reopening without adding an unauthenticated endpoin
 
 The release build produces `bridge`, `bridge-hook`, `bridge-native-daemon`,
 `bridge-root-mcp`, `bridge-root-relay` and `bridge-daemon`. Use
-`bridge-native-daemon` for IDE delivery: it contains core custody plus the native
+`bridge-native-daemon` for native delivery: it contains core custody plus the native
 adapter channel/carriers. Plain `bridge-daemon` has no native adapter; do not run
-both against one database/socket. Root MCP/relay are optional for IDE's direct
-producer path and do not substitute for a native owner.
+both against one database/socket. Root MCP/relay are optional for a producer's direct
+path and do not substitute for a native owner.
 
-Build from the pinned dirty candidate and committed lockfile:
+Build from the pinned toolchain and committed lockfile:
 
 ```sh
 cargo +1.98.1 build --offline --locked --release \
@@ -53,15 +53,15 @@ chmod 700 "$STATE" "$STATE/native" "$STATE/secrets" "$STATE/tmp" \
 export TMPDIR="$STATE/tmp" TMP="$STATE/tmp" TEMP="$STATE/tmp"
 ```
 
-Private provisioning creates `secrets/ide-producer.token`,
+Private provisioning creates `secrets/producer.token`,
 `secrets/operator.token` and, only if root tools are enabled,
 `secrets/root-relay.token`. Each is a real owner-only `0600` file. The daemon's
 `0600` TOML holds the corresponding grant values; it does not expand environment
 variables or read a grant `token_file`. Materialize that private file at runtime
 from the operator's secret provisioning, never inside an image/public artifact.
-IDE receives only the producer credential file path, never a model argument.
+The producer receives only the credential file path, never a model argument.
 
-## Daemon and IDE configuration
+## Daemon and producer configuration
 
 The following is a template, not a file containing usable credentials:
 
@@ -72,10 +72,10 @@ socket = "/ABS/state/core.sock"
 max_admitted_events = 10000
 
 [[grant]]
-token = "<runtime value from private ide-producer.token>"
-publisher = "agent-ide"
+token = "<runtime value from private producer.token>"
+publisher = "example-producer"
 recipients = ["*"]
-kinds = ["ide.test.finished", "ide.edit.checked", "ide.job.finished", "ide.job.lost"]
+kinds = ["example.job.finished", "example.job.lost"]
 modes = ["message"]
 policies = ["keep_all"]
 [grant.producer_v1]
@@ -114,26 +114,13 @@ The namespace is a logical policy label;
 `CODEX_HOME` and the parent of `OPENCODE_DB` must independently be real canonical
 private native stores. Never derive either store or actor from the worktree.
 
-Add this object to the trusted Agent IDE launcher template:
-
-```json
-{
-  "bridge": {
-    "registration_socket": "/ABS/state/native/c.sock",
-    "core_socket": "/ABS/state/core.sock",
-    "credential_file": "/ABS/state/secrets/ide-producer.token",
-    "native_stores": [
-      {"harness":"codex","host":"linux-arm64","store":"codex-linux"},
-      {"harness":"opencode","host":"linux-arm64","store":"opencode-linux"}
-    ]
-  }
-}
-```
-
-The actual actor comes only from a validated native IDE binding. These literal
-host/store values must match the daemon policy and grant scopes. Direct address
-delivery requires no fabricated `DirectMcp` capability or caller registration.
-It grants no workspace, source-read, edit or execution authority.
+A producer needs four values: the native registration socket, the core socket,
+the path of its credential file and the native stores it may address. The
+`host` and `store` values must match the daemon policy and grant scopes literally
+(here `linux-arm64` with `codex-linux` or `opencode-linux`). The actual actor
+comes only from a validated native binding. Direct address delivery requires no
+fabricated `DirectMcp` capability or caller registration, and grants no
+workspace, source-read, edit or execution authority.
 
 Run and stop the actual foreground daemon with an owned PID:
 
@@ -152,11 +139,11 @@ build digest and the [interfaces configuration](configuration.md#interfaces-conf
 Then run `bridge-root-relay /ABS/state/interfaces.toml` and configure the native
 stdio command `bridge-root-mcp /ABS/state/native/c.sock /ABS/state/relay.sock`.
 These tools require actual protected caller metadata/hooks. Standalone OpenCode
-root-tool qualification remains separate from IDE's producer path.
+root-tool qualification remains separate from the producer path.
 
 ## Native hosts, plugin and protected MCP proxy
 
-Tool Test owns the real harness adapter/supervisor. It must be the native
+The deployment's native owner owns the real harness adapter/supervisor. It must be the native
 process's actual direct parent, retain the live native input channel and create
 a canonical private owner socket before launching that process. There is no
 `owner-supervisor` executable or invented owner CLI in this Bridge bundle.
@@ -167,10 +154,9 @@ For Codex, the adapter sets `CODEX_HOME=/ABS/state/codex` and
 0.164.0 process, retains its `app-server --listen stdio://` connection and
 executes only real native input operations. Install genuine Bridge hook commands
 `bridge-hook /ABS/state/native/c.sock codex` for the supported SessionStart,
-PreToolUse, PostToolUse, Stop and SessionEnd events. Compose them with Agent IDE's
-own hooks generated by `agent-ide codex-hooks print`; do not fabricate hook
-payloads, call IDs or idle events. IDE's managed command is
-`agent-ide mcp --launcher-template /ABS/state/ide-launcher.json`.
+PreToolUse, PostToolUse, Stop and SessionEnd events. Compose them with any hooks
+the producer generates; do not fabricate hook payloads, call IDs or idle
+events.
 
 For OpenCode, the adapter sets `OPENCODE_DB=/ABS/state/opencode/opencode.db` and
 `BRIDGE_NATIVE_OWNER_SOCKET=/ABS/state/owners/opencode.sock` on the actual native
@@ -186,7 +172,7 @@ with the directory containing the verified immutable `index.js` and
       "channel": "/ABS/state/native/c.sock",
       "hookCommand": "/ABS/bridge/bin/bridge-hook",
       "contextDirectory": "/ABS/state/mcp-context",
-      "mcpServers": ["agent_ide"]
+      "mcpServers": ["producer_mcp"]
     }
   }]
 }
@@ -199,10 +185,10 @@ catalog, then inspect `plugin.list`; require `agent-bridge` with
 call or wake. The plugin supports the exact inspected 2.0.28 and 2.2.5 contracts;
 unknown versions refuse.
 
-Set the `agent_ide` native stdio server's command/arguments to:
+Set the `producer_mcp` native stdio server's command/arguments to:
 
 ```text
-/ABS/bridge/bin/bridge-hook mcp-proxy /ABS/state/mcp-context agent_ide /ABS/agent-ide/bin/agent-ide mcp --opencode-launcher-template /ABS/state/ide-launcher.json
+/ABS/bridge/bin/bridge-hook mcp-proxy /ABS/state/mcp-context producer_mcp /ABS/producer/bin/producer-mcp
 ```
 
 The proxy preserves the MCP backend's direct native parent. Only that native
@@ -211,9 +197,7 @@ and arguments must match; then the proxy supplies one
 `ai.agent_bridge/toolCallID` alongside native `ai.opencode/sessionID`. Session-only,
 mixed-host, conflicting, missing or reused context refuses without forwarding.
 The plugin leaves original permission checks, arguments, output and errors intact.
-IDE uses distinct OpenCode host/replay/generation state and reconciles registered
-sources at managed read boundaries. OpenCode problem feedback rides IDE replies;
-Bridge's lifecycle observations are not an IDE post-hook delivery claim.
+Bridge's lifecycle observations are not a post-hook delivery claim.
 
 ## Owner wire contract and required receipts
 
@@ -243,7 +227,7 @@ clock are not consulted. A socket bound by the
 OpenCode plugin itself has the same PID as the native process and fails that
 parent check. Although the actual SDK has `ctx.session.prompt`, this bundle does
 not treat a same-process socket as a parent or claim a built-in OpenCode owner.
-Without a real Tool Test owner, automatic wake is unavailable.
+Without a real native owner, automatic wake is unavailable.
 
 On Linux a missing confinement launcher disables only Codex's legacy queue helper.
 A positively verified owner remains eligible. Managed Codex can also use its
@@ -258,10 +242,10 @@ owner receipt. No qualified route holds before any native attempt. A present
 malformed or stale owner locator never falls back. Do not create a fake
 `sandbox-exec` or substitute an unconfining executable.
 
-Tool Test must retain, for each real host, the exact bundle/source/config hashes,
-genuine MCP metadata and corresponding lifecycle identity, one accepted IDE job,
+A qualification run must retain, for each real host, the exact bundle/source/config hashes,
+genuine MCP metadata and corresponding lifecycle identity, one accepted producer event,
 Bridge custody/attempt/owner receipt with its real native ID, and evidence that
-the same native session made a new step and consumed the job marker. Collect a
+the same native session made a new step and consumed the event marker. Collect a
 missing-context/foreign-owner denial, replay denial and cleanup confirmation.
 `native_accepted`, an active plugin, fixture receipt or successful build alone is
 not context observation, model processing or an end-to-end PASS.
