@@ -49,7 +49,7 @@ See [database upgrade and rollback](docs/architecture.md#database-upgrade-and-ro
 The core and library crates use Unix sockets and Unix file semantics. The
 installer accepts macOS Apple silicon and Linux x86_64/ARM64 bundles, while the
 native verifier requires the bundle target to match the executing binary.
-Linux remains a [development candidate](docs/linux-agent-ide.md): historical
+Linux remains a [development candidate](docs/linux-native-owner.md): historical
 ARM64 build/process evidence does not qualify x86_64 or native owner/wake delivery.
 Windows is unsupported. Native-host
 support is per exact build and is explicit in the [qualification
@@ -95,7 +95,7 @@ use the original source block if it fits.
 
 ## Documentation
 
-- [Linux Agent Bridge and Agent IDE integration candidate](docs/linux-agent-ide.md): runnable paths, native configuration and remaining owner/wake qualification.
+- [Linux native-owner integration (development candidate)](docs/linux-native-owner.md): runnable paths, native configuration and remaining owner/wake qualification.
 
 - [Getting started](docs/getting-started.md): prerequisites, build, test, package, install, first run.
 - [Configuration](docs/configuration.md): daemon, adapter, producer-permission and interfaces files.

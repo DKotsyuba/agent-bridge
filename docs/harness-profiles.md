@@ -1,6 +1,6 @@
 # Harness profiles
 
-Status: owner-agreed direction (2026-10-24). Stages 1 and 2 below are
+Status: stages 1 and 2 below are
 implemented; each stage keeps the existing trust model and the behavior of the
 already supported harnesses unchanged.
 
@@ -163,15 +163,16 @@ The ZCode processes that spawn hooks and MCP servers run from
 identifier `zcode`) matches them. ZCode's MCP `_meta` carries a session id but no
 call id, which is why its default proof is the hook token.
 
-## Stages
+## Implemented scope
 
-1. Open identifier and profile-driven registry; the three built-in harnesses
-   become built-in profiles with unchanged behavior. All existing tests pass.
-2. `hook-token` caller proof and profile diagnostics.
-3. ZCode connected by a profile only; live acceptance of `bridge_me`,
-   `bridge_send` and `bridge_status` from a ZCode session.
-4. Generic connector delivery protocol (generalized native owner route) and the
-   ZCode idle-session delivery mechanism.
+- An open identifier and a profile-driven registry; the three built-in
+  harnesses are built-in profiles with unchanged behavior.
+- `hook-token` caller proof and profile diagnostics.
+- A harness can be connected by a profile alone (see the ZCode example above);
+  what was observed is recorded in the [qualification matrix](qualification.md).
+
+Not implemented: a generic connector delivery protocol, so a profile-only harness
+has no `message` carrier for idle sessions.
 
 Out of scope here: other repositories that parse native addresses with their own
 closed harness lists (Agent Run, Agent Pool) need their protocol dependency

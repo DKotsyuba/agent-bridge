@@ -32,7 +32,7 @@ a root-owned private home as a globally accessible installation.
 The daemon, hook and relay are ordinary user processes. Nothing needs `sudo`,
 and Bridge never edits your harness configuration for you.
 
-On Linux, use the [native-owner integration](linux-agent-ide.md) for automatic
+On Linux, use the [native-owner integration](linux-native-owner.md) for automatic
 Codex/OpenCode delivery. The macOS `sandbox-exec` queue helper is unavailable;
 never substitute an unconfining executable. A missing native owner holds delivery.
 
