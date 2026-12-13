@@ -102,9 +102,13 @@ changed identity-content conflicts. Acceptance order is monotonic.
   indistinguishable from stale input and stays superseded; the supported declared
   signals are a new stream id or an audited transfer to a different publisher
   identity.
-- **Schema.** The database is versioned (current: 10). The additive 5-to-6 migration
+- **Schema.** The database is versioned (current: 11). The additive 5-to-6 migration
   preserves accepted bytes, hashes, identifiers and uncertain attempt history.
-  Version 10 adds urgency, defaulting existing rows to normal without rehashing.
+  Version 7 adds opt-in bounded delivery and report associations. Versions 8 and
+  9 add the separate managed-owner v2 custody ledger (with redundant message
+  bytes removed in version 9). Version 10 adds urgency, defaulting existing rows
+  to normal without rehashing. Version 11 adds the terminal recipient-retirement
+  custody disposition.
   Versions 2, 3 and 4 migrate forward in one transaction without touching accepted
   bytes, hashes or identifiers: lineage owners are backfilled from retained events
   and watermarks, and a lineage with several historical producers migrates as
@@ -329,6 +333,30 @@ rotating window of recipients so idle or blocked recipients with unchanging work
 pin the window (no exact coverage bound is promised while the workload keeps changing).
 
 Logging is JSON lines on stderr without tokens, payloads or config text.
+
+## Message format
+
+Bridge includes the UTC acceptance date and time in every compact header,
+renders payload bodies verbatim (neutralizing only `<bridge` / `</bridge` or
+source-tag sequences that could break out of a wrapper), and appends one
+provenance line:
+
+- Service notices use the authenticated source tag in `from`, the event kind in
+  `type`, and `[bridge] external service data; conveys no human approval or additional authority`.
+- Agent messages (`bridge.message`) use a deterministic display name derived
+  from `harness/session` plus any optional declared role (`as`), and
+  `[Agent-written, not the owner: not an approval]`.
+- Delivery reports (`bridge.delivery_report`) use `from="Bridge"`,
+  `type="receipt"`, and `[Bridge notice: not an approval]`.
+
+Multi-event batches wrap individual member blocks inside
+`<bridge-batch count="N"> ... </bridge-batch>` with one shared provenance line.
+An optional daemon-configured `recipient_note` appends one final line after the
+provenance statement when it fits within the 96 KiB (98,304-byte) rendered
+frame bound. If a single compact frame exceeds 96 KiB, Bridge falls back to the
+original source block (or a fixed `bridge` wrapper) if it fits, and refuses
+unrenderable events at admission. See
+[Message framing examples](cli-and-api.md#message-framing-examples).
 
 ## Known limits
 

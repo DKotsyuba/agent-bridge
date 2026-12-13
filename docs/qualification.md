@@ -19,22 +19,24 @@ or a different configuration is unqualified until its probes are run again.
 
 | | |
 |---|---|
-| Source | Bridge 0.4.0, producer API v1 (wire contract revision 4, core and native contracts revision 3), storage schema 6 |
-| Platform | macOS, Apple silicon (`aarch64-apple-darwin`) |
+| Source | `main` (Cargo version `0.10.3`, distinct from published `v0.10.3` release archives), producer API v1 (wire contract revision 4, core and native contracts revision 3), storage schema 11 |
+| Platforms | macOS Apple silicon (`aarch64-apple-darwin`, supported release target); Linux x86_64 and ARM64 (source and local-bundle candidates) |
 | Toolchain | Rust 1.98.1 |
 
-The snapshot above describes released 0.4.0 with storage schema 6. Release 0.5.0
-adds opt-in bounded delivery with schema 7 and synthetic regression checks; native
-host qualification has not been repeated for that feature.
-The historical native observations below do not qualify the new delivery policy.
+The historical native observations below were recorded on earlier named builds
+and source revisions (`0.2.0` through `0.5.1` candidates). Native host
+qualification has **not** been re-run for later features (`bounded_delivery`,
+urgent `PostToolUse` delivery, multi-event `keep_all` batching, managed
+attempt-binding / owner v2, storage schemas 7–11, or current `main`), and those
+earlier observations do not qualify published `v0.10.3` or `main`.
 
 ## Platform
 
 | Platform | Status |
 |---|---|
-| macOS Apple silicon | Supported target. Source checks and the isolated package lifecycle run here. |
-| macOS Intel | Not a target and not exercised. |
-| Linux ARM64 | Development candidate: offline release build, protected native MCP process/IPC and synthetic owner-boundary checks are exercised. OpenCode 2.2.5 native plugin setup is separate evidence. The legacy Codex helper is unavailable; native-owner and protected live App Server routes require their own platform qualification. Real host attribution, native wake and processing remain Tool Test qualification, not PASS. See the [handoff](linux-agent-ide.md). |
+| macOS Apple silicon | Supported release target. Source checks and the isolated package lifecycle (`cargo xtask qualify`) run here. |
+| macOS Intel | Not a target and not tested. |
+| Linux ARM64 | Development candidate: offline release build, protected native MCP process/IPC and synthetic owner-boundary checks are exercised. OpenCode 2.2.5 native plugin setup is separate evidence. The legacy Codex helper is unavailable; native-owner and protected live App Server routes require their own platform qualification. Real host attribution, native wake and processing remain unqualified (manual real-host qualification has not passed). See [Linux native-owner integration](linux-native-owner.md). |
 | Linux x86_64 | Development candidate: local source checks, protected native IPC fixtures and 30 isolated package/install/lifecycle checks are exercised on Ubuntu 24.04 with Rust 1.98.1. Install, upgrade, rollback, database preservation and final socket cleanup passed. The managed Codex live App Server observation below additionally qualifies its stated local route. This does not qualify native-owner wake or other Linux harness builds; ARM64 receipts are separate. |
 | Windows | Not supported. |
 
@@ -102,7 +104,7 @@ hook `eab945eae5ede7bb3da1ddc0214c4dbf1dedf83755b42d4df5d65fdec6655a08`,
 Agent Run `dc02e15291bdd36726777fc0d4dd5047f05e515c599a4820be3ba56cae7395d9`.
 This qualifies that managed live-session route on those local candidates.
 It does not qualify standalone OpenCode root MCP return delivery, child wake,
-context injection, an idle IDE application, installation or publication.
+context injection, an idle application, installation or publication.
 
 That native proof used a source-tree plugin on the earlier local candidate.
 The v0.3 bundle now carries exactly `plugins/opencode/index.js` and
@@ -130,14 +132,14 @@ qualify inject into a ZCode session, MESSAGE to an idle ZCode session (the profi
 declares no message carrier), ZCode subagent attestation, `bridge_status` from
 ZCode, other ZCode builds, or installation of the published artifact.
 
-### IDE graph wake canaries
+### Owner-routed wake canaries
 
 Two isolated canaries ran on 2026-10-15 against the delivery path of source
 revision `c00e6fc` ("wake managed sessions without static enrollment"), one with
-the candidate5 IDE and Agent Run on Claude and one on Codex. Each observed: a
+Agent Run on Claude and one on Codex. Each observed: a
 naturally ended turn one; an `Auto` publication that resolved to `MESSAGE`; one
 delivery attempt with native acceptance; the same session executing turn two,
-which used a real IDE graph of 6 nodes and 6 edges; exactly one `stop` and one
+which ran a bounded task; exactly one `stop` and one
 `finish`; and complete cleanup.
 
 | Canary | Run proof SHA-256 | Bridge receipt SHA-256 |
@@ -145,9 +147,9 @@ which used a real IDE graph of 6 nodes and 6 edges; exactly one `stop` and one
 | Claude | `fa8e81cca87013189693c42aa6841ef379834323d0a5848e095881bf684b7ea3` | `bf96211e55216cfb6f37f4912e5fc4003070916e6f0a007be3f24156ddfeafa6` |
 | Codex | `b70e54ee94c48f8495c195ed0ca08161a200a4017d013e26eff4ca9c2a02e892` | `a2da9c53d445116bf5d48a49be4ae6b2b3e7004f731fb99b9e9c10697184f036` |
 
-This qualifies only the tested `c00e6fc` delivery path with the candidate5 IDE
-and Agent Run. It does not qualify every host build, and it does not qualify the
-v0.3.0 release artifact, which had not been built when these canaries ran.
+This qualifies only the tested `c00e6fc` delivery path with Agent Run. It does
+not qualify every host build, and it does not qualify the v0.3.0 release
+artifact, which had not been built when these canaries ran.
 
 | Capability | Codex (legacy probes: 0.162.0-alpha.17.2, SHA-256 `0d5ac7aae20c4eda6242428d5e218c55ba96d8763fda2a271088ff37104b9d28`; owner canary scope above is separate) | Claude Code |
 |---|---|---|
@@ -155,7 +157,7 @@ v0.3.0 release artifact, which had not been built when these canaries ran.
 | `inject` through the recipient's own hook | Observed on owned sessions | Observed on the older builds below |
 | `message` carrier | Queue acceptance with native readback observed on owned sessions. **Application native message delivery observed once in an owner-operated session on the installed 0.2.0 service:** the signed Codex application frontend accepted a v1 direct-address message exactly once and the recipient chat returned a hidden acknowledgement, with no receiver `bridge_me` or manual enrollment; the root caller attestation worked after a final service restart and all earlier events and attempts stayed immutable. This is not consumer cutover, GUI clear, unload or restart qualification | Peer `later` message answered in a distinct turn observed on the older builds below |
 | Producer v1 direct-MCP registration and publication | Qualified: an unknown raw producer and a portable-SDK producer registered and published through the public protocol; two concurrent callers each received only their own message; restart recovered identical historical registration and custody; close and exact replay added no delivery attempts | **Not qualified** |
-| Owner-routed idle wake of a supervisor-owned live session (`BRIDGE_NATIVE_OWNER_SOCKET`) | Observed for the tested `c00e6fc` delivery path with candidate5 IDE and Agent Run in the [IDE graph canary](#ide-graph-wake-canaries): one MESSAGE attempt, native acceptance and real turn two. This is a separate candidate result, not qualification of every Codex build or the v0.3 artifact | Observed in the matching Claude `c00e6fc`/candidate5/Agent Run canary with the same bounded MESSAGE wake and turn-two evidence; other builds and global applications remain unqualified |
+| Owner-routed idle wake of a supervisor-owned live session (`BRIDGE_NATIVE_OWNER_SOCKET`) | Observed for the tested `c00e6fc` delivery path with Agent Run in the [owner-routed wake canaries](#owner-routed-wake-canaries): one MESSAGE attempt, native acceptance and real turn two. This is a separate candidate result, not qualification of every Codex build or the v0.3 artifact | Observed in the matching Claude `c00e6fc`/Agent Run canary with the same bounded MESSAGE wake and turn-two evidence; other builds and global applications remain unqualified |
 | Automatic recovery after an application update or restart: digest refresh for Bridge's own relay and audience builds, MESSAGE-only gateway to an idle Desktop thread, frontend discovery among thousands of stale entries | Source-tested with synthetic native-owner input only. **Not natively qualified:** no real Codex application update/restart wake through the Desktop gateway was observed; the separate live-session owner canary above does not qualify that gateway. Whether a resumed turn can exist before its transcript append, and the exact transcript flush order after `Stop`, need a manual native check (a fixed read-only native thread-state query if they differ). Registration no longer distinguishes a downgrade or a different build of the harness from the build you tested | Not applicable (no gateway); arbitrary-store recovery beyond the named live-session canary is source-tested only |
 | Nested inner-call MCP | Unsupported | Unsupported |
 | Host observations (`host_observations`) | Absent: no operation and no capability | Absent |
@@ -192,12 +194,13 @@ other builds and larger payloads stay unqualified.
   parsed value and the host refusing an unlisted tool, not that this value is what permits
   the listed tools. The `_meta.callId` equals `tool_use_id` observation holds on the named
   Codex build only; on another build a mismatch finds no record and refuses.
-- Owner-routed wake outside the tested `c00e6fc`/candidate5/Agent Run Codex and Claude
+- Owner-routed wake outside the tested `c00e6fc`/Agent Run Codex and Claude
   sessions and the earlier OpenCode candidate above. Those real supervisor canaries
   establish their observed MESSAGE wake and turn two, not all host builds, global
   applications, arbitrary context injection or native qualification of the v0.3 bundle.
-- Linux or Windows operation, and any installation into a working application without a
-  deliberate local test.
+- Unqualified Linux routes (outside the single local x86_64 Codex 0.166.0 live App
+  Server observation above), Windows (unsupported), and any installation into a
+  working application without a deliberate local test.
 - Live Telegram delivery. The notifier is exercised against a local HTTP stub only.
 - Wall-clock regressions, which are not modeled (leases and deadlines use the service clock as given).
 - Receiver-side manual enrollment is **not** required for any of this: a recipient needs
