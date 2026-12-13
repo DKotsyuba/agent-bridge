@@ -66,8 +66,10 @@ let client = Client::new(Config::new(
 let capabilities = client.capabilities(persisted_capability_request_id)?;
 ```
 
-The SDK depends on `bridge-protocol`, `serde`, `serde_json` and `socket2` only: no
-core, SQLite, native carrier, MCP framework or connection pool. Capabilities come
+The SDK depends on `bridge-protocol`, `serde`, `serde_json`, `socket2`, and
+`tokio` (minimal `net`, `rt`, and `time` features for safe Unix peer-credential
+checks, with no background tasks or connection pool): no core, SQLite, native
+carrier, or MCP framework. Capabilities come
 from the registration endpoint and combine authenticated core policy with native path
 facts. The native adapter currently advertises an empty build-contract list
 (`native_contracts`), so no host build or build digest is disclosed. Registration and
@@ -116,8 +118,8 @@ component cannot supply this contract; deploy matching launcher and component.
 
 Commit an event id and an immutable publication intention together with the domain
 outcome, then call `publish(exchange_id, PublishParams { destination:
-Destination::Route { route_key }, event_id, kind, payload, mode, policy, metadata,
-expires_at_ms, delivery_scope_key, urgent })`. Metadata is bounded generic text and `bridge.*`
+Destination::Route { route_key }, event_id, kind, payload, mode, urgent, policy,
+metadata, expires_at_ms, ttl_ms, delivery_scope_key })`. Metadata is bounded generic text and `bridge.*`
 keys are reserved. A `delivery_scope_key` is a producer-owned lifetime, distinct from
 the caller, destination and route.
 
@@ -237,8 +239,11 @@ probe whose tool name, operation, event, kind and payload are runtime inputs. It
 a production outbox. Build it with
 `cargo +1.98.1 build -p bridge-sdk --example producer --offline --locked`.
 
-Pin **both** `bridge-protocol` and `bridge-sdk` versions with package checksums and build
-the consumer offline against those artifacts and locked third-party dependencies. The
+Pin **both** `bridge-protocol` and `bridge-sdk` versions with exact commits or
+release archive checksums and build the consumer offline against those artifacts
+and locked third-party dependencies (current `main` differs from published
+`v0.10.3` release archives; do not assume unreleased `main` additions exist in
+`v0.10.3`). The
 source manifests inherit workspace metadata, so a standalone package must materialize its
 own manifests and a versioned protocol dependency. API v1, the legacy envelope schema and
 the database schema are distinct versions; unsupported versions refuse before mutation.

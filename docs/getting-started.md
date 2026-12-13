@@ -1,14 +1,20 @@
 # Getting started
 
-This guide builds and installs Bridge on macOS Apple silicon or Linux x86_64/ARM64.
+This guide builds and installs Bridge from current `main` source (Cargo version
+`0.10.3`, storage schema 11) on macOS Apple silicon or Linux x86_64/ARM64.
+Published `v0.10.3` release archives differ from `main`; do not assume
+unreleased changes on `main` are present in a prebuilt `0.10.3` archive.
 Native send/receive availability depends on the platform and exact harness route
-in the [qualification matrix](qualification.md). It builds from your own
-checkout. The installer downloads nothing and extracts no archive; it trusts only
-the `SHA256SUMS` digest you pass it. A hash is not a signature: the digest of your
-own build is the strongest trust available. If the project's release page offers a
-prebuilt bundle, unpack it into a new directory yourself, take its digest from the
-release notes through a channel you trust, and use it in step 3 in place of a local
-build.
+in the [qualification matrix](qualification.md). The installer downloads nothing
+and extracts no archive; it trusts only the `SHA256SUMS` digest you pass it. A
+hash is not a signature: the digest of your own build is the strongest trust
+available. If the project's release page offers a prebuilt bundle, unpack it
+into a new directory yourself, take its digest from the release notes through a
+channel you trust, and use it in step 3 in place of a local build.
+
+Schema 11 is a one-way database upgrade. Before upgrading an existing store,
+stop every writer to the database and take a consistent backup; see
+[database upgrade and rollback](architecture.md#database-upgrade-and-rollback).
 
 This installer sets up one account's private release and executable links; it
 does not create a systemd service or configure other accounts. A multi-account
@@ -21,7 +27,7 @@ a root-owned private home as a globally accessible installation.
 
 | Need | Why |
 |---|---|
-| macOS on Apple silicon or Linux x86_64/ARM64 | accepted local-bundle installation targets; Linux native qualification remains pending |
+| macOS on Apple silicon (supported release target) or Linux x86_64/ARM64 (source and local-bundle candidate) | accepted local-bundle installation targets; Linux native owner/wake qualification remains untested (Windows is unsupported) |
 | Xcode command line tools on macOS; a C compiler/linker on Linux | native builds, including bundled SQLite |
 | Bash and `sha256sum` or `shasum` | installer and pre-execution SHA-256 verification |
 | [rustup](https://rustup.rs) with Rust 1.98.1 | pinned in `rust-toolchain.toml` |
@@ -32,7 +38,7 @@ a root-owned private home as a globally accessible installation.
 The daemon, hook and relay are ordinary user processes. Nothing needs `sudo`,
 and Bridge never edits your harness configuration for you.
 
-On Linux, use the [native-owner integration](linux-agent-ide.md) for automatic
+On Linux, use the [native-owner integration](linux-native-owner.md) for automatic
 Codex/OpenCode delivery. The macOS `sandbox-exec` queue helper is unavailable;
 never substitute an unconfining executable. A missing native owner holds delivery.
 
@@ -45,9 +51,26 @@ export TMPDIR="$HOME/.agent-bridge-tmp" TMP="$HOME/.agent-bridge-tmp" TEMP="$HOM
 BRIDGE_TEST_NODE="$(command -v node)" cargo +1.98.1 nextest run --offline --workspace && cargo +1.98.1 test --offline --workspace --doc --no-fail-fast
 ```
 
-The tests use synthetic state only (temporary databases, private sockets, fixture
-processes); they do not touch your sessions, hooks or any model. Full checks are
-listed in the [README](../README.md#checks).
+The tests use isolated synthetic state only (temporary databases, private
+sockets, fixture processes); they do not touch your sessions, hooks, or any
+model. Keep `TMPDIR` on a short owned disk path (never `/dev/shm` tmpfs; on
+Linux, keep it <=62 bytes so Unix socket paths stay under 108 bytes) with no
+group-writable default ACL, and run with `umask 077`. `BRIDGE_TEST_NODE` must
+resolve to a trusted, non-group-writable executable whose kernel basename is
+`node` (required for deterministic Desktop regressions, not for building or
+running Bridge or the SDK).
+
+### Full workspace checks
+
+```sh
+cargo +1.98.1 fmt --all --check
+cargo +1.98.1 clippy --offline --workspace --all-targets -- -D warnings
+BRIDGE_TEST_NODE="$(command -v node)" cargo +1.98.1 nextest run --offline --workspace --no-fail-fast
+cargo +1.98.1 test --offline --workspace --doc --no-fail-fast
+RUSTDOCFLAGS="-D warnings" cargo +1.98.1 doc --offline --workspace --no-deps --document-private-items
+cargo +1.98.1 xtask check-public
+cargo +1.98.1 xtask check-daemons   # after the tests: fails if a test daemon survived
+```
 
 ## 3. Package and install
 
@@ -57,13 +80,13 @@ cargo +1.98.1 xtask package
 
 This builds every binary in release mode (offline, locked) and writes a verified
 bundle, including exactly the OpenCode plugin's `index.js` and `package.json`,
-to `dist/agent-bridge-0.10.2+<label>`, where the label is the 12-digit Git
+to `dist/agent-bridge-0.10.3+<label>`, where the label is the 12-digit Git
 commit (`-dirty` when the tree has changes; pass `--label NAME` outside a Git
-checkout). It prints the manifest and `sums_sha256`. Install with that digest,
-passed exactly as printed:
+checkout). It prints the manifest (`core_schema: 11`) and `sums_sha256`. Install
+with that digest, passed exactly as printed:
 
 ```sh
-./install.sh --bundle "$PWD/dist/agent-bridge-0.10.2+<label>" --sums-sha256 <sums_sha256> \
+./install.sh --bundle "$PWD/dist/agent-bridge-0.10.3+<label>" --sums-sha256 <sums_sha256> \
   --home "$HOME/.agent-bridge" --bin-dir "$HOME/.local/bin"
 ```
 
@@ -257,8 +280,10 @@ bridge operator "$STATE/interfaces.toml" incidents
 bridge operator "$STATE/interfaces.toml" holds
 ```
 
-For what each status and incident means and how to resolve an uncertain delivery,
-read the [operator recovery guide](../crates/bridge-interfaces/README.md#operator-recovery-guide).
+For all CLI subcommands, root MCP tool schemas, and example outputs, see the
+[CLI and API reference](cli-and-api.md). For what each status and incident means
+and how to resolve an uncertain delivery, read the
+[operator recovery guide](../crates/bridge-interfaces/README.md#operator-recovery-guide).
 
 ## 9. Integrate your own producer
 

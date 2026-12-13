@@ -55,7 +55,7 @@ idle-only native operation.
 ```toml
 database = "/ABS/state/bridge.db"       # SQLite custody database
 socket   = "/ABS/state/core.sock"       # created 0600; a live endpoint is refused
-# recipient_note = "Ответ пользователю формируй на русском языке."
+# recipient_note = "Respond concisely in plain text."
 
 [limits]
 max_admitted_events = 10000             # required
