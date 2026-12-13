@@ -14,14 +14,14 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use bridge_core::dispatch::{
-    AttemptFence, AttemptRecord, AttemptState, Attestation, DispatchTiming, EffectiveMode,
+    AttemptFence, AttemptRecord, AttemptState, Attestation, DispatchTiming, EffectiveMode, Outcome,
 };
 use bridge_core::recovery::EvidenceTier;
 use bridge_core::service::current_unix_millis;
 use bridge_core::{Harness, NativeAddress};
 use serde::{Deserialize, Serialize};
 
-use crate::system_ipc::{BindingFacts, Event, HookFrame, Request, Response, WireOutcome};
+use crate::system_ipc::{BindingFacts, Event, HookFrame, Request, Response};
 use crate::system_link::{Incoming, Link};
 
 /// One root-approved native namespace served by exactly one account.
@@ -238,7 +238,7 @@ const MAX_TICKETS: usize = 4096;
 /// A delayed observation waiting for the initial result or another observation.
 enum TicketUpdate {
     Closed,
-    Outcome(WireOutcome),
+    Outcome(Outcome),
     Evidence {
         publisher: String,
         event_id: String,
@@ -897,7 +897,7 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                 TicketUpdate::Outcome(outcome) => {
                     let terminal = !matches!(
                         outcome,
-                        WireOutcome::NativeHeld { .. } | WireOutcome::WrittenNoReceipt { .. }
+                        Outcome::NativeHeld { .. } | Outcome::WrittenNoReceipt { .. }
                     );
                     let fence = match shared.state.lock().ok().and_then(|state| {
                         state.tickets.get(&ticket).map(|entry| entry.fence.clone())
@@ -1031,7 +1031,7 @@ fn observe_ticket(
 }
 
 /// Places the immediate native outcome before callbacks that raced its response.
-fn initial_outcome(shared: &Coordinator, ticket: u64, outcome: WireOutcome) {
+fn initial_outcome(shared: &Coordinator, ticket: u64, outcome: Outcome) {
     let run = {
         let Ok(mut state) = shared.state.lock() else {
             shared.fail();
@@ -1138,7 +1138,7 @@ fn drain_hook(
                                 source,
                                 Request::RecordOutcome {
                                     fence: record.fence,
-                                    outcome: WireOutcome::DeferredKnownUnsent {
+                                    outcome: Outcome::DeferredKnownUnsent {
                                         evidence: "hook delivery unavailable before handoff".into(),
                                     },
                                     now_ms: current_unix_millis(),
@@ -1312,7 +1312,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
                 source,
                 Request::RecordOutcome {
                     fence: invoking.fence.clone(),
-                    outcome: WireOutcome::DeferredKnownUnsent {
+                    outcome: Outcome::DeferredKnownUnsent {
                         evidence: "binding changed before native handoff".into(),
                     },
                     now_ms: current_unix_millis(),
@@ -1338,7 +1338,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             Response::Outcome { outcome } => {
                 let accepted = matches!(
                     outcome,
-                    WireOutcome::NativeAccepted { .. } | WireOutcome::ContextObserved { .. }
+                    Outcome::NativeAccepted { .. } | Outcome::ContextObserved { .. }
                 );
                 initial_outcome(shared, ticket, outcome);
                 accepted
@@ -2183,7 +2183,7 @@ mod tests {
             1000,
             ticket,
             record.fence.clone(),
-            TicketUpdate::Outcome(WireOutcome::NativeAccepted {
+            TicketUpdate::Outcome(Outcome::NativeAccepted {
                 evidence: "forged".into(),
             }),
         );
@@ -2309,7 +2309,7 @@ mod tests {
                         attempt: Some(attempt(&source_binding, AttemptState::Invoking)),
                     },
                     Request::RecordOutcome { outcome, .. } => {
-                        let terminal = matches!(outcome, WireOutcome::NativeAccepted { .. });
+                        let terminal = matches!(outcome, Outcome::NativeAccepted { .. });
                         observed_tx.send(terminal).unwrap();
                         if terminal || close_callback {
                             source.respond(request_id, Response::Ok {}).unwrap();
@@ -2363,7 +2363,7 @@ mod tests {
                                 source_uid,
                                 ticket,
                                 fence: attempt.fence.clone(),
-                                outcome: WireOutcome::NativeAccepted {
+                                outcome: Outcome::NativeAccepted {
                                     evidence: "accepted".into(),
                                 },
                             }
@@ -2373,7 +2373,7 @@ mod tests {
                             .respond(
                                 request_id,
                                 Response::Outcome {
-                                    outcome: WireOutcome::NativeHeld {
+                                    outcome: Outcome::NativeHeld {
                                         recheck_ms: current_unix_millis() + 5_000,
                                     },
                                 },
@@ -2525,7 +2525,7 @@ mod tests {
                 };
                 let Request::RecordOutcome {
                     fence,
-                    outcome: WireOutcome::HookSubmitted { .. },
+                    outcome: Outcome::HookSubmitted { .. },
                     ..
                 } = request
                 else {
@@ -2544,7 +2544,7 @@ mod tests {
                 .get_mut(&frame.ticket)
                 .unwrap()
                 .updates
-                .push_back(TicketUpdate::Outcome(WireOutcome::HookSubmitted {
+                .push_back(TicketUpdate::Outcome(Outcome::HookSubmitted {
                     evidence: "fixture flush".into(),
                 }));
             process_ticket(&shared, frame.ticket);

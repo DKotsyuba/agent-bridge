@@ -1311,3 +1311,43 @@ pub(super) fn serve(
         let _ = writer.write_all(&bytes);
     }
 }
+
+/// Byte-identical examples emitted by Run's owner-effect v2 wire test.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bridge can consume the Run fixture and only authoritative effects settle custody.
+    #[test]
+    fn run_owner_effect_v2_fixture_matches_bridge_consumer() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/run-owner-effect-v2.json"
+        ))
+        .unwrap();
+        for (name, request_id, expected) in [
+            ("absent", "request", None),
+            ("aborted", "request", Some(ManagedOwnerStateV1::Aborted)),
+            ("accepted", "confirm", Some(ManagedOwnerStateV1::Accepted)),
+        ] {
+            let frame = serde_json::to_vec(&fixtures[name]).unwrap();
+            validate_raw_integer_tokens(&frame).unwrap();
+            let envelope: RunEnvelope = serde_json::from_value(
+                bridge_protocol::decode_strict_object(&frame, 1_048_575).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(envelope.id, request_id);
+            let result: RunEffectResult = serde_json::from_value(envelope.result).unwrap();
+            let effect = run_authoritative(result);
+            assert_eq!(effect.as_ref().map(|value| value.state), expected);
+            if name == "accepted" {
+                let effect = effect.unwrap();
+                assert_eq!(effect.protocol.as_deref(), Some("codex_turn"));
+                assert_eq!(effect.native_id.as_deref(), Some("turn-id"));
+            }
+        }
+
+        let mut missing_null = fixtures["aborted"]["result"].clone();
+        missing_null.as_object_mut().unwrap().remove("reason");
+        assert!(serde_json::from_value::<RunEffectResult>(missing_null).is_err());
+    }
+}

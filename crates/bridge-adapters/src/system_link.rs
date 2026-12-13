@@ -515,7 +515,7 @@ mod tests {
                         endpoint_epoch: 1,
                         manifest_hash: "fixture".into(),
                     },
-                    outcome: crate::system_ipc::WireOutcome::HookSubmitted {
+                    outcome: bridge_core::dispatch::Outcome::HookSubmitted {
                         evidence: "fixture".into(),
                     },
                 },

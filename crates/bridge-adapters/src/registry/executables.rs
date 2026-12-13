@@ -56,6 +56,31 @@ pub(super) struct Checked {
 }
 
 impl Registry {
+    /// Qualifies the canonical system relay against one configured entry and
+    /// the digest warmed for the exact file identity at the launch path.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn qualify_system_relay(&self, path: &Path) -> Result<(), &'static str> {
+        let mut matches = self
+            .config
+            .relays
+            .iter()
+            .filter(|relay| relay.path.canonicalize().ok().as_deref() == Some(path));
+        let relay = matches.next().ok_or("current relay is not configured")?;
+        let mismatch = "current relay does not match its unique configured build";
+        if matches.next().is_some() {
+            return Err(mismatch);
+        }
+        let metadata = std::fs::metadata(path).map_err(|_| mismatch)?;
+        // The cache uses the configured spelling, but must describe the file
+        // the worker selected to launch even when that spelling is a symlink.
+        let key = key_of(&relay.path, &metadata);
+        if self.digests.get(&key) == Some(&relay.sha256) {
+            Ok(())
+        } else {
+            Err(mismatch)
+        }
+    }
+
     /// Every distinct configured relay and backend audience executable path,
     /// sorted. The only set the digest cache ever covers.
     pub(super) fn configured_paths(&self) -> Vec<PathBuf> {

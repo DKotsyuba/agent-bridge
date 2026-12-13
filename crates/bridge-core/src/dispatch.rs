@@ -493,8 +493,10 @@ impl AttemptRecord {
 /// positive evidence only, holds are non-terminal with a recheck deadline,
 /// refusal is permanent before acceptance, known-unsent needs positive proof
 /// that nothing was written, and unknown means a possible hand-off whose
-/// effect cannot be established.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// effect cannot be established. The system service uses this representation
+/// in private worker IPC. Storage still checks the attempt fence and state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Outcome {
     /// Native queue/inbox accepted; `evidence` names the positive fact.
     NativeAccepted {

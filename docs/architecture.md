@@ -102,7 +102,7 @@ changed identity-content conflicts. Acceptance order is monotonic.
   indistinguishable from stale input and stays superseded; the supported declared
   signals are a new stream id or an audited transfer to a different publisher
   identity.
-- **Schema.** The database is versioned (current: 10). The additive 5-to-6 migration
+- **Schema.** The database is versioned (current: 11). The additive 5-to-6 migration
   preserves accepted bytes, hashes, identifiers and uncertain attempt history.
   Version 10 adds urgency, defaulting existing rows to normal without rehashing.
   Versions 2, 3 and 4 migrate forward in one transaction without touching accepted

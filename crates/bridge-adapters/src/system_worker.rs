@@ -313,7 +313,7 @@ impl DeliverySink for RemoteDelivery {
                 source_uid,
                 ticket: delivery.ticket,
                 fence: delivery.fence.clone(),
-                outcome: outcome.into(),
+                outcome,
             })
             .map_err(|_| {
                 self.link.close();
@@ -738,7 +738,7 @@ impl Worker {
                 now_ms,
             } => response(
                 self.running
-                    .with_storage(|storage| storage.record_outcome(&fence, outcome.into(), now_ms)),
+                    .with_storage(|storage| storage.record_outcome(&fence, outcome, now_ms)),
             ),
             Request::RecordEvidence {
                 publisher,
@@ -782,7 +782,7 @@ impl Worker {
                 binding,
                 mut attempt,
             } => Response::Outcome {
-                outcome: self.send(source_uid, ticket, binding, &mut attempt).into(),
+                outcome: self.send(source_uid, ticket, binding, &mut attempt),
             },
             _ => Response::Failed {},
         }
@@ -990,18 +990,6 @@ pub(crate) fn run(
         .join(".agent-bridge/current/bin/bridge-root-relay")
         .canonicalize()
         .map_err(|_| "current relay unavailable")?;
-    let mut matches = config
-        .adapters
-        .registry
-        .relays
-        .iter()
-        .filter(|relay| relay.path.canonicalize().ok().as_ref() == Some(&relay_path));
-    let relay = matches.next().ok_or("current relay is not configured")?;
-    if matches.next().is_some()
-        || crate::registry::file_sha256(&relay_path).ok().as_deref() != Some(relay.sha256.as_str())
-    {
-        return Err("current relay does not match its unique configured build".into());
-    }
     let (policies, _) = config
         .adapters
         .registry
@@ -1017,9 +1005,10 @@ pub(crate) fn run(
             )
         })
         .collect();
-    let registry = Arc::new(Mutex::new(
-        Registry::new(config.adapters.registry, uid).map_err(|_| "registry unavailable")?,
-    ));
+    let registry =
+        Registry::new(config.adapters.registry, uid).map_err(|_| "registry unavailable")?;
+    registry.qualify_system_relay(&relay_path)?;
+    let registry = Arc::new(Mutex::new(registry));
     let (tx, rx) = mpsc::sync_channel(2 * MAX_HANDLERS);
     let link = Link::new(stream, generation, 0, tx).map_err(str::to_owned)?;
     let delivery: Arc<dyn DeliverySink> = Arc::new(RemoteDelivery {

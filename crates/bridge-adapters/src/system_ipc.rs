@@ -128,7 +128,7 @@ pub(crate) enum Request {
     /// Record one carrier outcome against its complete fence.
     RecordOutcome {
         fence: AttemptFence,
-        outcome: WireOutcome,
+        outcome: Outcome,
         now_ms: u64,
     },
     /// Record late evidence for an identified attempt member.
@@ -195,7 +195,7 @@ pub(crate) enum Response {
     /// A reserved attempt was released without hand-off.
     Released { reason: String },
     /// Native carrier's evidence tier.
-    Outcome { outcome: WireOutcome },
+    Outcome { outcome: Outcome },
 }
 
 /// Unsolicited observations; source UID is correlation data only.
@@ -220,14 +220,14 @@ pub(crate) enum Event {
         source_uid: u32,
         ticket: u64,
         fence: AttemptFence,
-        outcome: WireOutcome,
+        outcome: Outcome,
     },
     /// A delayed carrier outcome for the original fence.
     LateOutcome {
         source_uid: u32,
         ticket: u64,
         fence: AttemptFence,
-        outcome: WireOutcome,
+        outcome: Outcome,
     },
     /// Delayed evidence for an original attempt member.
     LateEvidence {
@@ -245,87 +245,6 @@ pub(crate) enum Event {
         ticket: u64,
         fence: AttemptFence,
     },
-}
-
-/// Serializable counterpart of the closed core outcome taxonomy.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum WireOutcome {
-    /// Native acceptance evidence.
-    NativeAccepted { evidence: String },
-    /// Exact hand-off was observed as conversation input.
-    ContextObserved { evidence: String },
-    /// A nonterminal hold and its recheck deadline.
-    NativeHeld { recheck_ms: u64 },
-    /// A completed write without receipt and its deadline.
-    WrittenNoReceipt {
-        evidence: String,
-        receipt_deadline_ms: u64,
-    },
-    /// A hook payload was fully handed off.
-    HookSubmitted { evidence: String },
-    /// Positive proof that nothing was sent.
-    KnownUnsent { evidence: String },
-    /// A temporary refusal with positive proof of no effect.
-    DeferredKnownUnsent { evidence: String },
-    /// A correlated resume was accepted; no message byte was written.
-    ResumeAcceptedNoMessage { evidence: String },
-    /// A possible hand-off with unknown effect.
-    OutcomeUnknown { reason: String },
-    /// Permanent refusal before acceptance.
-    PermanentRefusal { reason: String },
-}
-
-impl From<Outcome> for WireOutcome {
-    /// Preserves the exact evidence tier and its data.
-    fn from(value: Outcome) -> Self {
-        match value {
-            Outcome::NativeAccepted { evidence } => Self::NativeAccepted { evidence },
-            Outcome::ContextObserved { evidence } => Self::ContextObserved { evidence },
-            Outcome::NativeHeld { recheck_ms } => Self::NativeHeld { recheck_ms },
-            Outcome::WrittenNoReceipt {
-                evidence,
-                receipt_deadline_ms,
-            } => Self::WrittenNoReceipt {
-                evidence,
-                receipt_deadline_ms,
-            },
-            Outcome::HookSubmitted { evidence } => Self::HookSubmitted { evidence },
-            Outcome::KnownUnsent { evidence } => Self::KnownUnsent { evidence },
-            Outcome::DeferredKnownUnsent { evidence } => Self::DeferredKnownUnsent { evidence },
-            Outcome::ResumeAcceptedNoMessage { evidence } => {
-                Self::ResumeAcceptedNoMessage { evidence }
-            }
-            Outcome::OutcomeUnknown { reason } => Self::OutcomeUnknown { reason },
-            Outcome::PermanentRefusal { reason } => Self::PermanentRefusal { reason },
-        }
-    }
-}
-
-impl From<WireOutcome> for Outcome {
-    /// Restores the exact evidence tier; core validates its semantics on use.
-    fn from(value: WireOutcome) -> Self {
-        match value {
-            WireOutcome::NativeAccepted { evidence } => Self::NativeAccepted { evidence },
-            WireOutcome::ContextObserved { evidence } => Self::ContextObserved { evidence },
-            WireOutcome::NativeHeld { recheck_ms } => Self::NativeHeld { recheck_ms },
-            WireOutcome::WrittenNoReceipt {
-                evidence,
-                receipt_deadline_ms,
-            } => Self::WrittenNoReceipt {
-                evidence,
-                receipt_deadline_ms,
-            },
-            WireOutcome::HookSubmitted { evidence } => Self::HookSubmitted { evidence },
-            WireOutcome::KnownUnsent { evidence } => Self::KnownUnsent { evidence },
-            WireOutcome::DeferredKnownUnsent { evidence } => Self::DeferredKnownUnsent { evidence },
-            WireOutcome::ResumeAcceptedNoMessage { evidence } => {
-                Self::ResumeAcceptedNoMessage { evidence }
-            }
-            WireOutcome::OutcomeUnknown { reason } => Self::OutcomeUnknown { reason },
-            WireOutcome::PermanentRefusal { reason } => Self::PermanentRefusal { reason },
-        }
-    }
 }
 
 /// Reads one bounded complete JSON frame; EOF before a frame returns `None`.
@@ -430,17 +349,83 @@ pub(crate) fn write_frame_progress(
 mod tests {
     //! Synthetic socketpair framing tests; no native session is contacted.
 
-    /// The private wire preserves correlated resume acceptance as a distinct outcome.
+    /// Core outcomes retain all previous private IPC tags and field names.
     #[test]
-    fn resume_accepted_outcome_round_trips() {
-        let original = bridge_core::dispatch::Outcome::ResumeAcceptedNoMessage {
-            evidence: "correlated receipt".into(),
-        };
-        let wire = super::WireOutcome::from(original.clone());
-        let value = serde_json::to_value(wire).unwrap();
-        assert_eq!(value["kind"], "resume_accepted_no_message");
-        let decoded: super::WireOutcome = serde_json::from_value(value).unwrap();
-        assert_eq!(bridge_core::dispatch::Outcome::from(decoded), original);
+    fn outcomes_preserve_the_private_wire() {
+        use serde_json::json;
+
+        let cases = [
+            (
+                Outcome::NativeAccepted {
+                    evidence: "receipt".into(),
+                },
+                json!({"kind":"native_accepted","evidence":"receipt"}),
+            ),
+            (
+                Outcome::ContextObserved {
+                    evidence: "receipt".into(),
+                },
+                json!({"kind":"context_observed","evidence":"receipt"}),
+            ),
+            (
+                Outcome::NativeHeld { recheck_ms: 10 },
+                json!({"kind":"native_held","recheck_ms":10}),
+            ),
+            (
+                Outcome::WrittenNoReceipt {
+                    evidence: "flushed".into(),
+                    receipt_deadline_ms: 11,
+                },
+                json!({"kind":"written_no_receipt","evidence":"flushed","receipt_deadline_ms":11}),
+            ),
+            (
+                Outcome::HookSubmitted {
+                    evidence: "flushed".into(),
+                },
+                json!({"kind":"hook_submitted","evidence":"flushed"}),
+            ),
+            (
+                Outcome::KnownUnsent {
+                    evidence: "closed".into(),
+                },
+                json!({"kind":"known_unsent","evidence":"closed"}),
+            ),
+            (
+                Outcome::DeferredKnownUnsent {
+                    evidence: "busy".into(),
+                },
+                json!({"kind":"deferred_known_unsent","evidence":"busy"}),
+            ),
+            (
+                Outcome::ResumeAcceptedNoMessage {
+                    evidence: "receipt".into(),
+                },
+                json!({"kind":"resume_accepted_no_message","evidence":"receipt"}),
+            ),
+            (
+                Outcome::OutcomeUnknown {
+                    reason: "lost reply".into(),
+                },
+                json!({"kind":"outcome_unknown","reason":"lost reply"}),
+            ),
+            (
+                Outcome::PermanentRefusal {
+                    reason: "finished".into(),
+                },
+                json!({"kind":"permanent_refusal","reason":"finished"}),
+            ),
+        ];
+        for (outcome, fixture) in cases {
+            assert_eq!(serde_json::to_value(&outcome).unwrap(), fixture);
+            assert_eq!(serde_json::from_value::<Outcome>(fixture).unwrap(), outcome);
+        }
+        for invalid in [
+            json!({"kind":"known_unsent","evidence":"closed","extra":true}),
+            json!({"kind":"known_unsent"}),
+            json!({"kind":"new_outcome","evidence":"closed"}),
+        ] {
+            assert!(serde_json::from_value::<Outcome>(invalid).is_err());
+        }
     }
 
     use super::*;

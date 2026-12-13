@@ -5920,6 +5920,47 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// System startup requires one configured spelling of the selected relay
+    /// and matching warmed evidence for the current launch file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_relay_uses_warmed_digest_for_the_selected_file() {
+        let dir = scratch("relay");
+        let relay = dir.join("relay");
+        let alias = dir.join("alias");
+        std::fs::write(&relay, b"approved relay").unwrap();
+        std::os::unix::fs::symlink(&relay, &alias).unwrap();
+        let digest = file_sha256(&relay).unwrap();
+        let relay = relay.canonicalize().unwrap();
+
+        let registry = registry_with(&[(&alias, &digest)]);
+        assert!(registry.qualify_system_relay(&relay).is_ok());
+        assert!(registry_with(&[]).qualify_system_relay(&relay).is_err());
+        assert!(
+            registry_with(&[(&alias, &digest), (&relay, &digest)])
+                .qualify_system_relay(&relay)
+                .is_err()
+        );
+        assert!(
+            registry_with(&[(&alias, &digest.to_ascii_uppercase())])
+                .qualify_system_relay(&relay)
+                .is_err()
+        );
+
+        let replacement = dir.join("replacement");
+        std::fs::write(&replacement, b"a different build").unwrap();
+        std::fs::rename(&replacement, &relay).unwrap();
+        assert!(registry.qualify_system_relay(&relay).is_err());
+        assert!(
+            registry_with(&[(&alias, &digest)])
+                .qualify_system_relay(&relay)
+                .is_err()
+        );
+        std::fs::remove_file(&relay).unwrap();
+        assert!(registry.qualify_system_relay(&relay).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Serving never hashes: a file without a startup digest is unqualified even
     /// when its contents match the configured digest, and a file replaced
     /// after startup (by rename or in place, with the same size and within
