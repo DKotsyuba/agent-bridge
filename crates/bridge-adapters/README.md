@@ -482,7 +482,7 @@ authentication; probes never extract, copy or write credentials.
 - A model-less `-32603 "no rollout found"` from the Codex queue helper is classified unknown,
   not no-acceptance (a thread needs a persisted rollout). Linux has no legacy confinement
   launcher; its Codex candidate uses only a genuine native owner. See the
-  [Linux integration handoff](../../docs/linux-agent-ide.md) for the remaining real-host receipts.
+  [Linux native-owner integration](../../docs/linux-native-owner.md) for the remaining real-host receipts.
 
 ## Recipient recovery after daemon restart
 

@@ -48,7 +48,7 @@ fn attempt_binding_json_feature_unification() {
         .expect("offline cargo feature tree starts");
     assert!(output.status.success(), "offline feature inspection failed");
     let tree = String::from_utf8(output.stdout).expect("feature tree is UTF-8");
-    assert!(tree.contains("serde_json v1.0.154\n"));
+    assert!(tree.contains("serde_json v1.0.157\n"));
     assert!(tree.contains("serde_json feature \"float_roundtrip\""));
     assert!(!tree.contains("serde_json feature \"arbitrary_precision\""));
 }

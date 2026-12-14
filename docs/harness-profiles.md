@@ -1,8 +1,11 @@
 # Harness profiles
 
-Status: owner-agreed direction (2026-10-24). Stages 1 and 2 below are
-implemented; each stage keeps the existing trust model and the behavior of the
-already supported harnesses unchanged.
+Open canonical harness identifiers, profile-driven `[[adapters.harnesses]]`
+configuration, `hook-token` caller proof, and profile diagnostics are
+implemented in current `main` source without changing the trust model or the
+behavior of built-in harnesses. Generic connector delivery beyond the
+direct-parent native owner route and ZCode idle-session delivery remain
+unimplemented and unqualified.
 
 ## Goal
 
@@ -25,9 +28,9 @@ dispatch fences. A wrong profile can only make Bridge refuse.
 |---|---|---|
 | Identity | which process is the harness and which store it owns | executable markers; store from an environment variable or a home-relative default |
 | Lifecycle | session start, activity, idle, input waits, end; root or child | Claude-compatible hook JSON through `bridge-hook`; or a connector that emits the same JSON (OpenCode) |
-| Caller proof | the MCP call that reached Bridge is the one a protected hook observed | host `_meta` call id (Claude, Codex); connector-stamped context (OpenCode); one-time hook token (new) |
+| Caller proof | the MCP call that reached Bridge is the one a protected hook observed | host `_meta` call id (Claude, Codex); connector-stamped context (OpenCode); one-time hook token |
 | Inject | context at a natural hook point of an active session | Claude-compatible `hookSpecificOutput.additionalContext` |
-| Message | delivery into an idle session | native owner route; built-in carriers of the built-in harnesses; connector delivery (later stage) |
+| Message | delivery into an idle session | native owner route; built-in carriers of the built-in harnesses |
 
 The Claude Code hook format has become the de facto standard: Codex hooks and
 ZCode hooks emit the same `hook_event_name` / `session_id` / `tool_use_id`
@@ -88,7 +91,7 @@ and the owner route keep working.
 
 - `claude-meta`, `codex-meta`, `opencode-meta`: the existing `_meta` contracts,
   unchanged.
-- `hook-token` (new): when the protected `PreToolUse` hook of a Bridge root tool
+- `hook-token`: when the protected `PreToolUse` hook of a Bridge root tool
   call is admitted, the daemon issues a single-use, unguessable token bound to
   that call record and returns it in the hook reply as
   `hookSpecificOutput.updatedInput` (the original input plus
@@ -163,16 +166,20 @@ The ZCode processes that spawn hooks and MCP servers run from
 identifier `zcode`) matches them. ZCode's MCP `_meta` carries a session id but no
 call id, which is why its default proof is the hook token.
 
-## Stages
+## Implemented scope
 
-1. Open identifier and profile-driven registry; the three built-in harnesses
-   become built-in profiles with unchanged behavior. All existing tests pass.
-2. `hook-token` caller proof and profile diagnostics.
-3. ZCode connected by a profile only; live acceptance of `bridge_me`,
-   `bridge_send` and `bridge_status` from a ZCode session.
-4. Generic connector delivery protocol (generalized native owner route) and the
-   ZCode idle-session delivery mechanism.
+- An open canonical harness identifier and a profile-driven registry; the three
+  built-in harnesses are built-in profiles with unchanged behavior.
+- `hook-token` caller proof and profile diagnostics in `bridge doctor`.
+- A harness can be connected by a profile alone (see the ZCode example above);
+  what was observed is recorded in the [qualification matrix](qualification.md).
 
-Out of scope here: other repositories that parse native addresses with their own
-closed harness lists (Agent Run, Agent Pool) need their protocol dependency
-updated before they can address a new harness's sessions.
+Not implemented: a generic connector delivery protocol beyond the existing
+direct-parent native owner route, so a profile-only harness without a native
+owner has no `message` carrier for idle sessions (`inject` and subagent
+attestation on ZCode are also unqualified).
+
+Out of scope here: external repositories that parse native addresses with their
+own closed harness lists (such as older Agent Run or Agent Pool builds) must
+update their `bridge-protocol` dependency before addressing a new profile-only
+harness.

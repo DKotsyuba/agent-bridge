@@ -1,54 +1,69 @@
 # Agent guide
 
-Orientation for AI coding agents and new contributors working in this
-repository. [AGENTS.md](AGENTS.md) is the short form; [README.md](README.md) is
-the user-facing entry point and [CONTRIBUTING.md](CONTRIBUTING.md) the human
-process.
+Extended orientation for AI coding agents and new contributors working in Agent
+Bridge. Use [AGENTS.md](AGENTS.md) for the compact operational map,
+[README.md](README.md) for the user overview, [docs/index.md](docs/index.md) for
+the full documentation index, and [CONTRIBUTING.md](CONTRIBUTING.md) for the
+contribution and release process.
 
 ## What this is
 
-Agent Bridge is a local durable message service for Codex, Claude Code and managed OpenCode
-sessions: producers publish events to an exact native address, Bridge keeps them
-in SQLite custody and delivers them through native hooks or queues, and every
-uncertain outcome is retained for a manual decision. Source version 0.10.2,
-producer API v1, storage schema 10. macOS Apple silicon is the supported release
-platform; Linux x86_64/ARM64 are source and local-install candidates with separate
-native qualification requirements.
+Agent Bridge is a local durable message service for Codex, Claude Code, managed
+OpenCode, and configured harness-profile sessions: producers publish events to
+an exact native address, Bridge keeps them in SQLite custody and delivers them
+through native hooks, queues, live App Server, or direct-parent owners, and
+every uncertain outcome is retained for an audited operator decision.
+
+Current `main` source carries Cargo version `0.10.3`, producer API v1 (wire
+revision 4, core/native revision 3), and storage schema 11
+(`crates/bridge-core/src/schema.rs`). Published `v0.10.3` release archives
+differ from `main`; do not imply unreleased changes on `main` are present in
+published `v0.10.3`. macOS Apple silicon is the supported release platform;
+Linux x86_64/ARM64 are source and local-bundle candidates with separate native
+qualification requirements.
 
 Before a schema upgrade, stop all daemon writers and take a consistent
 pre-upgrade backup. Rollback requires restoring that backup and reconciling
-subsequent custody and native effects. See [database upgrade and rollback](docs/architecture.md#database-upgrade-and-rollback).
+subsequent custody and native effects. See
+[database upgrade and rollback](docs/architecture.md#database-upgrade-and-rollback).
 
 ## Map
 
 | Area | Where | Notes |
 |---|---|---|
-| Custody, dispatch, recovery, service | `crates/bridge-core/src` | `types`, `schema`, `storage`, `dispatch`, `recovery`, `universal`, `service`, `wire`, `framing` |
-| v1 wire contract | `crates/bridge-protocol` | std + serde + sha2 only; fixtures in `tests/wire-v1.json` |
-| Producer SDK | `crates/bridge-sdk` | synchronous Unix-socket client; no core or native dependency |
-| Native adapters | `crates/bridge-adapters/src` | `registry`, `server`, `codex`, `claude`, `desktop`, hook binary, fixture harness |
-| OpenCode lifecycle plugin | `crates/bridge-adapters/plugins/opencode` | Pinned lifecycle plugin and protected MCP transport; managed owner MESSAGE route; no context injection |
-| Root MCP, operator CLI, install | `crates/bridge-interfaces/src` | `mcp`, `root`, `operator`, `notify`, `telegram`, `install`, `lifecycle`, `doctor` |
-| Packaging and repo checks | `xtask`, `install.sh` | `cargo xtask package`, `qualify`, `check-public` |
-| Contracts | `crates/*/docs` | wire v1, core v1, native ingress v1 |
+| Custody, dispatch, recovery, service | `crates/bridge-core/src` | `types`, `schema`, `storage`, `dispatch`, `recovery`, `universal`, `owner_v2`, `service`, `wire`, `framing` |
+| Legacy socket client | `crates/bridge-client/src` | Typed legacy publisher and operator client (`BridgeClient`, `PublishRequest`) |
+| v1 wire contract | `crates/bridge-protocol` | `serde`, `serde_json`, `sha2` only; fixtures in `tests/wire-v1.json` |
+| Producer SDK | `crates/bridge-sdk` | Synchronous Unix-socket client (`bridge-protocol`, `serde`, `serde_json`, `socket2`, `tokio`); no core or native dependency |
+| Native adapters | `crates/bridge-adapters/src` | `registry`, `server`, `codex`, `codex_live`, `claude`, `desktop`, `owner`, `owner_only`, `system`, `bridge-hook`, `bridge-fixture` |
+| OpenCode lifecycle plugin | `crates/bridge-adapters/plugins/opencode` | Pinned lifecycle plugin and protected MCP transport (ABI 2); `message`-only via native owner; no context injection |
+| Root MCP, operator CLI, install | `crates/bridge-interfaces/src` | `mcp`, `root`, `operator`, `observe`, `notify`, `telegram`, `install`, `lifecycle`, `doctor` |
+| Packaging, repo checks, scripts | `xtask`, `install.sh`, `scripts/release-sdk.py` | `cargo xtask package`, `qualify`, `check-public`, `check-daemons`; standalone SDK archive builder |
+| Boundary contracts | `crates/*/docs` | [wire v1](crates/bridge-protocol/docs/wire-v1.md), [core v1](crates/bridge-core/docs/producer-core-v1.md), [native ingress v1](crates/bridge-adapters/docs/producer-native-v1.md), [attempt binding v1](crates/bridge-adapters/docs/attempt-binding-v1.md) |
+| User and operator docs | `docs/` | [index](docs/index.md), [getting started](docs/getting-started.md), [CLI and API](docs/cli-and-api.md), [configuration](docs/configuration.md), [architecture](docs/architecture.md), [Linux native-owner](docs/linux-native-owner.md), [qualification](docs/qualification.md) |
 
 ## Commands
 
+Use Rust `1.98.1` (`rust-toolchain.toml`), fetch once with
+`cargo +1.98.1 fetch --locked`, and run subsequent Cargo commands `--offline`.
+Run the full gate suite listed in [AGENTS.md](AGENTS.md) and
+[CONTRIBUTING.md](CONTRIBUTING.md#build-and-check) (`fmt`, strict `clippy`,
+`cargo nextest run --offline --workspace --no-fail-fast`,
+`cargo test --offline --workspace --doc --no-fail-fast`, strict private
+`cargo doc`, `cargo xtask check-public`, and `cargo xtask check-daemons`).
+
+Because each crate sets `autotests = false` and compiles all integration tests
+into one `tests/it/main.rs` binary, filter narrow runs by test name rather than
+`--test <file>`:
+
 ```sh
-cargo +1.98.1 fetch --locked
-cargo +1.98.1 fmt --all --check
-cargo +1.98.1 clippy --offline --workspace --all-targets -- -D warnings
-BRIDGE_TEST_NODE="$(command -v node)" cargo +1.98.1 test --offline --workspace   # + short owned TMPDIR, see below
-RUSTDOCFLAGS="-D warnings" cargo +1.98.1 doc --offline --workspace --no-deps --document-private-items
-cargo +1.98.1 xtask check-public
-cargo +1.98.1 xtask check-daemons   # after the tests: fails if a test daemon survived
+cargo +1.98.1 nextest run --offline -p bridge-core -E 'test(dispatch::)'
 ```
 
-Run the narrowest test for what you changed first (`cargo test -p bridge-core
---test dispatch`, for example), then the affected crate, then the gates above.
-For the full suite, `BRIDGE_TEST_NODE` must resolve to a trusted, non-group-writable
-executable whose basename is `node`: the previous-build Desktop frontend test
-checks the actual kernel-reported executable name.
+Keep `TMPDIR`, `TMP`, and `TEMP` on a short owned disk path (never `/dev/shm`
+tmpfs; <=62 bytes on Linux), and set `BRIDGE_TEST_NODE` to a trusted,
+non-group-writable executable whose kernel basename is `node` for the full
+suite.
 
 ## Invariants not to break
 
@@ -62,27 +77,34 @@ checks the actual kernel-reported executable name.
 - **No authority from labels.** Addresses, PIDs, working directories, names and
   model-written fields are never proof of identity; native proof comes from the
   protected hook, kernel peer credentials, a marked harness process and its
-  executable state. Executable digests are checked only for Bridge's own relay,
-  and audience builds.
+  executable state. Executable digests are checked for Bridge's own relay,
+  audience, and configured Linux managed-peer builds (Run reader, managed
+  frontend, and owner v2 Run server).
 - **Secrets stay out.** No token, credential, payload or parser text that can
   quote one appears in logs, errors, `Debug` output or documentation.
 - **Bridge never answers a permission request** for a recipient.
 - **Migrations preserve** accepted bytes, hashes, identifiers and uncertain
-  attempt history; unknown or newer databases are refused before any Bridge schema or journal-mode change.
+  attempt history; unknown, foreign or newer databases are refused before any
+  Bridge schema or journal-mode change.
 
 ## Rules for changes
 
 - Document every declaration (public, private and tests) with a Rustdoc comment
   that states its contract, and keep it current in the same change.
-- No new dependencies; the lockfile is the supported set. `unsafe` is forbidden.
+- Keep dependencies at the locked set (see [AGENTS.md](AGENTS.md) for the
+  owner-approved Linux-only `listenfd` and `tungstenite` bounds). `unsafe` is
+  forbidden and `dbg!` is denied workspace-wide.
 - Tests use isolated synthetic state only: temporary databases and sockets,
   scripted carriers, fixture processes. Never touch a real session store,
-  hooks, models or the network. Native probes under
-  `crates/bridge-adapters/qualification` are manual, paid and out of CI.
+  hooks, models or the network. Add every new `tests/*.rs` file as a module in
+  that crate's `tests/it/main.rs`, and spawn `bridge-native-daemon` only via
+  `common::spawn_native_daemon`. Native probes under
+  `crates/bridge-adapters/qualification/` are manual, paid and out of CI.
 - Do not weaken a refusal or widen a trust boundary to make a test pass. When
-  a boundary changes, update its document in `crates/*/docs` and its tests.
-- Keep documentation public and self-contained: relative links, no personal
-  paths, session identifiers, logs or tracker references. `cargo xtask
-  check-public` enforces this.
+  a boundary changes, update its document in `crates/*/docs/` and its tests.
+- Keep documentation English-only, public and self-contained: inline relative
+  links reachable from [README.md](README.md), no personal paths, session
+  identifiers, logs or tracker references (`cargo xtask check-public` enforces
+  this).
 - Do not claim support or qualification you did not observe; see the
   [qualification matrix](docs/qualification.md) for the current honest scope.

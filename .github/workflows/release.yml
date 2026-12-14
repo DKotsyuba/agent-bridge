@@ -32,7 +32,12 @@ jobs:
           run_id="$(jq -r --arg commit "$action_commit" '[.workflow_runs[] | select(.head_sha == $commit and .event == "push" and .status == "completed" and .conclusion == "success")][0].id // empty' "$RUNNER_TEMP/attest-runs.json")"
           test -n "$run_id"
           gh api "repos/actions/attest/actions/runs/$run_id/jobs?per_page=100" > "$RUNNER_TEMP/attest-jobs.json"
-          jq -e '[.jobs[] | select(.name == "Check dist/" and .conclusion == "success") | .steps[] | select(.name == "Compare Directories" and .conclusion == "success")] | length > 0' "$RUNNER_TEMP/attest-jobs.json" > /dev/null
+          # GitHub drops step details of old runs; then the successful "Check dist/" job is the remaining evidence.
+          jq -e '[.jobs[] | select(.name == "Check dist/" and .conclusion == "success")] as $jobs
+            | ($jobs | length > 0)
+              and ([$jobs[] | .steps[]?] as $steps
+                | ($steps | length == 0) or ([$steps[] | select(.name == "Compare Directories" and .conclusion == "success")] | length > 0))' \
+            "$RUNNER_TEMP/attest-jobs.json" > /dev/null
       - name: Check version, exact commit and successful CI
         env:
           GH_TOKEN: ${{ github.token }}
