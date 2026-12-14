@@ -16,6 +16,19 @@ On first managed enable, Bridge atomically initializes a private, store-bound fr
 
 `Incarnation = {host_id:string,boot_id:UUID,pid_namespace_inode:u64,uid:u32,pid:u32,start_ticks:u64}`; numeric identity values except UID are positive. Namespace must equal Bridge's own PID namespace. Managed hook selection, caller claims, currentness, binding recovery and owner lookup use this full kernel identity; historical rows without it cannot authorize managed work. Legacy second-resolution fields remain only for the unchanged legacy protocol. `Actor = {address:string,role:"root",native_id:string,epoch:u64}`. `Observation = {incarnation:Incarnation,launch_id:UUID,actor:Actor,native_call_id:string,tool_name:string,observed_at_ms:u64,expires_at_ms:u64}`. Launch is correlation, not a bearer credential. Observation is taken only at original hook, from direct exec environment between equal kernel identities. No process snapshots can repair missing initial evidence.
 
+Bridge's [launch observation](../src/os/attempt.rs) reads
+`AGENT_RUN_LAUNCH_ID` from the process environment. The authenticated
+[`run_actor_lookup_v1`](../src/registry/attempt.rs) joins that per-launch UUID
+and kernel incarnation to the original native root address for Run. Run owns
+the mapping from that launch to its lineage-root agent ID and display name.
+The hook's `agent_id` identifies a native child. Bridge message headers
+continue to derive their names from the sender harness and native session.
+
+Cross-service labels would require Run to supply one optional
+`run_sender_display_name` field, computed from the lineage-root ID and
+optional Run display name. The authenticated Run side would set it when
+confirming the exact native binding so Bridge could retain it for framing.
+
 `Validity` is `"current"` or `"historical"`; current requires this issuer epoch, unexpired original observation, same live full incarnation, same actor/binding/epoch and no abort. Restart changes issuer, making prior observations historical. Bridge preserves and returns the original captured context even when the hook precedes Run bind; Bridge does not read the Run store or use a bind callback. Run R2 owns the durable bind/currentness decision and returns `attempt_not_ready` until bind is durable, then may admit using that same still-fresh original observation. Freshness is determined by Bridge using Bridge's clock and returned validity; Run must not compare its own clock against Bridge timestamps. A historical or aborted receipt never authorizes a new admission.
 
 The response is the existing `Response` envelope with `result.op` matching the request operation; `result.value` is a tagged `Outcome`: `{"status":"ok","value":...}` or `{"status":"error","error":{"version":1,"store_id":UUID,"code":string,"recovery":string}}`. Authentication/frame errors before store access use the existing bounded outer `ApiError`; no detail contains inputs or secrets. A completed `Outcome::error` is a protocol-level result, not an instruction to repeat an uncertain operation. `recovery` is `same_key_lookup`, `fresh_invocation`, `operator`, or `none`.

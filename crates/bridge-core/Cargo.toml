@@ -10,6 +10,7 @@ publish = false
 autotests = false
 
 [dependencies]
+agent-mcp-names = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "e9363cfea62b7930267d64bd30245969fb9a88d7" } # tag names-v0.1.0
 bridge-protocol.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

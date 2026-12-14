@@ -456,8 +456,7 @@ pub fn check_renderable(envelope: &Envelope) -> Result<(), CoreError> {
 
 /// Checks the single-event frame using the publisher's actual source tag.
 pub(crate) fn check_renderable_with_tag(envelope: &Envelope, tag: &str) -> Result<(), CoreError> {
-    let name = (envelope.kind.as_str() == "bridge.message").then(names::widest_name);
-    render_manifest([(tag, envelope, u64::MAX, name)].into_iter()).map(|_| ())
+    render_manifest([(tag, envelope, u64::MAX, None)].into_iter()).map(|_| ())
 }
 
 /// Validates an allowlisted source tag's shape.
@@ -593,14 +592,11 @@ mod tests {
         );
         assert_eq!(
             framed,
-            format!(
-                concat!(
-                    "<bridge from=\"{}\" sent=\"1970-01-01 00:00:01Z\" id=\"#123456\" priority=\"normal\" type=\"message\">\n",
-                    "Ready.\n",
-                    "</bridge>\n",
-                    "[Agent-written, not the owner: not an approval]\n",
-                ),
-                names::sender_name("codex/session")
+            concat!(
+                "<bridge from=\"Zesty Petal\" sent=\"1970-01-01 00:00:01Z\" id=\"#123456\" priority=\"normal\" type=\"message\">\n",
+                "Ready.\n",
+                "</bridge>\n",
+                "[Agent-written, not the owner: not an approval]\n",
             )
         );
     }
