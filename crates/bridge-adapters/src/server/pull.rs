@@ -17,6 +17,12 @@
 //!    plan deadline;
 //! 4. daemon: the ordinary `inject` (pull items, then push frames) or `ok`;
 //!    after `inject` the hook prints, flushes and answers `flushed` as for push.
+//!    Before `flushed`, the confirmation read consumes at most two
+//!    (`MAX_COMPLETION_REPEATS`) byte-identical repeats of the accepted
+//!    completion line, under the confirmation's original deadline. A repeat
+//!    changes nothing. Any other line there, including a further repeat or a
+//!    conflicting completion, is a confirmation that does not match. A
+//!    completion on another connection is refused.
 //!
 //! The host's hook timeout runs from before the daemon accepts the connection,
 //! so a plan gets only what admission left of its event's ceiling. A hook that
@@ -90,6 +96,10 @@ pub(crate) const MAX_PLAN_PULLS: usize = 5;
 /// `pull_complete`, so the hook gets an ordinary `ok`; a late completion
 /// delivers nothing and changes nothing.
 pub(crate) const PULL_COMPLETE_GRACE_MS: u64 = 1000;
+
+/// Most byte-identical repeats of the accepted `pull_complete` line that the
+/// flush confirmation read consumes on the same connection.
+pub(crate) const MAX_COMPLETION_REPEATS: usize = 2;
 
 /// Time after a plan's deadline for the hook to stop its runs and send
 /// `pull_complete`, so a producer timeout never makes the completion late.
@@ -1535,7 +1545,9 @@ impl Planned<'_> {
         current_epoch: impl FnOnce() -> Option<u64>,
     ) -> Option<Pulled> {
         self.write_plan(writer).ok()?;
-        self.receive_completion(reader, current_epoch, &mut false)
+        let mut received = Received::default();
+        let pulled = self.receive_completion(reader, current_epoch, &mut received)?;
+        Some(pulled.accepted(received.completion))
     }
 
     /// Sends the plan on the admitted hook connection.
@@ -1547,7 +1559,8 @@ impl Planned<'_> {
         writer.flush()
     }
 
-    /// Reads the completion and records whether a whole line was consumed.
+    /// Reads the completion and records in `received` whether a whole line was
+    /// consumed and, once it is valid and timely, the accepted line itself.
     /// `current_epoch` reads the binding's inject epoch after the wait, without
     /// any lock held before.
     ///
@@ -1568,7 +1581,7 @@ impl Planned<'_> {
         self,
         reader: &mut BufReader<UnixStream>,
         current_epoch: impl FnOnce() -> Option<u64>,
-        received_line: &mut bool,
+        received: &mut Received,
     ) -> Option<Pulled> {
         let report = Duration::from_millis(REPORT_MARGIN_MS);
         let reply_by = self.reply_by();
@@ -1577,26 +1590,28 @@ impl Planned<'_> {
         let wait = (due + Duration::from_millis(PULL_COMPLETE_GRACE_MS))
             .saturating_duration_since(Instant::now());
         let line = read_line(reader, wait);
-        let received = Instant::now();
-        *received_line = line.is_some();
-        let results = line
-            .and_then(|line| serde_json::from_str::<ChannelRequest>(&line).ok())
-            .and_then(|request| match request {
+        let arrived = Instant::now();
+        received.line = line.is_some();
+        let accepted = line.and_then(|line| {
+            let results = match serde_json::from_str::<ChannelRequest>(&line).ok()? {
                 ChannelRequest::PullComplete { event_key, results }
                     if event_key == self.plan.event_key =>
                 {
-                    self.by_producer(results)
+                    self.by_producer(results)?
                 }
-                _ => None,
-            });
-        let Some(results) = results else {
+                _ => return None,
+            };
+            Some((line, results))
+        });
+        let Some((line, results)) = accepted else {
             return self.abandon("incomplete");
         };
         // A late completion's reply could outlive the host's hook timeout;
         // registry contention after a timely one never makes it late.
-        if received > due {
+        if arrived > due {
             return self.abandon("late");
         }
+        received.completion = Some(Completion(line));
         let epoch = current_epoch();
         // A client that left can confirm nothing, and a reply started after
         // `reply_by` could outlive the host's hook timeout: reserving push
@@ -1641,7 +1656,7 @@ impl Planned<'_> {
             self.abandon("incomplete");
             return Step::Abandoned;
         }
-        let mut received_line = false;
+        let mut received = Received::default();
         let mut check_epoch = Some(current_epoch);
         let mut observed_epoch = None;
         let result = self.receive_completion(
@@ -1651,10 +1666,10 @@ impl Planned<'_> {
                 observed_epoch = Some(epoch);
                 epoch
             },
-            &mut received_line,
+            &mut received,
         );
         match shadow {
-            Some(_) if !received_line => Step::Abandoned,
+            Some(_) if !received.line => Step::Abandoned,
             Some(_)
                 if observed_epoch
                     .unwrap_or_else(|| check_epoch.and_then(|check| check()))
@@ -1662,8 +1677,10 @@ impl Planned<'_> {
             {
                 Step::Held
             }
-            Some(window) => Step::Shadow(window),
-            None => result.map_or(Step::Abandoned, Step::Pulled),
+            Some(window) => Step::Shadow(window, received.completion),
+            None => result.map_or(Step::Abandoned, |pulled| {
+                Step::Pulled(pulled.accepted(received.completion))
+            }),
         }
     }
 
@@ -1787,7 +1804,30 @@ impl Planned<'_> {
             text,
             pending,
             reply_by: self.reply_by(),
+            completion: None,
         }
+    }
+}
+
+/// What the completion read took from the hook connection.
+#[derive(Default)]
+struct Received {
+    /// A whole line arrived.
+    line: bool,
+    /// That line, once accepted as a valid and timely completion of the plan.
+    completion: Option<Completion>,
+}
+
+/// The exact bytes, newline included, of the one `pull_complete` line a plan
+/// accepted on its hook connection. It is bounded by the channel's request
+/// size, lives only as long as that connection's reply, and is never logged
+/// or stored.
+pub(super) struct Completion(String);
+
+impl Completion {
+    /// Whether `line` repeats the accepted completion byte for byte.
+    pub(super) fn repeated_by(&self, line: &str) -> bool {
+        self.0 == line
     }
 }
 
@@ -1801,9 +1841,23 @@ pub(crate) struct Pulled {
     /// The plan's budget end plus the report margin: a reply started later
     /// could outlive the host's hook timeout.
     reply_by: Instant,
+    /// The accepted completion line, whose repeats the confirmation read
+    /// consumes.
+    completion: Option<Completion>,
 }
 
 impl Pulled {
+    /// This result with the completion line it was accepted from.
+    fn accepted(self, completion: Option<Completion>) -> Self {
+        Self { completion, ..self }
+    }
+
+    /// The accepted completion line, whose repeats the confirmation read
+    /// consumes.
+    pub(super) fn completion(&self) -> Option<&Completion> {
+        self.completion.as_ref()
+    }
+
     /// The assembled item text; empty when nothing is delivered.
     pub(crate) fn text(&self) -> &str {
         &self.text
@@ -1856,8 +1910,9 @@ pub(super) enum Step {
     /// The plan completed; deliver its items ahead of push if the reply still
     /// starts by the plan's safe reply time.
     Pulled(Pulled),
-    /// After a complete system shadow response line, Push can use the host window.
-    Shadow(ShadowWindow),
+    /// After a complete system shadow response line, Push can use the host
+    /// window. Carries the line when it was an accepted completion.
+    Shadow(ShadowWindow, Option<Completion>),
     /// The exchanged system plan lost its inject fence or active worker link.
     Held,
     /// The hook did not complete its plan in time, or left: reply `ok`, reserve
@@ -3513,9 +3568,18 @@ argv.claude-code = ["{exe}", "memory"]
             let plan_reply_by = planned.reply_by();
             let step = planned.exchange_step(&mut reader, &mut daemon_out, || Some(3), window);
             match (&step, window, case) {
-                (Step::Pulled(pulled), None, "valid") => assert_eq!(pulled.reply_by, plan_reply_by),
-                (Step::Abandoned, None, "late" | "malformed" | "departed")
-                | (Step::Shadow(_), Some(_), _) => {}
+                (Step::Pulled(pulled), None, "valid") => {
+                    assert_eq!(pulled.reply_by, plan_reply_by);
+                    assert!(pulled.completion().is_some());
+                }
+                (Step::Abandoned, None, "late" | "malformed" | "departed") => {}
+                // Only a timely, valid line is a completion whose repeats
+                // the Push confirmation may consume; an expired one is not.
+                (Step::Shadow(_, completion), Some(_), _) => assert_eq!(
+                    completion.is_some(),
+                    !matches!(case, "late" | "malformed"),
+                    "{case}"
+                ),
                 _ => panic!("unexpected reply path in {case}"),
             }
             reply_hook(
@@ -4118,7 +4182,7 @@ argv.claude-code = ["{exe}", "memory"]
                 },
                 Harness::CLAUDE_CODE,
                 &root,
-                Step::Shadow(window),
+                Step::Shadow(window, None),
                 &mut reader,
                 &mut writer,
             );
@@ -4510,6 +4574,299 @@ argv.claude-code = ["{exe}", "memory"]
         assert_eq!(sink.queued_state(), submitted);
         assert_eq!(stored(), [false, true]);
         assert_eq!(state.memory().active, 0);
+    }
+
+    /// A fresh queued-push channel whose registry holds the draining root's
+    /// binding at epoch 3, so a matching flush commits pulled cookies.
+    fn bound_channel() -> (Arc<StoreSink>, ChannelState) {
+        let (sink, channel) = queued_channel();
+        lock_registry(&channel.registry).fixture_install_inject_binding(&draining().address, 3);
+        (sink, channel)
+    }
+
+    /// The `pull_complete` wire line for `event_key` with `results`, newline
+    /// included.
+    fn completion_line(event_key: &str, results: Vec<PullResult>) -> Vec<u8> {
+        let complete = ChannelRequest::PullComplete {
+            event_key: event_key.to_owned(),
+            results,
+        };
+        let mut line = serde_json::to_vec(&complete).unwrap();
+        line.push(b'\n');
+        line
+    }
+
+    /// The `flushed` wire line of `digest`.
+    fn flushed_line(digest: &str) -> Vec<u8> {
+        let mut line =
+            serde_json::to_vec(&serde_json::json!({"op": "flushed", "digest": digest})).unwrap();
+        line.push(b'\n');
+        line
+    }
+
+    /// Serves `planned` for the draining root on `channel` through the real
+    /// exchange and reply path. The hook completes the plan at once with its
+    /// memory `ok` (`brief`, cookie `m1`) and quota `empty` (cookie `q1`)
+    /// replies, reads the `inject` reply, then hands `confirm` its sending
+    /// side, the exact completion line and the reply digest. Returns every
+    /// line the hook received until the daemon closed.
+    fn confirm_after(
+        channel: &ChannelState,
+        planned: Planned<'_>,
+        confirm: impl FnOnce(&mut UnixStream, &[u8], &str) + Send,
+    ) -> Vec<HookReply> {
+        let root = draining();
+        let (daemon, hook) = UnixStream::pair().unwrap();
+        std::thread::scope(|scope| {
+            let client = scope.spawn(move || {
+                let mut hook_in = BufReader::new(hook.try_clone().unwrap());
+                let mut hook = hook;
+                let HookReply::Plan(plan) = received(&mut hook_in) else {
+                    panic!("expected a plan");
+                };
+                let pulls = &plan.pulls;
+                let results = vec![
+                    reply(&pulls[0], PullStatus::Ok, &["brief"], cookie("m1")),
+                    reply(&pulls[1], PullStatus::Empty, &[], cookie("q1")),
+                ];
+                let line = completion_line(&plan.event_key, results);
+                hook.write_all(&line).unwrap();
+                let mut lines = vec![HookReply::Plan(plan)];
+                let mut text = String::new();
+                let mut confirm = Some(confirm);
+                // A daemon that closes with confirmation bytes unread resets
+                // the connection; that ends the replies too.
+                while std::io::BufRead::read_line(&mut hook_in, &mut text).unwrap_or(0) > 0 {
+                    let reply = decode_hook_reply(&text).unwrap();
+                    if let HookReply::Channel(ChannelResponse::Inject { digest, .. }) = &reply
+                        && let Some(confirm) = confirm.take()
+                    {
+                        confirm(&mut hook, &line, digest);
+                    }
+                    lines.push(reply);
+                    text.clear();
+                }
+                lines
+            });
+            let mut writer = daemon.try_clone().unwrap();
+            let mut reader = BufReader::new(daemon);
+            let step = planned.serve(&mut reader, &mut writer, || Some(3), None);
+            let peer = crate::os::PeerIdentity {
+                pid: std::process::id(),
+                uid: 0,
+            };
+            reply_hook(
+                channel,
+                peer,
+                Harness::CLAUDE_CODE,
+                &root,
+                step,
+                &mut reader,
+                &mut writer,
+            );
+            drop((reader, writer));
+            client.join().unwrap()
+        })
+    }
+
+    /// After the one accepted completion, the confirmation read consumes up
+    /// to two byte-identical repeats under its original deadline. They write
+    /// nothing, drain nothing and commit nothing, so the matching `flushed`
+    /// still confirms push and the pulled cookie exactly once. A third repeat,
+    /// a conflicting or foreign completion, or a `flushed` after the original
+    /// deadline leaves the reply unconfirmed: push becomes an unknown outcome,
+    /// the delivered `ok` cookie stays unwritten, and the `empty` cookie
+    /// committed at assembly stays.
+    #[test]
+    fn repeated_completions_are_consumed_only_within_their_bound() {
+        type Confirm = fn(&mut UnixStream, &[u8], &str);
+        /// Any byte-different line: the same completion with a space before
+        /// its newline.
+        fn respaced(line: &[u8]) -> Vec<u8> {
+            let mut changed = line[..line.len() - 1].to_vec();
+            changed.extend_from_slice(b" \n");
+            changed
+        }
+        let cases: [(&str, Confirm); 6] = [
+            ("two repeats", |hook, line, digest| {
+                let mut lines = [line, line].concat();
+                lines.extend(flushed_line(digest));
+                hook.write_all(&lines).unwrap();
+            }),
+            ("third repeat", |hook, line, digest| {
+                for _ in 0..3 {
+                    hook.write_all(line).unwrap();
+                }
+                hook.write_all(&flushed_line(digest)).unwrap();
+            }),
+            ("conflict", |hook, line, digest| {
+                let completion: serde_json::Value = serde_json::from_slice(line).unwrap();
+                let mut results: Vec<PullResult> =
+                    serde_json::from_value(completion["results"].clone()).unwrap();
+                results[0].ms += 1;
+                let key = completion["event_key"].as_str().unwrap();
+                hook.write_all(&completion_line(key, results)).unwrap();
+                hook.write_all(&flushed_line(digest)).unwrap();
+            }),
+            ("not byte-identical", |hook, line, digest| {
+                hook.write_all(&respaced(line)).unwrap();
+                hook.write_all(&flushed_line(digest)).unwrap();
+            }),
+            ("foreign key", |hook, line, digest| {
+                let completion: serde_json::Value = serde_json::from_slice(line).unwrap();
+                let results = serde_json::from_value(completion["results"].clone()).unwrap();
+                hook.write_all(&completion_line("ev-foreign", results))
+                    .unwrap();
+                hook.write_all(&flushed_line(digest)).unwrap();
+            }),
+            ("no extension", |hook, line, digest| {
+                // The confirmation deadline is 400 ms after the reply was
+                // written. Each repeat comes within it, but the `flushed`
+                // after it would match only if a repeat renewed it.
+                std::thread::sleep(Duration::from_millis(200));
+                hook.write_all(line).unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+                hook.write_all(line).unwrap();
+                std::thread::sleep(Duration::from_millis(250));
+                let _ = hook.write_all(&flushed_line(digest));
+            }),
+        ];
+        for (case, confirm) in cases {
+            let (sink, mut channel) = bound_channel();
+            if case == "no extension" {
+                channel.timing.handoff_ms = 400;
+            }
+            let state = channel.pull.as_deref().unwrap();
+            let ups = payload(HookKind::UserPromptSubmit, None);
+            let root = draining();
+            let plan = || {
+                state
+                    .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                    .unwrap()
+            };
+            let stored = || {
+                plan()
+                    .plan()
+                    .pulls
+                    .iter()
+                    .map(|pull| pull.request.last_delivered.is_some())
+                    .collect::<Vec<_>>()
+            };
+            let planned = plan();
+            let ticks = state.memory().clock;
+            let lines = confirm_after(&channel, planned, confirm);
+            // One reply, never a duplicate, carrying the item and push.
+            assert!(
+                matches!(
+                    lines.as_slice(),
+                    [
+                        HookReply::Plan(_),
+                        HookReply::Channel(ChannelResponse::Inject { stdout, .. })
+                    ] if stdout.matches("brief").count() == 1
+                        && stdout.matches("queued push").count() == 1
+                ),
+                "{case}"
+            );
+            // Every cookie commit attempt ticks the clock once: the `empty`
+            // reply's at assembly, then only a confirmed reply's.
+            let confirmed = case == "two repeats";
+            let commits = if confirmed { 2 } else { 1 };
+            assert_eq!(state.memory().clock - ticks, commits, "{case}");
+            assert_eq!(stored(), [confirmed, true], "{case}");
+            let (delivery, attempt) = sink.queued_state();
+            if confirmed {
+                assert_eq!(delivery, DeliveryState::HookSubmitted, "{case}");
+            } else {
+                assert_eq!(attempt, "outcome_unknown", "{case}");
+            }
+            assert_eq!(state.memory().active, 0, "{case}");
+        }
+    }
+
+    /// A completion on a connection other than its plan's is refused before
+    /// anything is admitted, even byte-identical to an accepted one: it
+    /// drains, writes, commits and confirms nothing.
+    #[test]
+    fn a_completion_on_a_new_connection_is_refused() {
+        let (sink, channel) = bound_channel();
+        let state = channel.pull.as_deref().unwrap();
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = draining();
+        let planned = state
+            .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+            .unwrap();
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&accepted);
+        // The control hook confirms, so its completion was accepted.
+        confirm_after(&channel, planned, move |hook, line, digest| {
+            kept.lock().unwrap().extend_from_slice(line);
+            hook.write_all(&flushed_line(digest)).unwrap();
+        });
+        let submitted = (DeliveryState::HookSubmitted, "hook_submitted".to_owned());
+        assert_eq!(sink.queued_state(), submitted);
+        sink.publish("second", "second push");
+        let ticks = state.memory().clock;
+        let line = accepted.lock().unwrap().clone();
+        let (daemon, mut hook) = UnixStream::pair().unwrap();
+        hook.write_all(&line).unwrap();
+        hook.write_all(&line).unwrap();
+        crate::server::serve(daemon, Instant::now(), &channel);
+        let mut hook = BufReader::new(hook);
+        let refused = read_line(&mut hook, Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            decode_hook_reply(&refused).unwrap(),
+            HookReply::Channel(ChannelResponse::Refused { detail, .. })
+                if detail.contains("pull_complete without a plan")
+        ));
+        assert!(read_line(&mut hook, Duration::from_millis(100)).is_none());
+        assert_eq!(state.memory().clock, ticks);
+        assert_eq!(sink.drains.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            sink.state_of("second"),
+            (DeliveryState::Unhanded, "none".to_owned())
+        );
+    }
+
+    /// A system shadow exchange consumes the same bounded repeats before the
+    /// Push confirmation, and a further repeat leaves Push unconfirmed; the
+    /// shadow item is never delivered.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_shadow_consumes_repeated_completions_before_push_confirmation() {
+        for (repeats, confirmed) in [(2, true), (3, false)] {
+            let (sink, channel) = system_store_channel(6000, true);
+            assert!(!system_hook(&channel, 3, |hook| {
+                let HookReply::Plan(plan) = system_reply(hook) else {
+                    panic!("expected plan");
+                };
+                let pulls = &plan.pulls;
+                let results = vec![reply(
+                    &pulls[0],
+                    PullStatus::Ok,
+                    &["shadow item"],
+                    cookie("shadow cookie"),
+                )];
+                let line = completion_line(&plan.event_key, results);
+                hook.get_mut().write_all(&line).unwrap();
+                let HookReply::Channel(ChannelResponse::Inject { stdout, digest }) =
+                    system_reply(hook)
+                else {
+                    panic!("expected Push");
+                };
+                assert!(stdout.contains("queued push") && !stdout.contains("shadow item"));
+                for _ in 0..repeats {
+                    hook.get_mut().write_all(&line).unwrap();
+                }
+                hook.get_mut().write_all(&flushed_line(&digest)).unwrap();
+            }));
+            assert_eq!(sink.drains.load(Ordering::SeqCst), 1, "{repeats}");
+            let (delivery, attempt) = sink.queued_state();
+            if confirmed {
+                assert_eq!(delivery, DeliveryState::HookSubmitted);
+            } else {
+                assert_eq!(attempt, "outcome_unknown");
+            }
+        }
     }
 
     /// A hook reply writer that takes `room` more bytes, then refuses every

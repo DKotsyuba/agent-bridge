@@ -1450,10 +1450,10 @@ fn reply_hook(
     reader: &mut BufReader<UnixStream>,
     writer: &mut impl Write,
 ) {
-    let (pulled, shadow) = match step {
-        pull::Step::Plain => (None, None),
-        pull::Step::Pulled(pulled) => (Some(pulled), None),
-        pull::Step::Shadow(window) => (None, Some(window)),
+    let (pulled, shadow, shadow_completion) = match step {
+        pull::Step::Plain => (None, None, None),
+        pull::Step::Pulled(pulled) => (Some(pulled), None, None),
+        pull::Step::Shadow(window, completion) => (None, Some(window), completion),
         pull::Step::Held | pull::Step::Abandoned => {
             // This exchange cannot hand off queued Push.
             let _ = write_response(writer, &ChannelResponse::Ok);
@@ -1573,12 +1573,16 @@ fn reply_hook(
     // unknown outcome. A write that failed before the peer took a byte handed
     // nothing, so its frames stay queued and the pulled items go
     // unacknowledged.
+    let completion = pulled
+        .as_ref()
+        .and_then(pull::Pulled::completion)
+        .or(shadow_completion.as_ref());
     let confirmation = match sent {
-        Ok(()) => read_line(
+        Ok(()) => read_confirmation(
             reader,
             Duration::from_millis(state.timing.handoff_ms.min(30_000)),
-        )
-        .and_then(|line| serde_json::from_str::<ChannelRequest>(&line).ok()),
+            completion,
+        ),
         Err(0) => {
             let evidence = "hook took no byte of the reply";
             defer_unsent(state, frames, evidence, current_unix_millis());
@@ -1625,6 +1629,31 @@ fn reply_hook(
     // all their items.
     if confirmed && let Some(pulled) = pulled {
         pull::commit_flushed(state, admission, pulled);
+    }
+}
+
+/// Reads the hook's flush confirmation under one absolute `budget`. On a
+/// connection whose plan accepted `completion`, it first consumes up to
+/// [`pull::MAX_COMPLETION_REPEATS`] byte-identical repeats of that line; they
+/// never renew the budget, write nothing and change nothing. Any other line,
+/// including one further repeat or a conflicting completion, is decoded as
+/// the confirmation, which then cannot match.
+fn read_confirmation(
+    reader: &mut BufReader<UnixStream>,
+    budget: Duration,
+    completion: Option<&pull::Completion>,
+) -> Option<ChannelRequest> {
+    let deadline = Instant::now() + budget;
+    let mut repeats = 0;
+    loop {
+        let line = read_line(reader, deadline.checked_duration_since(Instant::now())?)?;
+        if repeats < pull::MAX_COMPLETION_REPEATS
+            && completion.is_some_and(|completion| completion.repeated_by(&line))
+        {
+            repeats += 1;
+            continue;
+        }
+        return serde_json::from_str(&line).ok();
     }
 }
 
