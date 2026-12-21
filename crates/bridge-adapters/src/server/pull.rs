@@ -4947,12 +4947,12 @@ argv.claude-code = ["{exe}", "memory"]
         let ups = payload(HookKind::UserPromptSubmit, None);
         let root = draining();
         let planned = state
-            .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+            .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
             .unwrap();
         let ticks = state.memory().clock;
         let stored = || {
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                 .unwrap()
                 .plan()
                 .pulls
@@ -5149,7 +5149,7 @@ argv.claude-code = ["{exe}", "memory"]
                 ..deliver()
             };
             let mut planned = state
-                .plan(harness, &root, &payload(root.kind, None), ask, 3)
+                .plan_now(harness, &root, &payload(root.kind, None), ask, 3)
                 .unwrap();
             let window = state.shadow_window(harness, root.kind, ask);
             if late {
