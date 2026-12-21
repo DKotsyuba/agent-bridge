@@ -115,11 +115,17 @@ pub(crate) enum Request {
         now_ms: u64,
         lease_ms: u64,
         handoff_ms: u64,
+        /// Hook reply bytes left to context outside custody; omitted when zero.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        reserved_wire_bytes: usize,
     },
     /// Ask the coordinator to select a source for a hook drain.
     HookDrain {
         binding: BindingFacts,
         tool_boundary: bool,
+        /// Hook reply bytes left to context outside custody; omitted when zero.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        reserved_wire_bytes: usize,
     },
     /// Read an attempt by its source-store sequence.
     ReadAttempt { attempt_seq: u64 },
@@ -149,6 +155,11 @@ pub(crate) enum Request {
         binding: BindingFacts,
         attempt: Box<AttemptRecord>,
     },
+}
+
+/// Keeps an unreserved drain request byte-identical to the earlier wire.
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 /// One invoking hook frame and the coordinator ticket owning its confirmation.
@@ -448,6 +459,76 @@ mod tests {
     use super::*;
     use std::net::Shutdown;
     use std::thread;
+
+    /// A zero reservation keeps both drain requests on the earlier wire; a
+    /// nonzero one round-trips, and an earlier frame decodes as zero.
+    #[test]
+    fn drain_reservation_is_omitted_when_zero() {
+        let binding = BindingFacts {
+            address: NativeAddress::new(
+                "host",
+                bridge_core::Harness::CLAUDE_CODE,
+                "store",
+                "session",
+            )
+            .unwrap(),
+            actor: "session".into(),
+            endpoint_epoch: 1,
+            lifecycle: Lifecycle::Active,
+            capabilities: Capabilities {
+                inject: true,
+                message: false,
+            },
+            proof_ref: "proof".into(),
+            multi_event_frames: true,
+            recipient_note_bytes: 0,
+        };
+        let requests = |reserved_wire_bytes| {
+            [
+                Request::HookDrain {
+                    binding: binding.clone(),
+                    tool_boundary: true,
+                    reserved_wire_bytes,
+                },
+                Request::DrainInject {
+                    binding: binding.clone(),
+                    tool_boundary: true,
+                    now_ms: 1,
+                    lease_ms: 2,
+                    handoff_ms: 3,
+                    reserved_wire_bytes,
+                },
+            ]
+        };
+        for request in requests(0) {
+            let mut value = serde_json::to_value(&request).unwrap();
+            assert!(value.get("reserved_wire_bytes").is_none());
+            value["reserved_wire_bytes"] = 0.into();
+            let decoded: Request = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                serde_json::to_value(decoded).unwrap(),
+                serde_json::to_value(&request).unwrap()
+            );
+        }
+        for request in requests(4096) {
+            let mut value = serde_json::to_value(&request).unwrap();
+            assert_eq!(value["reserved_wire_bytes"], 4096);
+            let decoded: Request = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+            value.as_object_mut().unwrap().remove("reserved_wire_bytes");
+            let earlier: Request = serde_json::from_value(value).unwrap();
+            assert!(matches!(
+                earlier,
+                Request::HookDrain {
+                    reserved_wire_bytes: 0,
+                    ..
+                } | Request::DrainInject {
+                    reserved_wire_bytes: 0,
+                    ..
+                }
+            ));
+        }
+    }
 
     /// Complete frames round-trip and unknown or incomplete frames fail closed.
     #[test]

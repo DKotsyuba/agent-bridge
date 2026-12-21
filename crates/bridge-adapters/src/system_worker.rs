@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use bridge_core::dispatch::{
     AttemptRecord, AttemptState, Attestation, DispatchCarrier, DispatchTiming, EffectiveMode,
-    InjectDrain, Invoked, Outcome, Selection,
+    InjectDrain, Invoked, MAX_HOOK_RESERVED_WIRE_BYTES, Outcome, Selection,
 };
 use bridge_core::recovery::EvidenceTier;
 use bridge_core::service::{self, current_unix_millis};
@@ -155,22 +155,30 @@ fn verified(binding: &BindingFacts) -> Result<Attestation, &'static str> {
 }
 
 /// Applies the source's inject decision to binding facts from the fixed parent.
+///
+/// A reservation above the hook reply bound fails before any selection; a
+/// frame that does not fit beside a valid one stays queued.
 pub(super) fn drain_inject(
     storage: &mut bridge_core::Storage,
     binding: &BindingFacts,
     now_ms: u64,
     timing: &DispatchTiming,
     tool_boundary: bool,
+    reserved_wire_bytes: usize,
 ) -> Response {
+    if reserved_wire_bytes > MAX_HOOK_RESERVED_WIRE_BYTES {
+        return Response::Failed {};
+    }
     let Ok(attestation) = verified(binding) else {
         return Response::Failed {};
     };
-    match storage.drain_system_inject(
+    match storage.drain_system_inject_reserving(
         &attestation,
         now_ms,
         timing,
         tool_boundary,
         binding.recipient_note_bytes,
+        reserved_wire_bytes,
     ) {
         Ok(InjectDrain::Frames(records)) => Response::InjectFrames { records },
         Ok(InjectDrain::Superseded) => Response::InjectSuperseded {},
@@ -261,36 +269,20 @@ struct RemoteDelivery {
     link: Link,
 }
 
-impl DeliverySink for RemoteDelivery {
-    /// Waits until the parent has installed the binding in the source stores.
-    fn observe_binding(&self, attestation: &Attestation, now_ms: u64) -> Result<(), String> {
-        match self.link.call(
-            Request::ApplyBinding {
-                binding: facts(attestation, self.recipient_note.as_ref()),
-                now_ms,
-            },
-            Duration::from_secs(5),
-        ) {
-            Ok(Response::Ok {}) => Ok(()),
-            _ => {
-                self.link.close();
-                Err("binding synchronization failed".into())
-            }
-        }
-    }
-
-    /// Requests invoking frames for this exact verified hook target.
-    fn drain_hook(
+impl RemoteDelivery {
+    /// Asks the coordinator for invoking frames of this exact verified target,
+    /// leaving `reserved_wire_bytes` of the hook reply outside custody.
+    fn drain(
         &self,
         attestation: &Attestation,
-        _now_ms: u64,
-        _timing: &DispatchTiming,
         tool_boundary: bool,
+        reserved_wire_bytes: usize,
     ) -> Result<HookSelection, String> {
         match self.link.call(
             Request::HookDrain {
                 binding: facts(attestation, self.recipient_note.as_ref()),
                 tool_boundary,
+                reserved_wire_bytes,
             },
             HOOK_DRAIN_TIMEOUT,
         ) {
@@ -327,6 +319,54 @@ impl DeliverySink for RemoteDelivery {
                 Err("hook selection failed".into())
             }
         }
+    }
+}
+
+impl DeliverySink for RemoteDelivery {
+    /// Waits until the parent has installed the binding in the source stores.
+    fn observe_binding(&self, attestation: &Attestation, now_ms: u64) -> Result<(), String> {
+        match self.link.call(
+            Request::ApplyBinding {
+                binding: facts(attestation, self.recipient_note.as_ref()),
+                now_ms,
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(Response::Ok {}) => Ok(()),
+            _ => {
+                self.link.close();
+                Err("binding synchronization failed".into())
+            }
+        }
+    }
+
+    /// Requests invoking frames for this exact verified hook target.
+    fn drain_hook(
+        &self,
+        attestation: &Attestation,
+        _now_ms: u64,
+        _timing: &DispatchTiming,
+        tool_boundary: bool,
+    ) -> Result<HookSelection, String> {
+        self.drain(attestation, tool_boundary, 0)
+    }
+
+    /// Requests only frames that fit beside the reserved pull bytes.
+    ///
+    /// A reservation above the hook reply bound leaves no room for any frame,
+    /// so nothing is requested and all custody stays queued.
+    fn drain_hook_reserving(
+        &self,
+        attestation: &Attestation,
+        _now_ms: u64,
+        _timing: &DispatchTiming,
+        tool_boundary: bool,
+        reserved_wire_bytes: usize,
+    ) -> Result<HookSelection, String> {
+        if reserved_wire_bytes > MAX_HOOK_RESERVED_WIRE_BYTES {
+            return Ok(HookSelection::Idle);
+        }
+        self.drain(attestation, tool_boundary, reserved_wire_bytes)
     }
 
     /// Emits the original source, ticket and complete fence; failure is fatal.
@@ -726,6 +766,7 @@ impl Worker {
                 now_ms,
                 lease_ms,
                 handoff_ms,
+                reserved_wire_bytes,
             } => self.running.with_storage(|storage| {
                 drain_inject(
                     storage,
@@ -736,6 +777,7 @@ impl Worker {
                         handoff_ms,
                     },
                     tool_boundary,
+                    reserved_wire_bytes,
                 )
             }),
             Request::MarkInvoking {
@@ -1503,6 +1545,85 @@ mod tests {
         let _ = fs::remove_file(socket);
         let _ = fs::remove_file(other_socket);
         assert!(matches!(result, Err("relay identity mismatch")));
+    }
+
+    /// The remote sink forwards zero or a bounded reservation in the existing
+    /// hook drain request with the note budget; one above the bound leaves
+    /// every frame queued without asking the coordinator.
+    #[test]
+    fn remote_drain_forwards_bounded_reservation() {
+        use bridge_core::dispatch::{Capabilities, Lifecycle};
+
+        let (local, parent) = UnixStream::pair().unwrap();
+        let (worker_tx, _worker_rx) = mpsc::sync_channel(2);
+        let (parent_tx, parent_rx) = mpsc::sync_channel(2);
+        let parent = Link::new(parent, 1, 2000, parent_tx).unwrap();
+        let note = RecipientNote::new("owner line").unwrap();
+        let sink = RemoteDelivery {
+            recipient_note: Some(note.clone()),
+            link: Link::new(local, 1, 0, worker_tx).unwrap(),
+        };
+        let attestation = Attestation::verified(
+            NativeAddress::new("host", Harness::CLAUDE_CODE, "store", "session").unwrap(),
+            "session",
+            1,
+            Lifecycle::Active,
+            Capabilities {
+                inject: true,
+                message: false,
+            },
+            "proof",
+        )
+        .unwrap();
+        let timing = DispatchTiming::default();
+        let near_limit = MAX_HOOK_RESERVED_WIRE_BYTES - 1;
+        for (reserving, expected) in [(None, 0), (Some(near_limit), near_limit)] {
+            std::thread::scope(|scope| {
+                let drain = scope.spawn(|| match reserving {
+                    None => sink.drain_hook(&attestation, 1, &timing, true),
+                    Some(reserved) => {
+                        sink.drain_hook_reserving(&attestation, 1, &timing, true, reserved)
+                    }
+                });
+                let Incoming::Request {
+                    peer_uid: 2000,
+                    request_id,
+                    request:
+                        Request::HookDrain {
+                            binding,
+                            tool_boundary: true,
+                            reserved_wire_bytes,
+                        },
+                } = parent_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+                else {
+                    panic!("expected one hook drain request");
+                };
+                assert_eq!(reserved_wire_bytes, expected);
+                assert_eq!(binding.recipient_note_bytes, note.framed_bytes());
+                assert_eq!(&binding.address, attestation.address());
+                parent
+                    .respond(
+                        request_id,
+                        Response::HookFrames {
+                            source_uid: 0,
+                            frames: Vec::new(),
+                        },
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    drain.join().unwrap(),
+                    Ok(HookSelection::Frames(frames)) if frames.is_empty()
+                ));
+            });
+        }
+        for invalid in [MAX_HOOK_RESERVED_WIRE_BYTES + 1, usize::MAX] {
+            assert!(matches!(
+                sink.drain_hook_reserving(&attestation, 1, &timing, true, invalid),
+                Ok(HookSelection::Idle)
+            ));
+        }
+        assert!(parent_rx.try_recv().is_err());
+        assert!(!sink.link.is_closed());
     }
 
     /// Plans may start only in ACTIVE while the coordinator link is live.

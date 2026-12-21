@@ -67,6 +67,11 @@ const MEMBER_REFERENCE_BYTES: usize = 512 * 1024;
 /// Allows for the hook JSON fields outside the twice-escaped manifest.
 const HOOK_CONTEXT_WIRE_BYTES: usize = 500 * 1024;
 
+/// Largest share of the bounded hook reply a system drain may leave to
+/// context assembled outside custody. At this bound no frame fits; above it
+/// the reservation is invalid.
+pub const MAX_HOOK_RESERVED_WIRE_BYTES: usize = HOOK_CONTEXT_WIRE_BYTES;
+
 /// Allows for coordinator envelopes, correlation tickets and transport framing.
 const HOOK_RECORD_WIRE_BYTES: usize = 900 * 1024;
 
@@ -2061,7 +2066,38 @@ impl Storage {
         tool_boundary: bool,
         note_bytes: usize,
     ) -> Result<InjectDrain, CoreError> {
+        self.drain_system_inject_reserving(
+            attestation,
+            now_ms,
+            timing,
+            tool_boundary,
+            note_bytes,
+            0,
+        )
+    }
+
+    /// Like [`Storage::drain_system_inject`], but leaves `reserved_wire_bytes`
+    /// of the bounded hook reply to context assembled outside custody,
+    /// measured like a twice-escaped frame beside the note budget.
+    ///
+    /// A frame that does not fit is not reserved and stays queued for a later
+    /// attempt. A reservation above [`MAX_HOOK_RESERVED_WIRE_BYTES`] is
+    /// refused before any transaction starts.
+    pub fn drain_system_inject_reserving(
+        &mut self,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+        note_bytes: usize,
+        reserved_wire_bytes: usize,
+    ) -> Result<InjectDrain, CoreError> {
         timing.validate()?;
+        if reserved_wire_bytes > MAX_HOOK_RESERVED_WIRE_BYTES {
+            return Err(CoreError::InvalidEnvelope(
+                "invalid hook reserved_wire_bytes budget".into(),
+            ));
+        }
         attestation.address.validate()?;
         to_sql(now_ms)?;
         let tx = self.begin()?;
@@ -2080,7 +2116,7 @@ impl Storage {
             timing,
             tool_boundary,
             note_bytes,
-            HOOK_CONTEXT_WIRE_BYTES,
+            HOOK_CONTEXT_WIRE_BYTES - reserved_wire_bytes,
         )
         .map(InjectDrain::Frames)
     }
@@ -3292,4 +3328,104 @@ pub(crate) fn dispatch_message_selected(
         state: recorded.state,
         events: recorded.members.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! In-memory checks of the system drain's reserved hook budget.
+
+    use super::*;
+    use crate::{Envelope, EventId, Kind, Limits, Metadata, Mode, Payload, Policy, PublisherId};
+
+    /// An attested inject binding for the fixed fixture session at `epoch`.
+    fn attestation(epoch: u64) -> Attestation {
+        Attestation::verified(
+            NativeAddress::new("host", crate::Harness::CLAUDE_CODE, "store", "session").unwrap(),
+            "session",
+            epoch,
+            Lifecycle::Active,
+            Capabilities {
+                inject: true,
+                message: false,
+            },
+            "proof",
+        )
+        .unwrap()
+    }
+
+    /// Unwraps the frames of a non-superseded drain.
+    fn frames(drain: InjectDrain) -> Vec<AttemptRecord> {
+        match drain {
+            InjectDrain::Frames(records) => records,
+            InjectDrain::Superseded => panic!("expected frames"),
+        }
+    }
+
+    /// The bound is checked before the epoch fence and storage; a valid
+    /// reservation keeps Superseded, and at the bound nothing is selected.
+    #[test]
+    fn system_drain_reservation_is_bounded_and_preserves_superseded() {
+        let timing = DispatchTiming::default();
+        let mut storage = Storage::open_in_memory(Limits::new(10)).unwrap();
+        storage.register_source_tag("source", "source").unwrap();
+        storage.observe_binding(&attestation(2), 1_000).unwrap();
+        let event = Envelope::new(
+            PublisherId::new("source").unwrap(),
+            EventId::new("event").unwrap(),
+            attestation(2).address.clone(),
+            Kind::new("worker.completed").unwrap(),
+            Mode::Inject,
+            Policy::KeepAll,
+            Payload::new("context").unwrap(),
+            Metadata::new(),
+            None,
+        )
+        .unwrap();
+        storage.publish(&event, 1_000).unwrap();
+
+        let stale = attestation(1);
+        for invalid in [MAX_HOOK_RESERVED_WIRE_BYTES + 1, usize::MAX] {
+            assert!(matches!(
+                storage.drain_system_inject_reserving(&stale, 2_000, &timing, true, 0, invalid),
+                Err(CoreError::InvalidEnvelope(_))
+            ));
+        }
+        assert!(matches!(
+            storage.drain_system_inject(&stale, 2_000, &timing, true, 0),
+            Ok(InjectDrain::Superseded)
+        ));
+        assert!(matches!(
+            storage.drain_system_inject_reserving(
+                &stale,
+                2_000,
+                &timing,
+                true,
+                0,
+                MAX_HOOK_RESERVED_WIRE_BYTES
+            ),
+            Ok(InjectDrain::Superseded)
+        ));
+
+        let current = attestation(2);
+        let none = storage
+            .drain_system_inject_reserving(
+                &current,
+                2_000,
+                &timing,
+                true,
+                0,
+                MAX_HOOK_RESERVED_WIRE_BYTES,
+            )
+            .unwrap();
+        assert!(frames(none).is_empty());
+        assert!(storage.attempt(1).unwrap().is_none());
+        let one = frames(
+            storage
+                .drain_system_inject_reserving(&current, 2_000, &timing, true, 0, 1)
+                .unwrap(),
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].state, AttemptState::Invoking);
+        assert_eq!(one[0].members[0].event_id, "event");
+    }
 }
