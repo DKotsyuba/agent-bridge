@@ -4267,6 +4267,39 @@ impl Registry {
         admitted_epoch.filter(|epoch| self.inject_epoch(address) == Some(*epoch))
     }
 
+    /// Installs a synthetic active inject binding to exercise epoch fencing.
+    #[cfg(test)]
+    pub(crate) fn fixture_install_inject_binding(&mut self, address: &NativeAddress, epoch: u64) {
+        let binding = Binding {
+            managed_incarnation: None,
+            address: address.clone(),
+            harness: (42, 7),
+            epoch,
+            capabilities: Capabilities {
+                inject: true,
+                message: false,
+            },
+            qualified: Capabilities {
+                inject: true,
+                message: false,
+            },
+            version: POLICY_LABEL.into(),
+            lifecycle: Lifecycle::Active,
+            transcript: None,
+            store: PathBuf::new(),
+            executable: PathBuf::new(),
+            birth: None,
+            discovered: None,
+            retired: false,
+            desktop_idle_message: false,
+            desktop_idle_transcript: None,
+            wake: None,
+            pending: false,
+            role: None,
+        };
+        self.bindings.insert(address.to_canonical_string(), binding);
+    }
+
     /// Stores one call record, evicting the oldest beyond the bound.
     fn record_call(&mut self, call: String, record: CallRecord) {
         self.calls.entry(call.clone()).or_default().push(record);
@@ -6494,35 +6527,9 @@ mod tests {
     fn pull_fence_refuses_waiting_and_revoked_routes() {
         let mut registry = claude_registry();
         let address = NativeAddress::new("h", Harness::CLAUDE_CODE, "ns", "pull").unwrap();
-        let mut binding = Binding {
-            managed_incarnation: None,
-            address: address.clone(),
-            harness: (42, 7),
-            epoch: 5,
-            capabilities: Capabilities {
-                inject: true,
-                message: false,
-            },
-            qualified: Capabilities {
-                inject: true,
-                message: false,
-            },
-            version: POLICY_LABEL.into(),
-            lifecycle: Lifecycle::Active,
-            transcript: None,
-            store: PathBuf::new(),
-            executable: PathBuf::new(),
-            birth: None,
-            discovered: None,
-            retired: false,
-            desktop_idle_message: false,
-            desktop_idle_transcript: None,
-            wake: None,
-            pending: false,
-            role: None,
-        };
+        registry.fixture_install_inject_binding(&address, 5);
         let key = address.to_canonical_string();
-        registry.bindings.insert(key.clone(), binding.clone());
+        let mut binding = registry.bindings[&key].clone();
         let admitted = registry.inject_epoch(&address);
         assert_eq!(admitted, Some(5));
         assert_eq!(registry.current_inject_epoch(&address, admitted), admitted);

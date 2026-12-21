@@ -1165,6 +1165,16 @@ pub(crate) fn is_busy(class: &str, detail: &str) -> bool {
 /// seconds; hook confirmation supplies its own configured handoff window.
 /// EOF/oversize/timeout/errors return None.
 fn read_line(reader: &mut BufReader<UnixStream>, budget: Duration) -> Option<String> {
+    read_line_tracked(reader, budget, &mut false)
+}
+
+/// Reads a line and records whether the stream ended inside a frame, so a
+/// later read cannot mistake its suffix for a separate confirmation.
+fn read_line_tracked(
+    reader: &mut BufReader<UnixStream>,
+    budget: Duration,
+    partial: &mut bool,
+) -> Option<String> {
     let deadline = Instant::now() + budget;
     let mut bytes = Vec::new();
     loop {
@@ -1179,9 +1189,11 @@ fn read_line(reader: &mut BufReader<UnixStream>, budget: Duration) -> Option<Str
             .position(|byte| *byte == b'\n')
             .map_or(chunk.len(), |index| index + 1);
         if bytes.len() + take > MAX_REQUEST_BYTES {
+            *partial = true;
             return None;
         }
         let complete = chunk[take - 1] == b'\n';
+        *partial = !complete;
         bytes.extend_from_slice(&chunk[..take]);
         reader.consume(take);
         if complete {
@@ -1432,8 +1444,8 @@ fn serve_hook(
 /// Replies to an admitted hook after its pull step: pulled items, then the
 /// push frames drained at a context point with inject granted, in one reply
 /// whose matching flush confirmation decides every frame's outcome and the
-/// pulled cookies. An abandoned deliver plan reserves nothing. Shadow can drain
-/// ordinary Push while the peer and host window still allow it. Frames past their
+/// pulled cookies. An abandoned standalone plan reserves nothing. An exchanged
+/// system shadow plan can drain Push while the peer and host window allow it. Frames past their
 /// deadline, or whose hook left before any reply byte was written, are
 /// recorded known unsent and stay queued. So are the frames of a pulled reply
 /// that would start after its plan's safe reply time: that hook gets `ok`,
@@ -1450,10 +1462,13 @@ fn reply_hook(
     reader: &mut BufReader<UnixStream>,
     writer: &mut impl Write,
 ) {
-    let (pulled, shadow) = match step {
-        pull::Step::Plain => (None, None),
-        pull::Step::Pulled(pulled) => (Some(pulled), None),
-        pull::Step::Shadow(window) => {
+    let (pulled, shadow, can_confirm) = match step {
+        pull::Step::Plain => (None, None, true),
+        pull::Step::Pulled(pulled) => (Some(pulled), None, true),
+        pull::Step::Shadow {
+            window,
+            can_confirm,
+        } => {
             if client_gone(reader) {
                 return;
             }
@@ -1461,12 +1476,10 @@ fn reply_hook(
                 let _ = write_response(writer, &ChannelResponse::Ok);
                 return;
             }
-            (None, Some(window))
+            (None, Some(window), can_confirm)
         }
-        pull::Step::Abandoned => {
-            // No pull answer in time, or the hook left: nothing is printed and
-            // no push frame is reserved, so queued frames wait for the next
-            // hook.
+        pull::Step::Held | pull::Step::Abandoned => {
+            // This exchange cannot hand off queued Push.
             let _ = write_response(writer, &ChannelResponse::Ok);
             return;
         }
@@ -1475,6 +1488,10 @@ fn reply_hook(
     let mut frames = match &admission.drain {
         None => Vec::new(),
         Some(attestation) => {
+            if !pull::system_drain_allowed(state, admission, attestation.endpoint_epoch()) {
+                let _ = write_response(writer, &ChannelResponse::Ok);
+                return;
+            }
             // Reserve + invoking + frozen manifest commit in one core
             // transaction, before any payload byte can leave. Pulled items
             // keep their share of the bounded hook reply.
@@ -1570,7 +1587,7 @@ fn reply_hook(
     // nothing, so its frames stay queued and the pulled items go
     // unacknowledged.
     let confirmation = match sent {
-        Ok(()) => read_line(
+        Ok(()) if can_confirm => read_line(
             reader,
             Duration::from_millis(state.timing.handoff_ms.min(30_000)),
         )
@@ -1580,7 +1597,7 @@ fn reply_hook(
             defer_unsent(state, frames, evidence, current_unix_millis());
             return;
         }
-        Err(_) => None,
+        Ok(()) | Err(_) => None,
     };
     let outcome = match confirmation {
         Some(ChannelRequest::Flushed { digest: echoed }) if echoed == digest => {
