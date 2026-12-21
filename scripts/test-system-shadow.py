@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise real Linux system-mode shadow Pull in a disposable systemd VM."""
 
+import argparse
 import grp
 import hashlib
 import json
@@ -54,9 +55,9 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def command(*args, **kwargs):
+def command(*args, timeout=30, **kwargs):
     """Run one bounded local command with captured diagnostics."""
-    return subprocess.run(args, text=True, capture_output=True, timeout=30, **kwargs)
+    return subprocess.run(args, text=True, capture_output=True, timeout=timeout, **kwargs)
 
 
 def directory(path, uid, mode=0o700):
@@ -242,8 +243,9 @@ namespace = "shadow-{self.label}"
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=3)
 
-    def hook(self, process, event, generation, push=None):
-        """Run the real hook as a harness child and check its exact visible outcome."""
+    def hook(self, process, event, generation, *, expect_push=False):
+        """Check hook isolation and return bounded facts for a Push assertion."""
+        started = time.monotonic()
         request = {"cmd": "hook", "bin": str(self.home / f"hook-{generation}"),
                    "socket": str(self.channel), "harness": "claude-code",
                    "payload": {"hook_event_name": event, "session_id": self.session}}
@@ -254,16 +256,16 @@ namespace = "shadow-{self.label}"
             require(selector.select(timeout=15), f"{self.name} hook timed out")
         reply = json.loads(process.stdout.readline())
         require(reply["status"] == 0, f"{self.name} hook failed")
-        if push is None:
+        if not expect_push:
             require(not reply["stdout"], f"{self.name} unexpectedly emitted context")
-        else:
-            require(reply["stdout"].count(push) == 1, f"{self.name} ordinary Push missing")
         for label, _, _ in ACCOUNTS:
             require(f"SHADOW_ITEM_{label}" not in reply["stdout"] + reply["stderr"],
                     "shadow text appeared in hook output")
             if label != self.label:
                 require(f"ORDINARY_PUSH_{label}" not in reply["stdout"],
                         "another account's Push appeared in hook output")
+        return (reply["stdout"].count(self.push), len(reply["stdout"]), len(reply["stderr"]),
+                round((time.monotonic() - started) * 1000))
 
     def publish(self):
         """Publish one synthetic ordinary Inject event through the real core socket."""
@@ -272,6 +274,49 @@ namespace = "shadow-{self.label}"
                          **self.credentials())
         require(result.returncode == 0 and "Published" in json.loads(result.stdout),
                 f"{self.name} ordinary Push admission failed")
+
+    def push_status(self):
+        """Read closed custody state and attempt count without exposing status notes."""
+        try:
+            result = command(ROOT / "bin/claude", "status", self.core, self.state / "token",
+                             f"push-{self.label}", timeout=5, **self.credentials())
+            delivery = json.loads(result.stdout)["Status"]["delivery"]
+            state, attempts = delivery["delivery"], delivery["attempts_made"]
+            if (result.returncode == 0 and state in {
+                    "unhanded", "reserved", "invoking", "held", "review", "accepted",
+                    "hook_submitted", "refused", "disposed",
+            } and type(attempts) is int and 0 <= attempts <= 2**32 - 1):
+                return state, attempts
+        except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+            pass
+        return "unavailable", None
+
+    def check_first_push(self, process):
+        """Fail on a first-reply miss, with one diagnostic hook only for unattempted custody."""
+        count, stdout_size, stderr_size, elapsed = self.hook(
+            process, "UserPromptSubmit", self.generation, expect_push=True,
+        )
+        if count == 1:
+            return
+        state, attempts = self.push_status()
+        followup = "no later hook"
+        if state == "refused":
+            followup = "permanent refusal; no later hook"
+        if count == 0 and (state, attempts) == ("unhanded", 0):
+            try:
+                later_count, _, _, _ = self.hook(
+                    process, "UserPromptSubmit", self.generation, expect_push=True,
+                )
+                later_state, later_attempts = self.push_status()
+                followup = (f"later eligible hook matches={later_count}, "
+                            f"state={later_state}, attempts={later_attempts}")
+            except (OSError, KeyError, ValueError, RuntimeError):
+                followup = "later eligible hook failed its checks"
+        raise RuntimeError(
+            f"{self.name} first hook expected exactly one ordinary Push: matches={count}, "
+            f"stdout_chars={stdout_size}, stderr_chars={stderr_size}, elapsed_ms={elapsed}, "
+            f"state={state}, attempts={attempts}; {followup}"
+        )
 
     def reject_foreign_channel(self, foreign):
         """Require the kernel to deny this user access to the other native channel."""
@@ -293,22 +338,37 @@ def coordinator(phase):
     """Own a genuine transient systemd unit and collect its private daemon log."""
     check_unit_absent()
     log = ROOT / f"{phase}.log"
+    stop_result = ROOT / f"{phase}.stop"
     write(log, "")
+    write(stop_result, "")
     result = command(
         "systemd-run", f"--unit={UNIT}", "--collect",
         "--property=Type=exec", "--property=RuntimeDirectory=agent-bridge",
         "--property=RuntimeDirectoryMode=0700", "--property=UMask=0077",
-        "--property=RuntimeMaxSec=120s", "--property=TimeoutStopSec=15s",
+        "--property=RuntimeMaxSec=180s", "--property=TimeoutStopSec=85s",
+        "--property=KillMode=mixed",
+        "--property=ExecStopPost=/usr/bin/printenv SERVICE_RESULT",
+        f"--property=StandardOutput=append:{stop_result}",
         f"--property=StandardError=append:{log}",
         ROOT / "bin/bridge-native-daemon", "--system", ROOT / "system.toml",
     )
     require(result.returncode == 0, f"systemd could not launch the {phase} unit")
+    completed = False
     try:
         yield log
+        completed = True
     finally:
-        result = command("systemctl", "stop", UNIT)
-        if result.returncode:
-            check_unit_absent()
+        try:
+            result = command("systemctl", "stop", UNIT, timeout=90)
+            if result.returncode:
+                check_unit_absent()
+            if completed and phase == "shadow":
+                require(stop_result.read_text().splitlines() == ["success"],
+                        "systemd reported an unclean positive shutdown (see shadow.log)")
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            if completed:
+                raise
+            print(f"{phase} unit cleanup failed (see {phase}.log)", file=sys.stderr)
 
 
 def log_records(path):
@@ -320,9 +380,9 @@ def log_records(path):
     return records
 
 
-def wait_for(check, message):
+def wait_for(check, message, *, timeout=20):
     """Wait for observable readiness or an expected failure with a fixed deadline."""
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if check():
             return
@@ -330,7 +390,27 @@ def wait_for(check, message):
     raise RuntimeError(message)
 
 
-def check_positive(accounts, log):
+def check_shadow_results(accounts, log):
+    """Require two validated replies per account using the actual log schema."""
+    # Pull's native event field overwrites the logger's "pull_result" event key.
+    results = [row for row in log_records(log)
+               if row.get("event") == "UserPromptSubmit" and "producer" in row]
+    for account in accounts:
+        matching = [row for row in results if row["producer"] == f"shadow-{account.label}"]
+        accepted = sum(row.get("harness") == "claude-code" and row.get("mode") == "shadow"
+                       and row.get("code") == "ok"
+                       and row.get("bytes") == str(len(account.shadow.encode()))
+                       for row in matching)
+        require(len(matching) == accepted == 2,
+                f"{account.name} shadow results: {len(matching)} logged, "
+                f"{accepted} validated; expected 2 of each (see shadow.log)")
+    require(len(results) == 2 * len(accounts), "unexpected producer results in shadow.log")
+    contents = log.read_text()
+    require(all(account.shadow not in contents for account in accounts),
+            "shadow content appeared in daemon log")
+
+
+def check_positive(accounts, log, push_profile):
     """Prove correct account-local shadow execution and ordinary Push coexist."""
     def ready():
         """Resolve coordinator activation from its protected status snapshot."""
@@ -351,7 +431,8 @@ def check_positive(accounts, log):
                     "account worker or relay is absent")
         return True
 
-    wait_for(ready, "coordinator did not become ready, see shadow.log")
+    wait_for(ready, "coordinator did not become ready within 75 seconds (see shadow.log)",
+             timeout=75)
     with ExitStack() as stack:
         harnesses = [stack.enter_context(account.harness()) for account in accounts]
         for account, process, other in zip(accounts, harnesses, reversed(accounts)):
@@ -360,27 +441,26 @@ def check_positive(accounts, log):
             account.hook(process, "UserPromptSubmit", other.generation)
         require(not any(account.marker.exists() for account in accounts),
                 "a foreign generation invoked a producer")
-        for account in accounts:
-            account.publish()
+        if push_profile == "prequeued":
+            for account in accounts:
+                account.publish()
         for account, process in zip(accounts, harnesses):
-            account.hook(process, "UserPromptSubmit", account.generation, push=account.push)
+            if push_profile == "immediate":
+                account.publish()
+            account.check_first_push(process)
             account.hook(process, "UserPromptSubmit", account.generation)
             require(account.marker.read_text().splitlines() == [str(account.uid)] * 2,
                     "missing or unexpected account producer invocations")
-    results = [row for row in log_records(log) if row["event"] == "pull_result"]
-    for account in accounts:
-        matching = [row for row in results if row["producer"] == f"shadow-{account.label}"]
-        require(len(matching) == 2 and all(row["mode"] == "shadow" and row["code"] == "ok"
-                                          for row in matching),
-                "worker did not validate both shadow replies")
-    require(all(account.shadow not in log.read_text() for account in accounts),
-            "shadow content appeared in daemon log")
+    check_shadow_results(accounts, log)
 
 
 def main():
     """Prepare a fresh VM lab and exercise success and deliver-mode refusal."""
-    require(len(sys.argv) == 2, "usage: test-system-shadow.py BIN_DIR")
-    source = Path(sys.argv[1]).resolve(strict=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bin_dir", type=Path)
+    parser.add_argument("--push-profile", choices=("prequeued", "immediate"), default="prequeued")
+    args = parser.parse_args()
+    source = args.bin_dir.resolve(strict=True)
     preflight(source)
     os.umask(0o077)
     # Users may traverse named paths, but cannot list or change the lab root.
@@ -400,7 +480,11 @@ def main():
     accounts = [Account(*spec, relay, relay_hash.hexdigest()) for spec in ACCOUNTS]
     write(ROOT / "system.toml", "version = 1\n" + "".join(a.system_entry() for a in accounts))
     with coordinator("shadow") as log:
-        check_positive(accounts, log)
+        check_positive(accounts, log, args.push_profile)
+    shutdown = log_records(log)
+    require(not any(row["event"] == "system_service_failed" for row in shutdown)
+            and sum(row["event"] == "root_relay_stopped" for row in shutdown) == len(accounts),
+            "positive coordinator or relay shutdown failed (see shadow.log)")
     accounts[0].configure_pull("deliver")
     with coordinator("deliver") as log:
         def refused():

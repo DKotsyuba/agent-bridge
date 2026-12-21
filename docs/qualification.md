@@ -245,9 +245,19 @@ install -d -o root -g root -m 0700 /run/bridge-shadow
 BRIDGE_SYSTEM_SHADOW_LAB=1 /usr/bin/python3 scripts/test-system-shadow.py /path/to/bin-dir
 ```
 
+The default `--push-profile=prequeued` publishes both accounts' Push events
+before either matching hook. On a fresh lab, add `--push-profile=immediate`
+after the binary directory to publish each event immediately before its hook.
+Either profile requires each first matching hook to emit its own Push exactly
+once. A missing first reply still fails if a later diagnostic hook emits the
+event. The fixture runs that later hook only when status shows unhanded custody
+with zero attempts. Use optimized candidate binaries for slow emulated guests.
+
 The [fixture](../scripts/test-system-shadow.py) starts and stops its own transient
 `agent-bridge.service`. Systemd supplies the real cgroup, invocation identity
-and protected status directory. The script permits traversal of the lab root
+and protected status directory. `KillMode=mixed` gives the coordinator the
+first shutdown signal so it can quiesce and stop its workers. The fixture
+requires systemd to report a successful positive shutdown. The script permits traversal of the lab root
 while keeping each account's state private. It uses distinct account-local
 generations, rejects foreign channel access and generation offers, checks
 validated shadow replies and ordinary Push output, and requires the worker's
