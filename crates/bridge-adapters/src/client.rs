@@ -203,10 +203,14 @@ impl ChannelClient {
     /// normally, up to the busy grace while connections wait for a slot. With
     /// less than the shortest plan left, no producer starts and every one is
     /// reported timed out at once, so the ordinary reply still follows.
+    ///
+    /// Only the reduced `payload` ([`registry_payload`]) is sent; the plan is
+    /// checked and projected against the hook's own `local` payload.
     fn offer_pull(
         &self,
         harness: Harness,
         payload: serde_json::Value,
+        local: &serde_json::Value,
         generation: u64,
     ) -> std::io::Result<Exchanged<ChannelResponse>> {
         let mut request = PullHookRequest {
@@ -227,8 +231,7 @@ impl ChannelClient {
             HookReply::Channel(response) => return Ok((response, stream, reader)),
             HookReply::Plan(plan) => plan,
         };
-        let mut jobs =
-            pull::plan_jobs(&plan, harness, &request.payload).map_err(std::io::Error::other)?;
+        let mut jobs = pull::plan_jobs(&plan, harness, local).map_err(std::io::Error::other)?;
         let end = unreported
             .checked_add(Duration::from_millis(plan.deadline_ms.into()))
             .unwrap_or(unreported);
@@ -247,7 +250,10 @@ impl ChannelClient {
         }
     }
 
-    /// Runs one hook event: forwards the native payload, and when the
+    /// Runs one hook event: forwards only the registry fields of the native
+    /// payload (`hook_event_name`, `session_id` and the other fields the
+    /// registry reads; prompts, tool input and output, working directory and
+    /// other native fields stay local), and when the
     /// channel hands a context reply, writes it to `out`, flushes, and only
     /// then confirms with the digest of exactly what was written. When it hands
     /// a hook token instead, writes the `PreToolUse` reply whose
@@ -297,10 +303,14 @@ impl ChannelClient {
         };
         // Kept locally for a hook-token reply; never sent back to the daemon.
         let tool_input = payload.get("tool_input").cloned();
+        let wire = registry_payload(&payload);
         let offer = generation.filter(|_| matches!(harness, Harness::CLAUDE_CODE | Harness::CODEX));
         let exchanged = match offer {
-            None => self.exchange(&ChannelRequest::Hook { harness, payload }),
-            Some(generation) => self.offer_pull(harness, payload, generation),
+            None => self.exchange(&ChannelRequest::Hook {
+                harness,
+                payload: wire,
+            }),
+            Some(generation) => self.offer_pull(harness, wire, &payload, generation),
         };
         let (response, mut stream, _reader) = match exchanged {
             Ok(exchange) => exchange,
@@ -359,6 +369,40 @@ impl ChannelClient {
             ChannelResponse::Caller { .. } => HookRun::Failed("unexpected channel response".into()),
         }
     }
+}
+
+/// Native hook fields the registry reads, copied to the channel with their
+/// original JSON values and types (a malformed value still fails admission).
+const REGISTRY_FIELDS: [&str; 8] = [
+    "hook_event_name",
+    "session_id",
+    "agent_id",
+    "tool_use_id",
+    "tool_name",
+    "notification_type",
+    "transcript_path",
+    "source",
+];
+
+/// The only hook payload that leaves the hook process: each
+/// [`REGISTRY_FIELDS`] entry the native payload has, unchanged, plus
+/// `agent_transcript_path: true` when the native value is present and not
+/// null. That marker is all the daemon reads of the child transcript path (a
+/// non-null child-context marker); the path itself stays local. Prompts, tool
+/// input and output, `cwd`, `turn_id`, `agent_type` and every other field are
+/// never sent.
+fn registry_payload(payload: &serde_json::Value) -> serde_json::Value {
+    let mut wire: serde_json::Map<String, serde_json::Value> = REGISTRY_FIELDS
+        .iter()
+        .filter_map(|field| Some(((*field).to_owned(), payload.get(*field)?.clone())))
+        .collect();
+    if payload
+        .get("agent_transcript_path")
+        .is_some_and(|value| !value.is_null())
+    {
+        wire.insert("agent_transcript_path".into(), true.into());
+    }
+    serde_json::Value::Object(wire)
 }
 
 /// Writes `request` as one JSON line and flushes it.
@@ -852,5 +896,88 @@ mod tests {
         let complete: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
         assert_eq!(complete["results"][0]["reply"]["status"], "empty");
         assert!(!lines[1].contains("cargo test"));
+    }
+
+    /// The wire payload keeps exactly the present registry fields with their
+    /// values and types, turns only a non-null child transcript path into
+    /// `true`, and drops every other native field.
+    #[test]
+    fn registry_payload_keeps_only_registry_fields() {
+        let native = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": 7,
+            "agent_id": null,
+            "tool_name": {"bad": true},
+            "agent_transcript_path": "/private/child.jsonl",
+            "cwd": "/private",
+            "turn_id": "private",
+            "agent_type": "private",
+            "prompt": "private",
+            "tool_input": {"command": "private"},
+            "tool_response": "private",
+        });
+        assert_eq!(
+            registry_payload(&native),
+            serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": 7,
+                "agent_id": null,
+                "tool_name": {"bad": true},
+                "agent_transcript_path": true,
+            })
+        );
+        for marker in [serde_json::Value::Null, serde_json::json!(false)] {
+            let native = serde_json::json!({"agent_transcript_path": marker.clone()});
+            let expected = if marker.is_null() {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({"agent_transcript_path": true})
+            };
+            assert_eq!(registry_payload(&native), expected);
+        }
+    }
+
+    /// Pull plans are checked and projected against the hook's own payload,
+    /// while the offer carries only the registry fields: the producer gets the
+    /// projected `cwd` that never crossed the channel.
+    #[test]
+    fn pull_projection_reads_the_local_payload() {
+        let dir = scratch();
+        let marker = dir.join("ran");
+        let mut plan: serde_json::Value = serde_json::from_str(&plan_line(&marker)).unwrap();
+        plan["pulls"][0]["fields"] = serde_json::json!(["session_id", "cwd"]);
+        let reply = r#"{"protocol":"bridge.pull.v1","request_id":"ev-1:alpha","status":"empty","diag":{"code":"ok","ms":1}}"#;
+        plan["pulls"][0]["argv"][2] = format!(
+            r#"input=$(cat); : > "$1"; case "$input" in *'"cwd":"/local/work"'*) printf '%s\n' '{reply}';; esac"#
+        )
+        .into();
+        let served = daemon(
+            &dir,
+            vec![Some(plan.to_string()), Some(r#"{"result":"ok"}"#.into())],
+        );
+        let mut native: serde_json::Value = serde_json::from_slice(&payload()).unwrap();
+        native["cwd"] = "/local/work".into();
+        let mut out = Vec::new();
+        let run = client(&dir).run_hook_with_pull(
+            Harness::CODEX,
+            native.to_string().as_bytes(),
+            &mut out,
+            7,
+        );
+        let lines = served.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(run, HookRun::Admitted);
+        let offer: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(
+            offer["payload"],
+            serde_json::json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "session-1",
+                "source": "startup",
+            })
+        );
+        let complete: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(complete["results"][0]["reply"]["status"], "empty");
+        assert!(!lines.iter().any(|line| line.contains("/local/work")));
     }
 }
