@@ -683,6 +683,11 @@ impl PullConfig {
     ///
     /// A value-free reason the file is untrusted, unreadable or invalid.
     pub fn load(path: &Path, uid: u32) -> Result<Self, &'static str> {
+        Self::parse(&Self::read(path, uid)?, uid)
+    }
+
+    /// The protected, bounded text of the file [`Self::load`] parses.
+    fn read(path: &Path, uid: u32) -> Result<String, &'static str> {
         trusted_path(path, uid, false)?;
         let mut text = String::new();
         std::fs::File::open(path)
@@ -691,7 +696,80 @@ impl PullConfig {
         if text.len() as u64 > MAX_CONFIG_BYTES {
             return Err("pull configuration is too large");
         }
-        Self::parse(&text, uid)
+        Ok(text)
+    }
+
+    /// Read-only diagnostics of the file at `path` for a daemon running as
+    /// `uid`: the verdict is [`Self::load`]'s own, and the executables of
+    /// every enabled producer are each checked by the daemon's load rule and
+    /// the hook's start rule. Nothing is started or written.
+    ///
+    /// The summary and executable results are also returned when the only
+    /// fault is an untrusted executable, so the operator learns which one.
+    /// They are empty for a file that fails any other rule.
+    pub fn inspect(path: &Path, uid: u32) -> PullInspection {
+        let verdict = Self::load(path, uid).map(|_| ());
+        let mut executables = Vec::new();
+        let parsed = Self::read(path, uid).and_then(|text| {
+            Self::parse_with(&text, &mut |producer, harness, program| {
+                let problem = if !program.exists() {
+                    Some("executable is missing")
+                } else if let Err(reason) = trusted_executable(program, uid) {
+                    Some(reason)
+                } else {
+                    crate::client::pull::trusted_program(program, uid)
+                        .err()
+                        .map(|_| "the hook refuses a setuid or setgid executable")
+                };
+                executables.push(PullExecutable {
+                    producer: producer.into(),
+                    harness: harness.into(),
+                    problem,
+                });
+                Ok(())
+            })
+        });
+        let summary = parsed.ok().map(|config| config.summary());
+        if summary.is_none() {
+            executables.clear();
+        }
+        PullInspection {
+            verdict,
+            summary,
+            executables,
+        }
+    }
+
+    /// The effective settings, without commands, tool names or fields.
+    fn summary(&self) -> PullSummary {
+        PullSummary {
+            deliver: self.deliver.iter().copied().collect(),
+            shadow: self.shadow.iter().copied().collect(),
+            events: self
+                .events
+                .iter()
+                .flat_map(|(harness, kinds)| {
+                    kinds.iter().map(|(kind, ceiling)| PullEventBudget {
+                        harness: harness.clone(),
+                        event: kind.as_str(),
+                        host_timeout_ms: ceiling + HOST_MARGIN_MS,
+                        reserved_ms: HOST_MARGIN_MS,
+                        producer_ms: (*ceiling).min(MAX_PULL_DEADLINE_MS),
+                    })
+                })
+                .collect(),
+            producers: self
+                .producers
+                .iter()
+                .map(|producer| PullProducerSummary {
+                    name: producer.name.clone(),
+                    harnesses: producer.argv.keys().cloned().collect(),
+                    events: producer.events.iter().map(|kind| kind.as_str()).collect(),
+                    deadline_ms: producer.deadline_ms,
+                    max_bytes: producer.max_bytes,
+                })
+                .collect(),
+        }
     }
 
     /// Refuses configurations that could deliver Pull items on a system account.
@@ -711,6 +789,14 @@ impl PullConfig {
     ///
     /// A value-free reason; configuration values are never quoted.
     pub fn parse(text: &str, uid: u32) -> Result<Self, &'static str> {
+        Self::parse_with(text, &mut |_, _, program| {
+            trusted_executable(program, uid).map_err(|_| "pull producer executable is not trusted")
+        })
+    }
+
+    /// [`Self::parse`] with the executable rule supplied by the caller, which
+    /// receives the producer name, harness and `argv[0]`.
+    fn parse_with(text: &str, check: &mut ExecutableCheck<'_>) -> Result<Self, &'static str> {
         let raw: RawConfig = toml::from_str(text)
             .map_err(|_| "pull configuration is invalid; the message is withheld")?;
         if raw.version != 1 {
@@ -763,7 +849,7 @@ impl PullConfig {
             if !names.insert(entry.name.clone()) {
                 return Err("pull producer names must be distinct");
             }
-            if let Some(producer) = producer(entry, &events, raw.budget_bytes, uid)? {
+            if let Some(producer) = producer(entry, &events, raw.budget_bytes, check)? {
                 producers.push(producer);
             }
         }
@@ -817,14 +903,82 @@ impl PullConfig {
     }
 }
 
+/// The executable rule of [`PullConfig::parse_with`].
+type ExecutableCheck<'a> = dyn FnMut(&str, &str, &Path) -> Result<(), &'static str> + 'a;
+
+/// Result of [`PullConfig::inspect`].
+#[derive(Debug, Clone)]
+pub struct PullInspection {
+    /// [`PullConfig::load`]'s verdict, with its value-free reason.
+    pub verdict: Result<(), &'static str>,
+    /// The effective settings, when the file is valid apart from executables.
+    pub summary: Option<PullSummary>,
+    /// One result per enabled producer and harness.
+    pub executables: Vec<PullExecutable>,
+}
+
+/// Value-free effective Pull settings.
+#[derive(Debug, Clone, Serialize)]
+pub struct PullSummary {
+    /// Generations that receive deliver plans.
+    pub deliver: Vec<u64>,
+    /// Generations that receive shadow plans.
+    pub shadow: Vec<u64>,
+    /// Enabled events and their time budgets by harness.
+    pub events: Vec<PullEventBudget>,
+    /// Enabled producers in delivery order.
+    pub producers: Vec<PullProducerSummary>,
+}
+
+/// The time budget of one harness event.
+#[derive(Debug, Clone, Serialize)]
+pub struct PullEventBudget {
+    /// Harness name.
+    pub harness: String,
+    /// Native event name.
+    pub event: &'static str,
+    /// Configured native host hook timeout.
+    pub host_timeout_ms: u32,
+    /// Part of it Bridge keeps for itself.
+    pub reserved_ms: u32,
+    /// Most a plan can give its producers, before admission time.
+    pub producer_ms: u32,
+}
+
+/// One enabled producer, without its command.
+#[derive(Debug, Clone, Serialize)]
+pub struct PullProducerSummary {
+    /// Producer name.
+    pub name: String,
+    /// Harnesses it has a command for.
+    pub harnesses: Vec<String>,
+    /// Events it answers.
+    pub events: Vec<&'static str>,
+    /// Configured answer time.
+    pub deadline_ms: u32,
+    /// Largest item text of one reply.
+    pub max_bytes: u32,
+}
+
+/// Trust of one producer command.
+#[derive(Debug, Clone)]
+pub struct PullExecutable {
+    /// Producer name.
+    pub producer: String,
+    /// Harness of the command.
+    pub harness: String,
+    /// Why the daemon or the hook would refuse it; `None` when trusted.
+    pub problem: Option<&'static str>,
+}
+
 /// Validates one producer entry against the configured harness `events`, the
-/// event `budget` and the daemon `uid`; a disabled entry is checked for shape
+/// event `budget` and the executable `check`; a disabled entry is checked for shape
 /// only and dropped.
 fn producer(
     raw: RawProducer,
     events: &BTreeMap<String, Vec<(HookKind, u32)>>,
     budget: u32,
-    uid: u32,
+    check: &mut ExecutableCheck<'_>,
 ) -> Result<Option<Producer>, &'static str> {
     if !name_ok(&raw.name, b'-') {
         return Err("pull producer name must match [a-z][a-z0-9-]{0,63}");
@@ -931,9 +1085,8 @@ fn producer(
     if !raw.enabled {
         return Ok(None);
     }
-    for argv in raw.argv.values() {
-        trusted_executable(Path::new(&argv[0]), uid)
-            .map_err(|_| "pull producer executable is not trusted")?;
+    for (harness, argv) in &raw.argv {
+        check(&raw.name, harness, Path::new(&argv[0]))?;
     }
     Ok(Some(Producer {
         name: raw.name,
@@ -1137,6 +1290,18 @@ impl PullState {
                 .map_err(|error| error.to_string())?
         };
         Ok(Self::build(config, Some(custody), run))
+    }
+
+    /// `deliver` with any deliver generation, else `shadow` with any shadow
+    /// generation, else `off`.
+    pub(super) fn label(&self) -> &'static str {
+        if !self.config.deliver.is_empty() {
+            "deliver"
+        } else if !self.config.shadow.is_empty() {
+            "shadow"
+        } else {
+            "off"
+        }
     }
 
     /// A state of `run` with empty memory.
@@ -3453,6 +3618,45 @@ argv.claude-code = ["{exe}", "memory"]
             #[cfg(target_os = "linux")]
             owner_compaction_cursor: AtomicUsize::new(0),
         }
+    }
+
+    /// A channel reports what Pull does on it, and a run that could not be
+    /// recorded as `store_unavailable` rather than `off`.
+    #[test]
+    fn a_channel_reports_its_pull_state() {
+        let entropy = crate::os::random_bytes().unwrap();
+        let dir = std::env::temp_dir().join(format!("ps{}", hex(&entropy[..6])));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let storage: Arc<dyn Custody> = Arc::new(Mutex::new(
+            bridge_core::Storage::open_in_memory(bridge_core::Limits::new(64)).unwrap(),
+        ));
+        let unattached: Arc<dyn Custody> = Arc::new(LateCustody::default());
+        let mut shadow_only = config();
+        shadow_only.deliver.clear();
+        for (index, (pull, custody, state)) in [
+            (None, &storage, "off"),
+            (Some(config()), &storage, "deliver"),
+            (Some(shadow_only), &storage, "shadow"),
+            (Some(config()), &unattached, "store_unavailable"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let registry: RegistryConfig =
+                serde_json::from_value(serde_json::json!({"host_id": "h"})).unwrap();
+            let server = super::super::ChannelServer::start_with_pull(
+                &dir.join(format!("{index}.sock")),
+                Arc::new(Mutex::new(Registry::new(registry, 0).unwrap())),
+                Arc::clone(custody),
+                DispatchTiming::default(),
+                pull,
+            )
+            .unwrap();
+            assert_eq!(server.pull_state(), state);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The root's `UserPromptSubmit` at a context point where it may drain
