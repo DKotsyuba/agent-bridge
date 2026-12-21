@@ -1382,7 +1382,9 @@ fn serve_hook(
 /// Replies to an admitted hook after its pull step: pulled items, then the
 /// push frames drained at a context point with inject granted, in one reply
 /// whose matching flush confirmation decides every frame's outcome and the
-/// pulled cookies. An abandoned plan reserves nothing.
+/// pulled cookies. An abandoned plan reserves nothing. Frames past their
+/// deadline, or whose hook left before any reply byte was written, are
+/// recorded known unsent and stay queued.
 fn reply_hook(
     state: &ChannelState,
     peer: os::PeerIdentity,
@@ -1437,21 +1439,19 @@ fn reply_hook(
     };
     let now = current_unix_millis();
     if frames.iter().any(|(_, record)| record.deadline_ms <= now) {
-        for (delivery, _) in frames.drain(..) {
-            let outcome = Outcome::DeferredKnownUnsent {
-                evidence: "hook frame deadline elapsed before reply".into(),
-            };
-            if state
-                .delivery
-                .record_outcome(&delivery, outcome, now)
-                .is_err()
-            {
-                log_event("error", "hook_outcome_unrecorded", &[]);
-            }
-        }
+        let evidence = "hook frame deadline elapsed before reply";
+        defer_unsent(state, frames.drain(..), evidence, now);
     }
     if frames.is_empty() && pull_text.is_empty() {
         let _ = write_response(writer, &ChannelResponse::Ok);
+        return;
+    }
+    // A hook that left while custody reserved its frames was sent no reply
+    // byte, so they stay queued for a later hook. Once the write starts, any
+    // failure may follow a hand-off.
+    if client_gone(reader) {
+        let evidence = "hook left before the reply was written";
+        defer_unsent(state, frames, evidence, current_unix_millis());
         return;
     }
     let mut context = pull_text.to_owned();
@@ -1528,6 +1528,29 @@ fn reply_hook(
     // all their items.
     if confirmed && let Some(pulled) = pulled {
         pull::commit_flushed(state, admission, pulled);
+    }
+}
+
+/// Records reserved hook `frames` as known unsent at `now`, with `evidence`
+/// of the local fence that kept every reply byte back, so custody requeues
+/// them for a later hook.
+fn defer_unsent(
+    state: &ChannelState,
+    frames: impl IntoIterator<Item = (DeliveryRef, AttemptRecord)>,
+    evidence: &str,
+    now: u64,
+) {
+    for (delivery, _) in frames {
+        let outcome = Outcome::DeferredKnownUnsent {
+            evidence: evidence.into(),
+        };
+        if state
+            .delivery
+            .record_outcome(&delivery, outcome, now)
+            .is_err()
+        {
+            log_event("error", "hook_outcome_unrecorded", &[]);
+        }
     }
 }
 
