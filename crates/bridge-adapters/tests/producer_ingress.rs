@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bridge_adapters::ingress::{self, INGRESS_KIND, IngressConfig, ProducerIngress};
+use bridge_adapters::ingress::{
+    self, INGRESS_KIND, IngressConfig, PreparedIngress, ProducerIngress,
+};
 use bridge_core::{GrantConfig, Running};
 use bridge_protocol::*;
 use bridge_sdk::{Client, ClientError, Config, TransportOutcome};
@@ -687,6 +689,153 @@ fn a_stopping_service_fences_the_ingress() {
     );
 }
 
+/// One encoded request line for the exact publication `event_id`.
+fn publication_line(event_id: &str) -> Vec<u8> {
+    let request = Request::new(
+        event_id,
+        Secret::new(TOKEN),
+        Operation::Publish(exact(event_id)),
+    )
+    .unwrap();
+    let mut line = encode_request(&request).unwrap();
+    line.push(b'\n');
+    line
+}
+
+/// Reads until the server closes `stream` and asserts it answered nothing
+/// (an orderly close or a reset), within the read timeout.
+fn closed_unanswered(stream: &mut UnixStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut answer = Vec::new();
+    let read = stream.read_to_end(&mut answer);
+    assert!(answer.is_empty(), "nothing is answered");
+    assert!(
+        read.as_ref()
+            .map_or_else(|error| error.kind() == ErrorKind::ConnectionReset, |_| true),
+        "{read:?}"
+    );
+}
+
+/// A prepared endpoint accepts nothing: a complete publication sent to it
+/// stays unread. When a later endpoint fails, closing the prepared one answers
+/// nothing, commits nothing, removes its socket and keeps its lock file.
+/// `prepare_all` gives the same result when the second endpoint fails.
+#[test]
+fn a_prepared_endpoint_serves_nothing_and_a_failing_later_endpoint_removes_it() {
+    let lab = IngressLab::start(|own| own);
+    let first_directory = ingress_directory(&lab.dir.0, "p1");
+    let first = IngressConfig {
+        socket: first_directory.join("i.sock"),
+        ..lab.config.clone()
+    };
+    let occupied = ingress_directory(&lab.dir.0, "p2");
+    let second = IngressConfig {
+        socket: occupied.join("i.sock"),
+        ..lab.config.clone()
+    };
+    std::fs::write(&second.socket, b"keep").unwrap();
+
+    // Step by step, in daemon start order.
+    let prepared = PreparedIngress::prepare(&first).unwrap();
+    assert_eq!(prepared.socket(), first.socket);
+    let metadata = std::fs::symlink_metadata(&first.socket).unwrap();
+    assert_eq!(
+        (metadata.mode() & 0o7777, metadata.gid()),
+        (0o660, first.socket_gid)
+    );
+    let mut early = UnixStream::connect(&first.socket).unwrap();
+    early.write_all(&publication_line("prepared-evt")).unwrap();
+    early
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut answer = Vec::new();
+    let waited = early.read_to_end(&mut answer);
+    assert!(answer.is_empty());
+    assert!(
+        waited.as_ref().is_err_and(|error| matches!(
+            error.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut
+        )),
+        "{waited:?}"
+    );
+    assert!(PreparedIngress::prepare(&second).is_err());
+    drop(prepared);
+    closed_unanswered(&mut early);
+    assert!(std::fs::symlink_metadata(&first.socket).is_err());
+    assert!(first_directory.join("i.sock.lock").is_file());
+    assert_eq!(std::fs::read(&second.socket).unwrap(), b"keep");
+    assert!(!lab.committed(TOKEN, "prepared-evt"));
+
+    // Together: the first endpoint is bound, then removed again.
+    let error = ingress::prepare_all(&[first.clone(), second.clone()])
+        .err()
+        .expect("the second endpoint refuses");
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert!(std::fs::symlink_metadata(&first.socket).is_err());
+    assert_eq!(std::fs::read(&second.socket).unwrap(), b"keep");
+}
+
+/// Two endpoints serve together, and the stop signal reaches both before
+/// either is waited for. The signal releases the service at once and closes
+/// an idle connection and one that sent only part of a request, without an
+/// answer. Finishing the stop does not wait for them, and the service can be
+/// joined because no ingress holds it any more.
+#[test]
+fn a_stop_closes_idle_and_partial_readers_and_releases_the_service() {
+    let mut lab = IngressLab::start(|own| own);
+    let running = lab.running.take().unwrap();
+    let first = lab.ingress.take().unwrap();
+    let second_config = IngressConfig {
+        socket: ingress_directory(&lab.dir.0, "s2").join("i.sock"),
+        ..lab.config.clone()
+    };
+    let prepared = ingress::prepare_all(std::slice::from_ref(&second_config)).unwrap();
+    let second = ProducerIngress::serve_all(prepared, &running)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut idle = UnixStream::connect(&lab.socket).unwrap();
+    let mut partial = UnixStream::connect(&second_config.socket).unwrap();
+    partial
+        .write_all(br#"{"api_version":1,"request_id":"partial""#)
+        .unwrap();
+    // Connections are accepted in order, so these answers prove both
+    // readers above were admitted first.
+    lab.client(TOKEN).capabilities("first-served").unwrap();
+    Client::with_expected_server_uid(sdk_config(&second_config.socket, TOKEN), lab.uid)
+        .unwrap()
+        .capabilities("second-served")
+        .unwrap();
+
+    let started = Instant::now();
+    running.shutdown();
+    first.signal_stop();
+    second.signal_stop();
+    assert_eq!(
+        Arc::strong_count(&running),
+        1,
+        "no ingress holds the service"
+    );
+    closed_unanswered(&mut idle);
+    closed_unanswered(&mut partial);
+    let deadline = Instant::now() + ingress::DRAIN_TIMEOUT;
+    first.finish_stop(deadline);
+    second.finish_stop(deadline);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "closed at the signal, not by a read or drain timeout: {elapsed:?}"
+    );
+    assert!(std::fs::symlink_metadata(&lab.socket).is_err());
+    assert!(std::fs::symlink_metadata(&second_config.socket).is_err());
+    Arc::try_unwrap(running)
+        .ok()
+        .expect("the service is not shared")
+        .join();
+}
+
 /// Group IDs this process holds: real, effective, saved, filesystem and
 /// supplementary.
 #[cfg(target_os = "linux")]
@@ -790,6 +939,179 @@ publisher = "{PUBLISHER}"
     assert!(!daemon.wait().unwrap().success());
     assert!(stderr.contains("producer_ingress_invalid"), "{stderr}");
     assert!(!core.exists() && !channel.parent().unwrap().exists());
+}
+
+/// Writes a private `bridge-native-daemon` configuration under `root` and
+/// returns its path. It holds the core database and socket, the publisher
+/// grant, the adapter channel `channel`, and one `[[producer_ingress]]` table
+/// per `(socket, socket_gid)` serving `uid`.
+fn write_daemon_config(
+    root: &Path,
+    channel: &Path,
+    uid: u32,
+    ingresses: &[(PathBuf, u32)],
+) -> PathBuf {
+    let mut config = format!(
+        r#"database = "{db}"
+socket = "{core}"
+[limits]
+max_admitted_events = 100
+[[grant]]
+token = "{TOKEN}"
+publisher = "{PUBLISHER}"
+recipients = ["{ADDRESS}"]
+kinds = ["{INGRESS_KIND}"]
+modes = ["message"]
+policies = ["keep_all"]
+[grant.producer_v1]
+direct_address = true
+[adapters]
+channel = "{channel}"
+host_id = "lab-host"
+"#,
+        db = root.join("b.db").display(),
+        core = root.join("core.sock").display(),
+        channel = channel.display(),
+    );
+    for (socket, socket_gid) in ingresses {
+        config.push_str(&format!(
+            "[[producer_ingress]]\nsocket = \"{}\"\npeer_uid = {uid}\nsocket_gid = {socket_gid}\npublisher = \"{PUBLISHER}\"\n",
+            socket.display()
+        ));
+    }
+    let path = root.join("bridge.toml");
+    std::fs::write(&path, config).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+/// Starts the real daemon on `config` with its log in `log`.
+fn spawn_logged_daemon(config: &Path, log: &Path) -> common::ChildGuard {
+    common::spawn_native_daemon(
+        config,
+        std::process::Stdio::from(std::fs::File::create(log).unwrap()),
+    )
+}
+
+/// A daemon whose second `[[producer_ingress]]` endpoint cannot be prepared
+/// refuses before its service starts. Nothing is served and no ingress is
+/// logged as started. The first endpoint's socket is removed again while its
+/// lock file stays.
+#[test]
+fn daemon_with_a_failing_second_ingress_serves_nothing_and_removes_the_first() {
+    let dir = TempDir::new("ingress-second");
+    let uid = std::fs::metadata(&dir.0).unwrap().uid();
+    let channel_dir = dir.0.join("ch");
+    bridge_adapters::server::private_directory(&channel_dir).unwrap();
+    let channel = channel_dir.join("c.sock");
+    let directory = ingress_directory(&dir.0, "in");
+    let first = directory.join("i.sock");
+    let gid = new_file_gid(&directory);
+    let unprovisioned = dir.0.join("absent").join("i.sock");
+    let config = write_daemon_config(
+        &dir.0,
+        &channel,
+        uid,
+        &[(first.clone(), gid), (unprovisioned, gid)],
+    );
+    let log_path = dir.0.join("daemon.log");
+    let mut daemon = spawn_logged_daemon(&config, &log_path);
+    let log = || std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        common::eventually(10_000, || matches!(daemon.try_wait(), Ok(Some(_)))),
+        "{}",
+        log()
+    );
+    assert!(!daemon.wait().unwrap().success(), "{}", log());
+    let log = log();
+    assert!(log.contains("producer_ingress_start_failed"), "{log}");
+    for event in [
+        "service_starting",
+        "producer_ingress_started",
+        "native_daemon_started",
+    ] {
+        assert!(!log.contains(event), "{event}: {log}");
+    }
+    assert!(std::fs::symlink_metadata(&first).is_err());
+    assert!(directory.join("i.sock.lock").is_file());
+    assert!(!dir.0.join("core.sock").exists() && !channel.exists());
+}
+
+/// SIGTERM with an idle client on one ingress and a partial request on
+/// another. Both clients are closed unanswered at once, and the daemon stops
+/// well within one read timeout. Its service is drained, with no ingress drain
+/// timeout and no skipped service drain. Both sockets are removed and their
+/// lock files kept.
+#[test]
+fn daemon_sigterm_closes_idle_and_partial_ingress_clients_and_drains() {
+    let dir = TempDir::new("ingress-term");
+    let uid = std::fs::metadata(&dir.0).unwrap().uid();
+    let channel_dir = dir.0.join("ch");
+    bridge_adapters::server::private_directory(&channel_dir).unwrap();
+    let channel = channel_dir.join("c.sock");
+    let first_directory = ingress_directory(&dir.0, "in1");
+    let second_directory = ingress_directory(&dir.0, "in2");
+    let first = first_directory.join("i.sock");
+    let second = second_directory.join("i.sock");
+    let config = write_daemon_config(
+        &dir.0,
+        &channel,
+        uid,
+        &[
+            (first.clone(), new_file_gid(&first_directory)),
+            (second.clone(), new_file_gid(&second_directory)),
+        ],
+    );
+    let log_path = dir.0.join("daemon.log");
+    let mut daemon = spawn_logged_daemon(&config, &log_path);
+    let log = || std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        common::eventually(10_000, || log().contains("native_daemon_started")),
+        "{}",
+        log()
+    );
+    assert_eq!(log().matches("producer_ingress_started").count(), 2);
+
+    let mut idle = UnixStream::connect(&first).unwrap();
+    let mut partial = UnixStream::connect(&second).unwrap();
+    partial
+        .write_all(br#"{"api_version":1,"request_id":"partial""#)
+        .unwrap();
+    // Accepted in order: these answers prove both readers were admitted.
+    for socket in [&first, &second] {
+        Client::with_expected_server_uid(sdk_config(socket, TOKEN), uid)
+            .unwrap()
+            .capabilities("admitted")
+            .unwrap();
+    }
+
+    let started = Instant::now();
+    std::process::Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .unwrap();
+    closed_unanswered(&mut idle);
+    closed_unanswered(&mut partial);
+    assert!(
+        common::eventually(10_000, || matches!(daemon.try_wait(), Ok(Some(_)))),
+        "{}",
+        log()
+    );
+    let elapsed = started.elapsed();
+    assert!(daemon.wait().unwrap().success(), "{}", log());
+    let log = log();
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "stopped by a timeout: {elapsed:?}\n{log}"
+    );
+    assert!(log.contains("service_stopped"), "{log}");
+    for event in ["drain_skipped", "drain_timeout"] {
+        assert!(!log.contains(event), "{event}: {log}");
+    }
+    for (socket, directory) in [(&first, &first_directory), (&second, &second_directory)] {
+        assert!(std::fs::symlink_metadata(socket).is_err());
+        assert!(directory.join("i.sock.lock").is_file());
+    }
 }
 
 /// The composed `bridge-native-daemon` with one `[[producer_ingress]]` entry:

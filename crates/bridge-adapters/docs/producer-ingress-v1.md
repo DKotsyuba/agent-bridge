@@ -73,7 +73,7 @@ the daemon user that no group or other user can write. Mode `2710` owned by
 `daemon-user:peer-group` is the intended layout: the peer account can traverse
 it but not create files.
 
-**Bind sequence.** On start the ingress:
+**Bind sequence.** Each endpoint is prepared as follows:
 
 1. Takes the exclusive `<socket>.lock` (0600). The lock file stays after a stop.
 2. Removes only a positively stale socket of the daemon user: one that is
@@ -88,12 +88,39 @@ it but not create files.
 A live listener, a symlink, another file type or another user's file at the
 path is left untouched and refused.
 
+**Start.** The daemon prepares every entry, in order, before its service
+starts. A prepared endpoint accepts no connection. A peer may connect, but it
+is not read until every entry is prepared and the service and channel run.
+Then all endpoints start serving together and each logs
+`producer_ingress_started`.
+
+If any entry cannot be prepared, the daemon stops with
+`producer_ingress_start_failed`:
+
+- It has not started its service or channel and has served nothing.
+- It has removed every ingress socket it bound and kept the lock files.
+- A peer that connected meanwhile gets no answer.
+
+A later start failure, for example the channel, goes through the stop path
+below.
+
 **Authorization.** Mode and group only make the socket reachable. The
 authorization is the kernel peer UID together with the credential. Avoid
 default ACLs on the directory.
 
-**Stop.** A stop drains in-flight connections for up to five seconds, then
-removes the socket only if it is still the bound inode.
+**Stop.** On SIGTERM or SIGINT, and on a failure after the service started:
+
+1. The daemon fences new service work.
+2. It signals every ingress before waiting for any. Each ingress stops
+   accepting and releases its service reference. It closes, without an
+   answer, every connection still waiting for or reading its request.
+3. The daemon stops the channel without waiting for the ingresses.
+4. Requests already being answered get one shared five-second budget,
+   counted from the signal. A request read after the signal is refused as
+   `unavailable`/`service_stopping`. Only a request being processed holds the
+   service, so an idle, partial or slow client cannot delay the service drain
+   or cause it to be skipped.
+5. Each socket is removed only if it is still the bound inode.
 
 ## Admission order
 

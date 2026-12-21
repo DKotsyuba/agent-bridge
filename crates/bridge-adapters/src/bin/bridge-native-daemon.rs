@@ -31,17 +31,30 @@
 //! refused before any state changes. A different digest is cached once and stays
 //! refused (update its configured digest and restart).
 //!
-//! Optional `[[producer_ingress]]` entries (off when absent) are validated
-//! before anything starts and opened after the channel; each serves one other
-//! local account the narrow producer surface of
-//! [`bridge_adapters::ingress`]. A refused entry stops the daemon before it
-//! serves. SIGTERM/SIGINT stop new service work, then the ingresses and the
-//! channel, end the background refresh and drain the service.
+//! Optional `[[producer_ingress]]` entries are off when absent. Each serves
+//! one other local account the narrow producer surface of
+//! [`bridge_adapters::ingress`].
+//!
+//! - The entries are validated before anything starts.
+//! - All of them are bound and verified before the service starts. A refused
+//!   entry stops the daemon before the service starts or anything is served,
+//!   and removes every ingress socket bound so far.
+//! - They begin serving together once the channel runs.
+//!
+//! SIGTERM/SIGINT and a failure after the service started take the same stop
+//! path:
+//!
+//! 1. Fence new service work.
+//! 2. Signal every ingress: no new connection, no service access, and idle or
+//!    partial readers closed.
+//! 3. Stop the channel without waiting for the ingresses.
+//! 4. Give the ingresses one shared drain budget.
+//! 5. End the background refresh and drain the service.
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bridge_adapters::claude::{ClaudeLaterCarrier, ClaudeTiming};
 use bridge_adapters::codex::{CodexQueueCarrier, DEFAULT_HELPER_TIMEOUT};
@@ -50,6 +63,7 @@ use bridge_adapters::native_config::NativeConfig;
 use bridge_adapters::registry::LEGACY_OWNER_RELAYS_PREFIX;
 use bridge_adapters::server::{ChannelServer, Custody, LateCustody, private_directory};
 use bridge_adapters::{Registry, refresh_executables, stop_executable_refresh};
+use bridge_core::Running;
 use bridge_core::dispatch::DispatchTiming;
 use bridge_core::service::{self};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -58,6 +72,45 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 fn fail(event: &str, detail: &str) -> ExitCode {
     service::log_event("error", event, &[("detail", detail)]);
     ExitCode::FAILURE
+}
+
+/// The single stop path, for a signal and for a failure after the service
+/// started.
+///
+/// 1. Fence new service work at once.
+/// 2. Signal every ingress before waiting for any. Each stops accepting,
+///    releases the service and closes its idle or partial readers.
+/// 3. Stop the channel without waiting for the ingresses.
+/// 4. Finish the ingresses within one drain budget that started at the
+///    signal.
+/// 5. End the background refresh and join the service, which logs
+///    `drain_skipped` only if something still shares it.
+fn stop_serving(
+    running: Arc<Running>,
+    channel: Option<ChannelServer>,
+    ingresses: Vec<ProducerIngress>,
+    registry: &Arc<Mutex<Registry>>,
+) {
+    running.shutdown();
+    for ingress in &ingresses {
+        ingress.signal_stop();
+    }
+    let deadline = Instant::now() + ingress::DRAIN_TIMEOUT;
+    if let Some(channel) = channel {
+        channel.stop();
+    }
+    for ingress in ingresses {
+        ingress.finish_stop(deadline);
+    }
+    stop_executable_refresh(registry);
+    match Arc::try_unwrap(running) {
+        Ok(running) => running.join(),
+        Err(_) => service::log_event(
+            "warn",
+            "drain_skipped",
+            &[("reason", "service still shared")],
+        ),
+    }
 }
 
 /// Counts or disposes exact operator-confirmed retirements using the configured store.
@@ -239,6 +292,13 @@ fn main() -> ExitCode {
             return fail("signal_registration_failed", "signal handlers unavailable");
         }
     }
+    // Every ingress is bound and verified before the service starts, and none
+    // serves before all are ready; a failure here starts nothing and removes
+    // every ingress socket bound so far.
+    let prepared = match ingress::prepare_all(&ingress_entries) {
+        Ok(prepared) => prepared,
+        Err(error) => return fail("producer_ingress_start_failed", &error.to_string()),
+    };
     let running = match service::start_with_carriers(
         config.core,
         vec![Box::new(codex), Box::new(claude), Box::new(opencode)],
@@ -257,22 +317,20 @@ fn main() -> ExitCode {
     ) {
         Ok(channel) => channel,
         Err(error) => {
-            running.shutdown();
-            return fail("channel_start_failed", &error.to_string());
+            let code = fail("channel_start_failed", &error.to_string());
+            drop(prepared);
+            stop_serving(running, None, Vec::new(), &registry);
+            return code;
         }
     };
-    let mut ingresses = Vec::with_capacity(ingress_entries.len());
-    for entry in &ingress_entries {
-        match ProducerIngress::start(entry, Arc::clone(&running)) {
-            Ok(ingress) => ingresses.push(ingress),
-            Err(error) => {
-                running.shutdown();
-                ingresses.into_iter().for_each(ProducerIngress::stop);
-                channel.stop();
-                return fail("producer_ingress_start_failed", &error.to_string());
-            }
+    let ingresses = match ProducerIngress::serve_all(prepared, &running) {
+        Ok(ingresses) => ingresses,
+        Err(error) => {
+            let code = fail("producer_ingress_start_failed", &error.to_string());
+            stop_serving(running, Some(channel), Vec::new(), &registry);
+            return code;
         }
-    }
+    };
     service::log_event("info", "native_daemon_started", &[]);
     let mut ticks = 0u32;
     while running.is_running() && !terminate.load(Ordering::SeqCst) {
@@ -285,17 +343,6 @@ fn main() -> ExitCode {
             refresh_executables(&registry);
         }
     }
-    running.shutdown();
-    ingresses.into_iter().for_each(ProducerIngress::stop);
-    channel.stop();
-    stop_executable_refresh(&registry);
-    match Arc::try_unwrap(running) {
-        Ok(running) => running.join(),
-        Err(_) => service::log_event(
-            "warn",
-            "drain_skipped",
-            &[("reason", "service still shared")],
-        ),
-    }
+    stop_serving(running, Some(channel), ingresses, &registry);
     ExitCode::SUCCESS
 }

@@ -24,13 +24,29 @@
 //! peer account (inherited from a set-group-ID directory, or assigned when the
 //! daemon is a member). Mode and group only make the socket reachable; the
 //! kernel UID check and the credential are the authorization.
+//!
+//! Lifecycle:
+//!
+//! - **Start** has two steps. [`prepare_all`] binds and verifies every
+//!   endpoint without serving any. [`ProducerIngress::serve_all`] then enables
+//!   them together, so a start that fails part-way has served nothing and
+//!   leaves no socket behind.
+//! - **Stop** also has two steps, so a daemon never waits for one ingress
+//!   before signalling the next or stopping its other servers.
+//!   [`ProducerIngress::signal_stop`] stops accepting, releases the service
+//!   and closes every connection still reading its request.
+//!   [`ProducerIngress::finish_stop`] waits for requests already being
+//!   answered, up to a deadline the caller shares across ingresses.
+//! - **Service reference.** Only a request being processed holds the service,
+//!   so idle, partial or slow clients cannot keep it alive past its drain.
 
+use std::collections::HashMap;
 use std::io::{self, BufReader};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -65,8 +81,10 @@ const MAX_CONNECTIONS: usize = 16;
 /// Budget for the request line (first byte and whole line) and the response.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Longest wait for in-flight connections when an ingress stops.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait, from the stop signal, for requests still being answered.
+/// A daemon gives one such budget to all of its ingresses together. Idle and
+/// partial readers are closed at the signal and never wait for it.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Mode of the bound socket: the daemon user and the socket group may connect.
 const SOCKET_MODE: u32 = 0o660;
@@ -135,37 +153,92 @@ pub fn validate(
     Ok(())
 }
 
-/// A running producer ingress listener; dropping it stops it like
+/// A bound and verified producer ingress endpoint that serves nothing yet.
+///
+/// A peer may already connect, but no connection is accepted or read until
+/// [`ProducerIngress::serve_all`] enables every endpoint of one start
+/// together. Dropping it, for example because a later endpoint failed, closes
+/// it unserved (a peer that connected meanwhile gets no answer) and removes the
+/// socket if it is still the bound inode; the lock file is kept.
+pub struct PreparedIngress {
+    /// The configuration it was prepared from.
+    config: IngressConfig,
+    /// The bound non-blocking listener; taken when serving starts.
+    listener: Option<UnixListener>,
+    /// Socket inode identity, so only this endpoint is ever removed.
+    identity: (u64, u64),
+    /// Exclusive `<socket>.lock`; moves to the serving ingress.
+    lock: Option<std::fs::File>,
+}
+
+/// A serving producer ingress endpoint; dropping it stops it like
 /// [`ProducerIngress::stop`].
 pub struct ProducerIngress {
-    /// The bound socket path.
-    socket: PathBuf,
+    /// The configuration it serves.
+    config: IngressConfig,
     /// Socket inode identity, so a stop removes only this endpoint.
     identity: (u64, u64),
     /// State shared with the accept and connection threads.
     state: Arc<IngressState>,
-    /// The accept loop.
+    /// The accept loop; `None` once the stop has completed.
     accept: Option<JoinHandle<()>>,
     /// Exclusive `<socket>.lock`, held for the ingress's whole life.
-    _lock: std::fs::File,
+    _lock: Option<std::fs::File>,
 }
 
-/// Shared state of one running ingress.
+/// Shared state of one serving ingress.
 struct IngressState {
     /// The only kernel peer UID served.
     peer_uid: u32,
     /// Publisher identity every credential must authenticate as.
     publisher: String,
-    /// The core service; its storage lock also fences its stop.
-    service: Arc<Running>,
+    /// The core service until the stop signal. A connection takes it only
+    /// while processing a request that it has completely read, so no idle,
+    /// partial or slow client keeps the service alive past its drain.
+    service: Mutex<Option<Arc<Running>>>,
+    /// Set once for every endpoint of one start after all are ready; nothing
+    /// is accepted before.
+    enabled: Arc<AtomicBool>,
     /// Cleared to stop accepting.
     accepting: AtomicBool,
     /// Connections being served.
     active: AtomicUsize,
+    /// Admitted connections whose read half the stop signal shuts down.
+    readers: Mutex<Readers>,
 }
 
-impl ProducerIngress {
-    /// Binds `config.socket` and starts serving it against `service`.
+/// Registry of admitted connections, so a stop can close every connection
+/// that is still reading its request.
+#[derive(Default)]
+struct Readers {
+    /// Set by the stop signal; a connection admitted later is closed at once.
+    closed: bool,
+    /// Key of the next registered connection.
+    next: u64,
+    /// A clone of each admitted stream by key.
+    streams: HashMap<u64, UnixStream>,
+}
+
+/// Locks `mutex`, recovering the guard if a thread panicked while holding it.
+/// Each guarded update is a single assignment, insertion or removal, so the
+/// data stays consistent.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Prepares every entry in order without serving any.
+///
+/// # Errors
+///
+/// The first entry that cannot be prepared; every endpoint prepared before it
+/// is closed unserved and its socket removed, so a failed start leaves nothing
+/// bound.
+pub fn prepare_all(entries: &[IngressConfig]) -> io::Result<Vec<PreparedIngress>> {
+    entries.iter().map(PreparedIngress::prepare).collect()
+}
+
+impl PreparedIngress {
+    /// Binds and verifies `config.socket` without serving it.
     ///
     /// Takes `<socket>.lock` first (a second live server refuses before
     /// anything is inspected), removes only a positively stale socket of this
@@ -178,7 +251,7 @@ impl ProducerIngress {
     /// An unsafe or missing directory, a live or foreign path, a group the
     /// kernel refuses to assign, or any I/O failure. A socket bound by this
     /// call is removed again when a later step fails.
-    pub fn start(config: &IngressConfig, service: Arc<Running>) -> io::Result<ProducerIngress> {
+    pub fn prepare(config: &IngressConfig) -> io::Result<PreparedIngress> {
         let directory = config
             .socket
             .parent()
@@ -189,83 +262,193 @@ impl ProducerIngress {
         let listener = UnixListener::bind(&config.socket)?;
         let bound = std::fs::symlink_metadata(&config.socket)?;
         let identity = (bound.dev(), bound.ino());
-        let prepared = assign_group_and_mode(&config.socket, identity, owner, config.socket_gid)
-            .and_then(|()| listener.set_nonblocking(true));
-        if let Err(error) = prepared {
-            remove_if_same(&config.socket, identity);
-            return Err(error);
+        // From here a failure drops `prepared`, which removes the socket.
+        let prepared = PreparedIngress {
+            config: config.clone(),
+            listener: Some(listener),
+            identity,
+            lock: Some(lock),
+        };
+        assign_group_and_mode(&config.socket, identity, owner, config.socket_gid)?;
+        if let Some(listener) = &prepared.listener {
+            listener.set_nonblocking(true)?;
         }
+        Ok(prepared)
+    }
+
+    /// The bound socket path.
+    pub fn socket(&self) -> &Path {
+        &self.config.socket
+    }
+}
+
+impl Drop for PreparedIngress {
+    /// Closes an endpoint that never served and removes its socket if it is
+    /// still the bound inode; nothing to do once serving took it over.
+    fn drop(&mut self) {
+        if let Some(listener) = self.listener.take() {
+            drop(listener);
+            remove_if_same(&self.config.socket, self.identity);
+        }
+    }
+}
+
+impl ProducerIngress {
+    /// Prepares one endpoint and serves it against `service`:
+    /// [`PreparedIngress::prepare`], then [`ProducerIngress::serve_all`].
+    ///
+    /// # Errors
+    ///
+    /// As for those two steps; nothing is left bound or served.
+    pub fn start(config: &IngressConfig, service: Arc<Running>) -> io::Result<ProducerIngress> {
+        let prepared = PreparedIngress::prepare(config)?;
+        ProducerIngress::serve_all(vec![prepared], &service)?
+            .pop()
+            .ok_or_else(|| io::Error::other("producer ingress did not start"))
+    }
+
+    /// Serves every prepared endpoint against `service`, all at once.
+    ///
+    /// Each endpoint first gets its accept thread, and no thread accepts a
+    /// connection before all exist. A failure therefore serves nothing: the
+    /// endpoints that already have a thread are stopped, the rest are closed,
+    /// and every socket is removed. Once all serve, one
+    /// `producer_ingress_started` line is logged per endpoint.
+    ///
+    /// # Errors
+    ///
+    /// A thread that cannot be created.
+    pub fn serve_all(
+        prepared: Vec<PreparedIngress>,
+        service: &Arc<Running>,
+    ) -> io::Result<Vec<ProducerIngress>> {
+        let enabled = Arc::new(AtomicBool::new(false));
+        let mut started = Vec::with_capacity(prepared.len());
+        for endpoint in prepared {
+            // On an error, `started` and the remaining endpoints are dropped.
+            started.push(ProducerIngress::spawn(endpoint, service, &enabled)?);
+        }
+        enabled.store(true, Ordering::SeqCst);
+        for ingress in &started {
+            let config = &ingress.config;
+            log_event(
+                "info",
+                "producer_ingress_started",
+                &[
+                    ("socket", &config.socket.display().to_string()),
+                    ("peer_uid", &config.peer_uid.to_string()),
+                    ("socket_gid", &config.socket_gid.to_string()),
+                    ("publisher", &config.publisher),
+                ],
+            );
+        }
+        Ok(started)
+    }
+
+    /// Gives one prepared endpoint its accept thread, which accepts nothing
+    /// until `enabled` is set. A thread that cannot be created closes the
+    /// endpoint and removes its socket.
+    fn spawn(
+        mut prepared: PreparedIngress,
+        service: &Arc<Running>,
+        enabled: &Arc<AtomicBool>,
+    ) -> io::Result<ProducerIngress> {
+        let Some(listener) = prepared.listener.take() else {
+            return Err(io::Error::other(
+                "producer ingress endpoint is not prepared",
+            ));
+        };
         let state = Arc::new(IngressState {
-            peer_uid: config.peer_uid,
-            publisher: config.publisher.clone(),
-            service,
+            peer_uid: prepared.config.peer_uid,
+            publisher: prepared.config.publisher.clone(),
+            service: Mutex::new(Some(Arc::clone(service))),
+            enabled: Arc::clone(enabled),
             accepting: AtomicBool::new(true),
             active: AtomicUsize::new(0),
+            readers: Mutex::new(Readers::default()),
         });
         let accept_state = Arc::clone(&state);
         let accept = std::thread::Builder::new()
             .name("bridge-producer-ingress".into())
             .spawn(move || accept_loop(listener, accept_state));
-        let accept = match accept {
-            Ok(accept) => accept,
+        match accept {
+            Ok(accept) => Ok(ProducerIngress {
+                config: prepared.config.clone(),
+                identity: prepared.identity,
+                state,
+                accept: Some(accept),
+                _lock: prepared.lock.take(),
+            }),
             Err(error) => {
-                remove_if_same(&config.socket, identity);
-                return Err(error);
+                // The listener went with the unspawned closure.
+                remove_if_same(&prepared.config.socket, prepared.identity);
+                Err(error)
             }
-        };
-        log_event(
-            "info",
-            "producer_ingress_started",
-            &[
-                ("socket", &config.socket.display().to_string()),
-                ("peer_uid", &config.peer_uid.to_string()),
-                ("socket_gid", &config.socket_gid.to_string()),
-                ("publisher", &config.publisher),
-            ],
-        );
-        Ok(ProducerIngress {
-            socket: config.socket.clone(),
-            identity,
-            state,
-            accept: Some(accept),
-            _lock: lock,
-        })
+        }
     }
 
     /// The bound socket path.
     pub fn socket(&self) -> &Path {
-        &self.socket
+        &self.config.socket
     }
 
-    /// Stops accepting, waits up to five seconds for in-flight connections and
-    /// removes the socket only if it is still the inode this ingress bound.
-    /// The lock file is kept, as for the other endpoints.
-    pub fn stop(mut self) {
-        self.shutdown();
-    }
-
-    /// Shared stop logic for [`ProducerIngress::stop`] and drop; idempotent.
-    fn shutdown(&mut self) {
+    /// Starts the stop without waiting, so several endpoints and the other
+    /// servers of a daemon stop together.
+    ///
+    /// No further connection is accepted. The service is released, so a
+    /// request read after this point is refused as `service_stopping`. Every
+    /// admitted connection has its read half shut down: one that is still
+    /// waiting for or reading its request ends at once without an answer,
+    /// while a request already read is still answered. Idempotent.
+    pub fn signal_stop(&self) {
         self.state.accepting.store(false, Ordering::SeqCst);
+        let released = lock(&self.state.service).take();
+        drop(released);
+        let mut readers = lock(&self.state.readers);
+        readers.closed = true;
+        for stream in readers.streams.values() {
+            let _ = stream.shutdown(std::net::Shutdown::Read);
+        }
+    }
+
+    /// Completes the stop by `deadline`.
+    ///
+    /// Signals the stop if that has not happened yet and joins the accept
+    /// thread. It then waits until `deadline` for connections still being
+    /// answered, logging `producer_ingress_drain_timeout` if any remain.
+    /// Finally it removes the socket only if it is still the inode this
+    /// ingress bound. The lock file is kept, as for the other endpoints.
+    pub fn finish_stop(mut self, deadline: Instant) {
+        self.finish(deadline);
+    }
+
+    /// Stops now: [`ProducerIngress::signal_stop`], then
+    /// [`ProducerIngress::finish_stop`] within [`DRAIN_TIMEOUT`].
+    pub fn stop(self) {
+        self.finish_stop(Instant::now() + DRAIN_TIMEOUT);
+    }
+
+    /// Shared completion of the stop methods and drop; idempotent.
+    fn finish(&mut self, deadline: Instant) {
+        self.signal_stop();
         let Some(accept) = self.accept.take() else {
             return;
         };
         let _ = accept.join();
-        let deadline = Instant::now() + DRAIN_TIMEOUT;
         while self.state.active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         if self.state.active.load(Ordering::SeqCst) > 0 {
             log_event("warn", "producer_ingress_drain_timeout", &[]);
         }
-        remove_if_same(&self.socket, self.identity);
+        remove_if_same(&self.config.socket, self.identity);
     }
 }
 
 impl Drop for ProducerIngress {
-    /// Stops like [`ProducerIngress::stop`].
+    /// Stops like [`ProducerIngress::stop`] unless the stop already completed.
     fn drop(&mut self) {
-        self.shutdown();
+        self.finish(Instant::now() + DRAIN_TIMEOUT);
     }
 }
 
@@ -404,16 +587,21 @@ fn remove_if_same(socket: &Path, identity: (u64, u64)) {
     }
 }
 
-/// Accepts until stopped. The kernel peer UID of each connection is checked
-/// before a byte is read and before it takes a serving slot; any other user is
-/// closed unanswered and counted in a log line written at most once a second.
-/// At most [`MAX_CONNECTIONS`] connections are served at once; while all are
-/// busy nothing is accepted.
+/// Accepts until stopped, and nothing before every endpoint of the start is
+/// enabled.
+///
+/// The kernel peer UID of each connection is checked before a byte is read
+/// and before the connection takes a serving slot. Any other user is closed
+/// unanswered and counted in a log line written at most once a second. At
+/// most [`MAX_CONNECTIONS`] connections are served at once; while all are busy
+/// nothing is accepted.
 fn accept_loop(listener: UnixListener, state: Arc<IngressState>) {
     let mut refused: u64 = 0;
     let mut logged: Option<Instant> = None;
     while state.accepting.load(Ordering::SeqCst) {
-        if state.active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+        if !state.enabled.load(Ordering::SeqCst)
+            || state.active.load(Ordering::SeqCst) >= MAX_CONNECTIONS
+        {
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
@@ -443,26 +631,55 @@ fn accept_loop(listener: UnixListener, state: Arc<IngressState>) {
     }
 }
 
-/// Releases one serving slot when its connection ends, also on a panic.
-struct SlotGuard(Arc<IngressState>);
+/// Releases one serving slot and its reader registration when its connection
+/// ends, also on a panic.
+struct SlotGuard {
+    /// State owning the slot counter and the reader registry.
+    state: Arc<IngressState>,
+    /// Reader registry key, once registered.
+    reader: Option<u64>,
+}
 
 impl Drop for SlotGuard {
-    /// Returns the slot; never panics.
+    /// Unregisters the reader and returns the slot; never panics.
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::SeqCst);
+        if let Some(key) = self.reader {
+            lock(&self.state.readers).streams.remove(&key);
+        }
+        self.state.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Serves one admitted connection on its own thread; if no thread can be
-/// created the connection is closed and its slot returned.
+/// Serves one admitted connection on its own thread.
+///
+/// The connection is first registered so the stop signal can shut its read
+/// half down. A connection admitted after the signal, one that cannot be
+/// registered, or one for which no thread can be created is closed unanswered
+/// and its slot returned.
 fn spawn_connection(stream: UnixStream, state: &Arc<IngressState>) {
     state.active.fetch_add(1, Ordering::SeqCst);
-    let guard = SlotGuard(Arc::clone(state));
+    let mut guard = SlotGuard {
+        state: Arc::clone(state),
+        reader: None,
+    };
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    {
+        let mut readers = lock(&state.readers);
+        if readers.closed {
+            return;
+        }
+        let key = readers.next;
+        readers.next = key.wrapping_add(1);
+        readers.streams.insert(key, clone);
+        guard.reader = Some(key);
+    }
     let spawned = std::thread::Builder::new()
         .name("bridge-ingress-conn".into())
         .spawn(move || {
             let guard = guard;
-            serve(stream, &guard.0);
+            serve(stream, &guard.state);
         });
     // On failure the closure, its stream and its guard are dropped.
     drop(spawned);
@@ -532,11 +749,17 @@ fn request_id_of(line: &str) -> String {
 }
 
 /// Authenticates the configured publisher, then dispatches only the served
-/// operations. Everything runs under the core storage lock, which also fences
-/// the service stop exactly as on the core socket.
+/// operations.
+///
+/// The service is taken for this request only and is released before the
+/// answer is written. After the stop signal it is gone, and the request is
+/// refused as `service_stopping`. Everything runs under the core storage lock,
+/// which also fences the service stop exactly as on the core socket.
 fn handle(state: &IngressState, request: &Request) -> Result<OperationResult, ApiError> {
+    let Some(service) = lock(&state.service).clone() else {
+        return Err(refusal(ErrorClass::Unavailable, "service_stopping"));
+    };
     let credential = request.credential.expose();
-    let service = &state.service;
     service.with_storage(|storage| {
         if !service.is_running() {
             return Err(refusal(ErrorClass::Unavailable, "service_stopping"));
