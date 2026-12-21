@@ -4783,6 +4783,178 @@ argv.claude-code = ["{exe}", "memory"]
         }
     }
 
+    /// The largest possible Pull reservation and the largest single Push frame
+    /// with its note fit together in the bounded hook reply. Every size comes
+    /// from the real configuration, protocol and framing bounds, so raising a
+    /// limit makes this fail instead of silently overflowing the reply.
+    #[test]
+    fn maximum_pull_reservation_and_push_frame_fit_the_hook_reply_bound() {
+        use bridge_core::dispatch::MAX_HOOK_RESERVED_WIRE_BYTES;
+        use bridge_core::framing::{MAX_FRAMED_BYTES, MAX_RECIPIENT_NOTE_BYTES, RecipientNote};
+        use bridge_protocol::pull::MAX_PULL_ITEMS;
+
+        let items = MAX_PLAN_PULLS * MAX_PULL_ITEMS;
+        let budget = MAX_BUDGET_BYTES as usize;
+        assert!(budget >= items, "every item needs at least one byte");
+        let per_item = budget / items;
+        let extra = budget % items;
+        let items: Vec<PullItem> = (0..items)
+            .map(|index| {
+                let bytes = per_item + if index < extra { 1 } else { 0 };
+                PullItem::new("test.item", "\"".repeat(bytes)).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.text.as_str().len())
+                .sum::<usize>(),
+            budget
+        );
+        let text = items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let pulled = Pulled {
+            text,
+            pending: Vec::new(),
+            reply_by: Instant::now(),
+            completion: None,
+        };
+        let reservation = pulled.reserved_wire_bytes();
+        // Quotes and the separator are the worst JSON escaping: twice-escaped
+        // text is exactly the reservation the reply accounting sets aside.
+        let doubled = serde_json::to_vec(&format!("{}\n\n", pulled.text()))
+            .unwrap()
+            .len()
+            * 2;
+        assert_eq!(reservation, doubled, "reservation covers escaping");
+
+        // The largest frame manifest plus the largest configured note budget.
+        let manifest = "\"".repeat(MAX_FRAMED_BYTES);
+        let note_text = "\"".repeat(MAX_RECIPIENT_NOTE_BYTES - 1);
+        let note = RecipientNote::new(&note_text).unwrap();
+        assert_eq!(note.framed_bytes(), MAX_RECIPIENT_NOTE_BYTES);
+        let manifest_wire = serde_json::to_vec(&manifest).unwrap().len() * 2;
+        let note_wire = note.framed_bytes() * 4;
+        let push_frame = manifest_wire + note_wire;
+        let total = reservation + push_frame;
+        assert!(
+            total <= MAX_HOOK_RESERVED_WIRE_BYTES,
+            "pull reservation {reservation} + push frame {push_frame} = {total} exceeds {}",
+            MAX_HOOK_RESERVED_WIRE_BYTES
+        );
+    }
+
+    /// Repeats of the accepted completion that are sent before the hook reads
+    /// the `inject` reply are already buffered when confirmation starts; up to
+    /// [`MAX_COMPLETION_REPEATS`] are consumed there, with one Push effect and
+    /// one confirmed reply.
+    #[test]
+    fn buffered_completion_repeats_are_consumed_within_their_bound() {
+        let (sink, channel) = bound_channel();
+        let state = channel.pull.as_deref().unwrap();
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = draining();
+        let planned = state
+            .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+            .unwrap();
+        let ticks = state.memory().clock;
+        let stored = || {
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .unwrap()
+                .plan()
+                .pulls
+                .iter()
+                .map(|pull| pull.request.last_delivered.is_some())
+                .collect::<Vec<_>>()
+        };
+        let (daemon, hook) = UnixStream::pair().unwrap();
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let lines = std::thread::scope(|scope| {
+            let client = scope.spawn(move || {
+                let mut hook_in = BufReader::new(hook.try_clone().unwrap());
+                let mut hook = hook;
+                let HookReply::Plan(plan) = received(&mut hook_in) else {
+                    panic!("expected a plan");
+                };
+                let pulls = &plan.pulls;
+                let results = vec![
+                    reply(&pulls[0], PullStatus::Ok, &["brief"], cookie("m1")),
+                    reply(&pulls[1], PullStatus::Empty, &[], cookie("q1")),
+                ];
+                let line = completion_line(&plan.event_key, results);
+                let mut batch = line.clone();
+                for _ in 0..MAX_COMPLETION_REPEATS {
+                    batch.extend_from_slice(&line);
+                }
+                hook.write_all(&batch).unwrap();
+                written_tx.send(()).unwrap();
+                let mut lines = vec![HookReply::Plan(plan)];
+                let mut text = String::new();
+                while std::io::BufRead::read_line(&mut hook_in, &mut text).unwrap_or(0) > 0 {
+                    let reply = decode_hook_reply(&text).unwrap();
+                    if let HookReply::Channel(ChannelResponse::Inject { digest, .. }) = &reply {
+                        hook.write_all(&flushed_line(digest)).unwrap();
+                    }
+                    lines.push(reply);
+                    text.clear();
+                }
+                lines
+            });
+            let mut writer = daemon.try_clone().unwrap();
+            let mut reader = BufReader::new(daemon);
+            planned.write_plan(&mut writer).unwrap();
+            written_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("hook buffered its completion and repeats");
+            let mut received = Received::default();
+            let pulled = planned
+                .receive_completion(&mut reader, || Some(3), &mut received)
+                .expect("completion accepted");
+            assert!(
+                !reader.buffer().is_empty(),
+                "repeats are already buffered before the inject reply"
+            );
+            let step = Step::Pulled(pulled.accepted(received.completion));
+            let peer = crate::os::PeerIdentity {
+                pid: std::process::id(),
+                uid: 0,
+            };
+            reply_hook(
+                &channel,
+                peer,
+                Harness::CLAUDE_CODE,
+                &root,
+                step,
+                &mut reader,
+                &mut writer,
+            );
+            drop((reader, writer));
+            client.join().unwrap()
+        });
+        assert!(
+            matches!(
+                lines.as_slice(),
+                [
+                    HookReply::Plan(_),
+                    HookReply::Channel(ChannelResponse::Inject { stdout, .. })
+                ] if stdout.matches("brief").count() == 1
+                    && stdout.matches("queued push").count() == 1
+            ),
+            "one inject reply carries the pulled item and one Push frame"
+        );
+        assert_eq!(state.memory().clock - ticks, 2, "one confirmation commits");
+        assert_eq!(stored(), [true, true]);
+        assert_eq!(
+            sink.queued_state(),
+            (DeliveryState::HookSubmitted, "hook_submitted".into())
+        );
+        assert_eq!(state.memory().active, 0);
+    }
+
     /// A completion on a connection other than its plan's is refused before
     /// anything is admitted, even byte-identical to an accepted one: it
     /// drains, writes, commits and confirms nothing.
@@ -4866,6 +5038,107 @@ argv.claude-code = ["{exe}", "memory"]
             } else {
                 assert_eq!(attempt, "outcome_unknown");
             }
+        }
+    }
+
+    /// A late or invalid shadow completion never authorizes repeat tolerance:
+    /// a byte-identical line after it is read as the confirmation itself and
+    /// fails to match, so a matching `flushed` cannot confirm the Push frame.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shadow_completion_repeats_are_not_tolerated_after_late_or_invalid_completion() {
+        for (case, late) in [("late", true), ("invalid", false)] {
+            let (sink, channel) = system_store_channel(6000, true);
+            let state = channel.pull.as_deref().unwrap();
+            let root = draining();
+            let harness = Harness::CLAUDE_CODE;
+            let ask = PullAsk {
+                offer: PullOffer {
+                    generation: 11,
+                    ..OFFER
+                },
+                ..deliver()
+            };
+            let mut planned = state
+                .plan(harness, &root, &payload(root.kind, None), ask, 3)
+                .unwrap();
+            let window = state.shadow_window(harness, root.kind, ask);
+            if late {
+                planned.budget_end = Instant::now()
+                    .checked_sub(Duration::from_millis(REPORT_MARGIN_MS + 1))
+                    .unwrap();
+            }
+            let pulls = &planned.plan().pulls;
+            let results = vec![reply(
+                &pulls[0],
+                PullStatus::Ok,
+                &["shadow item"],
+                cookie("shadow cookie"),
+            )];
+            let key = if late {
+                planned.plan().event_key.as_str()
+            } else {
+                "ev-foreign"
+            };
+            let line = completion_line(key, results);
+            let (daemon_in, hook_out) = UnixStream::pair().unwrap();
+            let (daemon_out, hook_in) = UnixStream::pair().unwrap();
+            let client = std::thread::spawn(move || {
+                let mut hook_out = hook_out;
+                let mut hook_in = BufReader::new(hook_in);
+                let mut text = String::new();
+                assert!(std::io::BufRead::read_line(&mut hook_in, &mut text).unwrap() > 0);
+                let plan = decode_hook_reply(&text).unwrap();
+                assert!(matches!(plan, HookReply::Plan(_)));
+                let mut lines = vec![plan];
+                // The invalid or late completion and its byte-identical repeat
+                // arrive before the hook reads the reply.
+                hook_out.write_all(&line).unwrap();
+                hook_out.write_all(&line).unwrap();
+                loop {
+                    text.clear();
+                    if std::io::BufRead::read_line(&mut hook_in, &mut text).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let reply = decode_hook_reply(&text).unwrap();
+                    if let HookReply::Channel(ChannelResponse::Inject { digest, .. }) = &reply {
+                        let _ = hook_out.write_all(&flushed_line(digest));
+                    }
+                    lines.push(reply);
+                }
+                lines
+            });
+            let mut reader = BufReader::new(daemon_in);
+            let mut writer = daemon_out;
+            let step = planned.exchange_step(&mut reader, &mut writer, || Some(3), window);
+            reply_hook(
+                &channel,
+                crate::os::PeerIdentity {
+                    pid: std::process::id(),
+                    uid: 0,
+                },
+                harness,
+                &root,
+                step,
+                &mut reader,
+                &mut writer,
+            );
+            drop((reader, writer));
+            let lines = client.join().unwrap();
+            assert!(
+                matches!(
+                    lines.as_slice(),
+                    [
+                        HookReply::Plan(_),
+                        HookReply::Channel(ChannelResponse::Inject { stdout, .. })
+                    ] if stdout.matches("queued push").count() == 1
+                        && !stdout.contains("shadow item")
+                ),
+                "{case}: one Push reply"
+            );
+            assert_eq!(sink.drains.load(Ordering::SeqCst), 1, "{case}");
+            assert_eq!(sink.queued_state().1, "outcome_unknown", "{case}");
+            assert_eq!(state.mode_memory(PullMode::Shadow).active, 0, "{case}");
         }
     }
 
