@@ -310,10 +310,22 @@ daemon's 100 ms floor bounds planning, not the plan. A run whose reply is not
 complete and whose producer has
 not exited by then, or whose output is oversized, is killed with its whole process
 group and reaped; only a reply valid for its own request from a successful exit is
-reported, every other run as a closed failure class. The hook then sends one `pull_complete` with one result per planned
+reported, every other run as a closed failure class. The hook then sends its `pull_complete` with one result per planned
 producer on the same connection and handles the following `ok`, `inject` (print,
-flush, `flushed`) or refusal exactly as an ordinary hook reply. It never retries
-a plan, and one producer's request or reply never reaches another producer.
+flush, `flushed`) or refusal exactly as an ordinary hook reply. A plan is never
+retried, and one producer's request or reply never reaches another producer.
+
+After replying `inject`, while waiting for `Flushed`, the daemon consumes at
+most two byte-identical repeats of the accepted `pull_complete` line including
+its trailing LF on the same connection. Repeats produce no output, no second
+drain, no cookie change and no confirmation-deadline reset; all share the
+original absolute confirmation deadline. A third repeat, a foreign or
+conflicting completion, a mismatched `Flushed`, EOF or timeout leaves submitted
+frames unconfirmed (`OutcomeUnknown`) and commits no delivered-item cookie; an
+`empty` update already committed at assembly remains. There is no confirmation
+slot after `ok`, and a `pull_complete` on a fresh connection with no plan is
+refused. Wire shapes are unchanged; this is not retry advice or a durable replay
+path. System mode remains shadow-only.
 
 ### Run receipt projection (`run_bind_v1`)
 

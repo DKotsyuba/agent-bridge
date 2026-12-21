@@ -89,6 +89,17 @@ source, and the crates are not published to crates.io.
 
 ### Fixed
 
+- Pull completion handling accepts at most two byte-identical repeats of an
+  accepted `pull_complete` line including its trailing LF on the same
+  connection, only after replying `inject` while waiting for `Flushed`.
+  Repeats produce no output, no second drain, no cookie change and no
+  confirmation-deadline reset and share the original absolute deadline. A third repeat, foreign or
+  conflicting completion, mismatched `Flushed`, EOF or timeout leaves submitted
+  frames unconfirmed (`OutcomeUnknown`) with no delivered-item cookie commit
+  (previously committed `empty` updates remain). `ok` has no confirmation slot;
+  a fresh connection carrying `pull_complete` with no plan is refused. Wire
+  shapes are unchanged; there is no retry advice, durable replay or system-mode
+  deliver (system remains shadow-only).
 - Hook admission frames send only registry selectors: `hook_event_name`,
   `session_id`, `agent_id`, `tool_use_id`, `tool_name`, `notification_type`,
   `transcript_path` and `source` with their original JSON values (a malformed

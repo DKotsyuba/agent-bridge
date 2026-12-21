@@ -22,7 +22,19 @@ Bridge alone delivers context. A pull producer only answers the request it recei
 1. The hook starts the producer, writes exactly one request line (frame plus one LF) to its stdin and then **closes stdin**. `serve_once` reads until EOF and would otherwise wait.
 2. The producer writes exactly one reply line to stdout and exits. The reply must end with exactly one LF and have no bytes after it; a missing final LF, trailing bytes or a second line is an invalid reply. `deadline_ms` is its time budget, and the producer must exit with status 0 within it; stderr is discarded, never captured.
 3. Frames are single UTF-8 JSON objects without raw CR or LF, without trailing data, and without duplicate keys at any depth (the same strict framing as wire v1). Errors carry only static field names and reasons, never input text.
-4. No line, an invalid line, a mismatched `request_id`, a nonzero exit or signal, or a missed deadline is a failed pull: nothing is delivered and the stored cookie is unchanged. The hook kills the timed-out producer's whole process group and reaps it; nothing is retried. A producer that cannot answer writes `status: "unavailable"` instead.
+4. No line, an invalid line, a mismatched `request_id`, a nonzero exit or signal, or a missed deadline is a failed pull: nothing is delivered and the stored cookie is unchanged. The hook kills the timed-out producer's whole process group and reaps it; no producer run is retried. A producer that cannot answer writes `status: "unavailable"` instead.
+
+After replying `inject`, while waiting for `Flushed`, the daemon consumes at
+most two byte-identical repeats of the accepted `pull_complete` line including
+its trailing LF on the same connection. Repeats produce no output, no second
+drain, no cookie change and no confirmation-deadline reset; all share the
+original absolute confirmation deadline. A third repeat, a foreign or
+conflicting completion, a mismatched `Flushed`, EOF or timeout leaves submitted
+frames unconfirmed (`OutcomeUnknown`) and commits no delivered-item cookie; an
+`empty` update already committed at assembly remains. There is no confirmation
+slot after `ok`, and a `pull_complete` on a fresh connection with no plan is
+refused. Wire shapes are unchanged; this is not retry advice or a durable replay
+path. System mode remains shadow-only.
 
 ## Request
 
