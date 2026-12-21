@@ -6890,28 +6890,29 @@ fn real_memory_cli_primary_session_start_matches_legacy_brief() {
     let setup_state = private("setup-state");
     let bridge_state = private("bridge-state");
     let legacy_state = private("legacy-state");
+    let legacy_search_state = private("legacy-search-state");
     let socket_dir = private("memory-socket");
     let store = private("store");
     let workspace = private("atlas");
     let service = dir.0.join("service.toml");
     std::fs::write(&service, "").unwrap();
-    let status = Command::new("git")
-        .current_dir(&workspace)
-        .args([
-            "-c",
-            "user.name=Memory Test",
-            "-c",
-            "user.email=memory@example.test",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "init",
-            "-q",
-            "-b",
-            "main",
-        ])
-        .status()
-        .expect("git starts");
-    assert!(status.success(), "git init must succeed");
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .current_dir(&workspace)
+            .args([
+                "-c",
+                "user.name=Memory Test",
+                "-c",
+                "user.email=memory@example.test",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .status()
+            .expect("git starts");
+        assert!(status.success(), "git {args:?} must succeed");
+    };
+    git(&["init", "-q", "-b", "main"]);
     let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
     let memory_cmd = |cwd: &std::path::Path, state: &std::path::Path| {
         let mut command = Command::new(&memory);
@@ -6927,6 +6928,30 @@ fn real_memory_cli_primary_session_start_matches_legacy_brief() {
         }
         command
     };
+    let memory_hook =
+        |state: &std::path::Path, args: &[&str], input: &serde_json::Value| -> serde_json::Value {
+            let mut command = memory_cmd(&workspace, state);
+            command
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command.spawn().expect("legacy Memory hook starts");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "legacy Memory hook failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stderr.is_empty());
+            serde_json::from_slice(&output.stdout).expect("legacy Memory hook JSON")
+        };
 
     let init = memory_cmd(&workspace, &setup_state)
         .arg("init")
@@ -6936,6 +6961,24 @@ fn real_memory_cli_primary_session_start_matches_legacy_brief() {
         init.status.success(),
         "memory init failed: {}",
         String::from_utf8_lossy(&init.stderr)
+    );
+    std::fs::create_dir(workspace.join("src")).unwrap();
+    std::fs::write(
+        workspace.join("src/lib.rs"),
+        "pub fn evaluate() {}\npub const LIMIT: u32 = 8;\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "Add fixture"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let build = memory_cmd(&workspace, &setup_state)
+        .args(["build", "--bm25"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "memory build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
     );
     let socket = socket_dir.join("s");
     let mut resident_command = memory_cmd(&workspace, &setup_state);
@@ -7017,36 +7060,17 @@ fn real_memory_cli_primary_session_start_matches_legacy_brief() {
 
     let session = "ses-memory-pull";
     let cwd = workspace.to_string_lossy().into_owned();
-    let legacy_input = json!({
-        "cwd": cwd,
-        "session_id": session,
-        "hook_event_name": "SessionStart",
-        "source": "startup",
-        "prompt": "synthetic prompt with no model"
-    })
-    .to_string();
-    let mut legacy_command = memory_cmd(&workspace, &legacy_state);
-    legacy_command
-        .args(["hook", "context", "--host", "claude"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut legacy = legacy_command.spawn().expect("legacy Memory hook starts");
-    legacy
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(legacy_input.as_bytes())
-        .unwrap();
-    let legacy_output = legacy.wait_with_output().unwrap();
-    assert!(
-        legacy_output.status.success(),
-        "legacy hook failed: {}",
-        String::from_utf8_lossy(&legacy_output.stderr)
+    let legacy_envelope = memory_hook(
+        &legacy_state,
+        &["hook", "context", "--host", "claude"],
+        &json!({
+            "cwd": cwd,
+            "session_id": session,
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "prompt": "synthetic prompt with no model"
+        }),
     );
-    assert!(legacy_output.stderr.is_empty());
-    let legacy_envelope: serde_json::Value =
-        serde_json::from_slice(&legacy_output.stdout).expect("legacy hook JSON");
     assert_eq!(
         legacy_envelope["hookSpecificOutput"]["hookEventName"],
         "SessionStart"
@@ -7055,6 +7079,27 @@ fn real_memory_cli_primary_session_start_matches_legacy_brief() {
         .as_str()
         .expect("legacy brief context");
     assert!(legacy_context.contains(TASK_MARKER), "{legacy_context}");
+    let legacy_search_envelope = memory_hook(
+        &legacy_search_state,
+        &["hook", "search", "--host", "claude"],
+        &json!({
+            "cwd": cwd,
+            "session_id": session,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "rg -n 'fn evaluate' src"}
+        }),
+    );
+    assert_eq!(
+        legacy_search_envelope["hookSpecificOutput"]["hookEventName"],
+        "PreToolUse"
+    );
+    let legacy_hint = legacy_search_envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("legacy search hint")
+        .to_owned();
+    assert!(legacy_hint.starts_with("Memory · atlas:"), "{legacy_hint}");
+    assert!(legacy_hint.contains("memory_search"), "{legacy_hint}");
 
     let pull_config = dir.0.join("pull.toml");
     let pull_text = format!(
@@ -7062,13 +7107,24 @@ fn real_memory_cli_primary_session_start_matches_legacy_brief() {
 deliver_generations = [12]
 budget_bytes = 16384
 [harness.claude-code]
-events = ["SessionStart"]
-host_timeout_ms = {{ SessionStart = 6500 }}
+events = ["SessionStart", "PreToolUse"]
+host_timeout_ms = {{ SessionStart = 6500, PreToolUse = 6500 }}
 [[producer]]
 name = "memory"
 order = 10
 events = ["SessionStart"]
 fields = ["session_id", "hook_event_name", "cwd", "source"]
+deadline_ms = 2500
+max_bytes = 16384
+argv.claude-code = ["{memory}", "--service-config", "{service}", "hook", "bridge-pull", "--host", "claude"]
+[[producer]]
+name = "search"
+order = 20
+events = ["PreToolUse"]
+roles = ["root"]
+tool_projection = "search_v1"
+tools.claude-code = ["Bash", "Grep"]
+fields = ["session_id", "hook_event_name", "cwd", "tool_name", "agent_id", "agent_transcript_path"]
 deadline_ms = 2500
 max_bytes = 16384
 argv.claude-code = ["{memory}", "--service-config", "{service}", "hook", "bridge-pull", "--host", "claude"]
@@ -7195,6 +7251,139 @@ executable_markers = ["bridge-fixture"]
         "{}",
         log()
     );
+
+    let nudge_payload = |tool: &str, call: &str, input: serde_json::Value| {
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": session,
+            "cwd": cwd,
+            "tool_use_id": call,
+            "tool_name": tool,
+            "tool_input": input
+        })
+    };
+    let grep_command = json!({"command": "rg -n 'fn evaluate' src"});
+    let first_nudge = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": nudge_payload("Bash", "call-bash-nudge", grep_command.clone())
+    }));
+    assert_eq!(first_nudge["status"], 0, "{first_nudge}");
+    let nudge_stdout = first_nudge["stdout"].as_str().unwrap().trim_end();
+    assert!(!nudge_stdout.contains('\n'), "one envelope: {nudge_stdout}");
+    let nudge_envelope: serde_json::Value = serde_json::from_str(nudge_stdout).unwrap();
+    assert_eq!(
+        nudge_envelope.as_object().unwrap().len(),
+        1,
+        "{nudge_envelope}"
+    );
+    assert_eq!(
+        nudge_envelope["hookSpecificOutput"]["hookEventName"], "PreToolUse",
+        "{nudge_envelope}"
+    );
+    let hint = nudge_envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("projected hint");
+    assert!(hint.contains("Memory · atlas:"), "{hint}");
+    assert!(hint.contains("memory_search"), "{hint}");
+    assert_eq!(
+        hint, legacy_hint,
+        "projected hint differs from legacy search"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let repeat = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": nudge_payload(
+            "Grep",
+            "call-grep-nudge",
+            json!({"pattern": "LIMIT", "path": "src/lib.rs", "output_mode": "content"})
+        )
+    }));
+    assert_eq!(repeat["status"], 0, "{repeat}");
+    assert_eq!(
+        repeat["stdout"], "",
+        "other tool must stay suppressed: {repeat}"
+    );
+    let pull_codes = || -> Vec<String> {
+        log()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|value| {
+                value["event"] == "PreToolUse"
+                    && value["producer"] == "search"
+                    && value.get("code").is_some()
+            })
+            .filter_map(|value| value["code"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert!(
+        eventually(5_000, || {
+            pull_codes().iter().map(String::as_str).collect::<Vec<_>>() == ["ok", "empty"]
+        }),
+        "{}",
+        log()
+    );
+
+    let negative_session = "ses-memory-negative";
+    let bound = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": negative_session,
+            "cwd": cwd,
+            "source": "startup"
+        }),
+    );
+    assert_eq!(bound["status"], 0, "{bound}");
+    assert_eq!(bound["stdout"], "", "{bound}");
+    let negative_payload = |extra: serde_json::Value| {
+        let mut payload = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": negative_session,
+            "cwd": cwd,
+            "tool_use_id": "call-negative",
+            "tool_name": "Bash",
+            "tool_input": grep_command.clone()
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        payload
+    };
+    for extra in [
+        json!({"tool_use_id": "call-missing", "tool_input": {}}),
+        json!({"tool_use_id": "call-invalid", "tool_input": {"command": 7}}),
+        json!({"tool_use_id": "   "}),
+        json!({"tool_use_id": "call-child", "agent_id": "child-1"}),
+        json!({"tool_use_id": "call-child-transcript", "agent_transcript_path": "/synthetic/child.jsonl"}),
+    ] {
+        let reply = harness.cmd(json!({
+            "cmd": "hook",
+            "bin": &hook_pull,
+            "socket": &channel,
+            "harness": Harness::CLAUDE_CODE.as_str(),
+            "payload": negative_payload(extra)
+        }));
+        assert_eq!(reply["status"], 0, "{reply}");
+        let stdout = reply["stdout"].as_str().unwrap_or_default().trim();
+        if !stdout.is_empty() {
+            let value: serde_json::Value =
+                serde_json::from_str(stdout).unwrap_or(serde_json::Value::Null);
+            assert!(
+                value.get("hookSpecificOutput").is_none(),
+                "unexpected hook output: {reply}"
+            );
+        }
+        assert!(!stdout.contains("Memory · atlas:"), "{reply}");
+        assert!(!stdout.contains("memory_search"), "{reply}");
+    }
+
     std::process::Command::new("kill")
         .args(["-TERM", &daemon.id().to_string()])
         .status()
