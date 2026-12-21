@@ -4242,6 +4242,16 @@ impl Registry {
         })
     }
 
+    /// The binding epoch of `address` while its binding grants inject and is
+    /// not retired: the fence under which opt-in pull items may reach the hooks
+    /// of this address's own actors (see [`crate::server::pull`]).
+    pub(crate) fn inject_epoch(&self, address: &NativeAddress) -> Option<u64> {
+        self.bindings
+            .get(&address.to_canonical_string())
+            .filter(|binding| binding.capabilities.inject && !binding.retired)
+            .map(|binding| binding.epoch)
+    }
+
     /// Stores one call record, evicting the oldest beyond the bound.
     fn record_call(&mut self, call: String, record: CallRecord) {
         self.calls.entry(call.clone()).or_default().push(record);

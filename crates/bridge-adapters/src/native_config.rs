@@ -38,6 +38,20 @@ pub struct NativeConfig {
     /// system service refuses a non-empty table.
     #[serde(default)]
     pub producer_ingress: Vec<crate::ingress::IngressConfig>,
+    /// Opt-in Pull (`[pull]`); absent, and so off, by default. Only the
+    /// standalone daemon serves it; the Linux system service refuses the table.
+    #[serde(default)]
+    pub pull: Option<PullSettings>,
+}
+
+/// The `[pull]` table: where the trusted pull configuration lives.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullSettings {
+    /// Absolute canonical path of the pull configuration file, owned by the
+    /// daemon user or root and writable by no one else (see
+    /// [`crate::server::pull::PullConfig::load`]).
+    pub config: PathBuf,
 }
 
 impl NativeConfig {
@@ -147,6 +161,36 @@ publisher = "agent-space"
             format!(
                 "{base}[producer_ingress]\nsocket = \"/run/x.sock\"\npeer_uid = 2001\nsocket_gid = 2001\npublisher = \"p\"\n"
             ),
+        ] {
+            assert!(NativeConfig::parse(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    /// The `[pull]` table is optional and off when absent; it names only the
+    /// pull configuration file and refuses anything else.
+    #[test]
+    fn pull_is_opt_in_and_strict() {
+        let base = r#"
+database = "bridge.db"
+socket = "core.sock"
+[limits]
+max_admitted_events = 100
+[adapters]
+channel = "channel.sock"
+host_id = "test"
+"#;
+        assert!(NativeConfig::parse(base).unwrap().pull.is_none());
+        let parsed = NativeConfig::parse(&format!("{base}[pull]\nconfig = \"/etc/pull.toml\"\n"));
+        assert_eq!(
+            parsed.unwrap().pull,
+            Some(PullSettings {
+                config: "/etc/pull.toml".into()
+            })
+        );
+        for invalid in [
+            format!("{base}[pull]\n"),
+            format!("{base}[pull]\nconfig = \"/etc/pull.toml\"\nenabled = true\n"),
+            format!("{base}[pull]\nconfig = 7\n"),
         ] {
             assert!(NativeConfig::parse(&invalid).is_err(), "{invalid}");
         }

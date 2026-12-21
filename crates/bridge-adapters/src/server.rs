@@ -18,6 +18,11 @@
 //!   `outcome_unknown` (retained, never re-offered).
 //! - `{"op":"attest","meta":{..}}` attests the presenting process as the
 //!   caller of one MCP request (see [`crate::registry::Registry::attest_caller`]).
+//! - With opt-in Pull configured ([`ChannelServer::start_with_pull`]), a `hook`
+//!   line may also carry `"pull":{"v":1,"gen":..}`. When its generation and
+//!   the event qualify, the first reply is a `pull_plan`, the hook answers
+//!   `{"op":"pull_complete",..}` on the same connection, and the delivered
+//!   items precede the push frames in the one `inject` reply (see [`pull`]).
 //!
 //! Capacity: an accepted connection is never dropped silently. Beyond the
 //! serving limit connections wait (bounded, then in the kernel listen queue)
@@ -42,6 +47,7 @@ mod attempt;
 #[cfg(target_os = "linux")]
 mod owner_v2;
 mod producer;
+pub mod pull;
 
 use bridge_core::dispatch::{
     AttemptFence, AttemptRecord, Attestation, DispatchTiming, Outcome, lock_storage,
@@ -240,6 +246,24 @@ pub trait DeliverySink: Send + Sync {
         tool_boundary: bool,
     ) -> Result<HookSelection, String>;
 
+    /// Like [`DeliverySink::drain_hook`], but leaves `reserved_wire_bytes` of
+    /// the bounded hook reply to opt-in pull items. A sink without such a
+    /// budget selects nothing then, so every frame stays queued for a later
+    /// hook; the system coordinator, which refuses pull, never reserves.
+    fn drain_hook_reserving(
+        &self,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+        reserved_wire_bytes: usize,
+    ) -> Result<HookSelection, String> {
+        if reserved_wire_bytes == 0 {
+            return self.drain_hook(attestation, now_ms, timing, tool_boundary);
+        }
+        Ok(HookSelection::Idle)
+    }
+
     /// Records an outcome only against its original source and fence.
     fn record_outcome(
         &self,
@@ -302,6 +326,41 @@ impl DeliverySink for LocalDelivery {
     ) -> Result<HookSelection, String> {
         let records = with_custody(self.custody.as_ref(), |storage| {
             storage.drain_hook_frames(attestation, now_ms, timing, tool_boundary)
+        })
+        .ok_or_else(|| "custody unavailable".to_string())?
+        .map_err(|error| error.to_string())?;
+        Ok(HookSelection::Frames(
+            records
+                .into_iter()
+                .map(|record| {
+                    let delivery = DeliveryRef {
+                        source_uid: None,
+                        ticket: 0,
+                        fence: record.fence.clone(),
+                    };
+                    (delivery, record)
+                })
+                .collect(),
+        ))
+    }
+
+    /// Commits the local hook frames that fit beside the reserved pull bytes.
+    fn drain_hook_reserving(
+        &self,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+        reserved_wire_bytes: usize,
+    ) -> Result<HookSelection, String> {
+        let records = with_custody(self.custody.as_ref(), |storage| {
+            storage.drain_hook_frames_reserving(
+                attestation,
+                now_ms,
+                timing,
+                tool_boundary,
+                reserved_wire_bytes,
+            )
         })
         .ok_or_else(|| "custody unavailable".to_string())?
         .map_err(|error| error.to_string())?;
@@ -408,6 +467,13 @@ pub(crate) enum ChannelRequest {
         /// SHA-256 of the exact stdout bytes printed.
         digest: String,
     },
+    /// The results of a `pull_plan`, sent once on the plan's connection.
+    PullComplete {
+        /// The plan's `event_key`.
+        event_key: String,
+        /// At most one result per planned producer.
+        results: Vec<pull::PullResult>,
+    },
 }
 
 /// One response line on the channel.
@@ -488,6 +554,8 @@ struct ChannelState {
     delivery: Arc<dyn DeliverySink>,
     /// Drain timing (lease and hand-off windows).
     timing: DispatchTiming,
+    /// Opt-in Pull; `None` (off) unless started with a pull configuration.
+    pull: Option<Arc<pull::PullState>>,
     /// Cleared to stop.
     running: AtomicBool,
     /// Connections being served.
@@ -684,8 +752,33 @@ impl ChannelServer {
         custody: Arc<dyn Custody>,
         timing: DispatchTiming,
     ) -> std::io::Result<ChannelServer> {
+        Self::start_with_pull(socket, registry, custody, timing, None)
+    }
+
+    /// Starts like [`ChannelServer::start`] with opt-in Pull: `None` serves every
+    /// hook exactly as `start`; a validated configuration plans pull for hooks
+    /// that offer one of its generations (see [`pull`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`ChannelServer::start`].
+    pub fn start_with_pull(
+        socket: &Path,
+        registry: Arc<Mutex<Registry>>,
+        custody: Arc<dyn Custody>,
+        timing: DispatchTiming,
+        pull: Option<pull::PullConfig>,
+    ) -> std::io::Result<ChannelServer> {
         let delivery = Arc::new(LocalDelivery::new(Arc::clone(&custody)));
-        Self::start_with_delivery(socket, registry, custody, timing, delivery)
+        Self::start_limited(
+            socket,
+            registry,
+            custody,
+            timing,
+            delivery,
+            Limits::DEFAULT,
+            pull,
+        )
     }
 
     /// Starts the channel with an explicit delivery boundary and local producer custody.
@@ -700,7 +793,15 @@ impl ChannelServer {
         timing: DispatchTiming,
         delivery: Arc<dyn DeliverySink>,
     ) -> std::io::Result<ChannelServer> {
-        Self::start_limited(socket, registry, custody, timing, delivery, Limits::DEFAULT)
+        Self::start_limited(
+            socket,
+            registry,
+            custody,
+            timing,
+            delivery,
+            Limits::DEFAULT,
+            None,
+        )
     }
 
     /// Starts the channel with explicit connection limits, so a test can
@@ -729,10 +830,11 @@ impl ChannelServer {
                 max_connections,
                 busy_grace,
             },
+            None,
         )
     }
 
-    /// Shared start logic with the given connection limits.
+    /// Shared start logic with the given connection limits and optional Pull.
     fn start_limited(
         socket: &Path,
         registry: Arc<Mutex<Registry>>,
@@ -740,6 +842,7 @@ impl ChannelServer {
         timing: DispatchTiming,
         delivery: Arc<dyn DeliverySink>,
         limits: Limits,
+        pull: Option<pull::PullConfig>,
     ) -> std::io::Result<ChannelServer> {
         let directory = socket
             .parent()
@@ -773,6 +876,7 @@ impl ChannelServer {
             custody,
             delivery,
             timing,
+            pull: pull.map(|config| Arc::new(pull::PullState::new(config))),
             running: AtomicBool::new(true),
             active: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
@@ -1109,8 +1213,9 @@ fn serve(stream: UnixStream, state: &ChannelState) {
     let Some(line) = read_line(&mut reader, IO_TIMEOUT) else {
         return;
     };
-    if let Some(value) = serde_json::from_str::<serde_json::Value>(&line)
-        .ok()
+    let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
+    if let Some(value) = parsed
+        .as_ref()
         .filter(|value| value.get("api_version").is_some())
     {
         #[cfg(target_os = "linux")]
@@ -1177,7 +1282,14 @@ fn serve(stream: UnixStream, state: &ChannelState) {
             let _ = write_response(&mut writer, &response);
         }
         ChannelRequest::Hook { harness, payload } => {
-            serve_hook(peer, harness, payload, state, &mut reader, &mut writer);
+            let ask = parsed.as_ref().and_then(pull::ask_of);
+            serve_hook(peer, harness, payload, ask, state, &mut reader, &mut writer);
+        }
+        ChannelRequest::PullComplete { .. } => {
+            let _ = write_response(
+                &mut writer,
+                &CorrelationError::NotEvidence("pull_complete without a plan".into()).into(),
+            );
         }
         ChannelRequest::Flushed { .. } => {
             let _ = write_response(
@@ -1193,6 +1305,7 @@ fn serve_hook(
     peer: os::PeerIdentity,
     harness: Harness,
     payload: serde_json::Value,
+    ask: Option<pull::PullAsk>,
     state: &ChannelState,
     reader: &mut BufReader<UnixStream>,
     writer: &mut UnixStream,
@@ -1258,34 +1371,51 @@ fn serve_hook(
         let _ = write_response(writer, &ChannelResponse::CallToken { token });
         return;
     }
-    let Some(attestation) = admission.drain else {
-        let _ = write_response(writer, &ChannelResponse::Ok);
-        return;
-    };
-    // Reserve + invoking + frozen manifest commit in one core transaction,
-    // before any payload byte can leave.
-    let drained = state.delivery.drain_hook(
-        &attestation,
-        current_unix_millis(),
-        &state.timing,
-        admission.kind == crate::registry::HookKind::PostToolUse,
-    );
-    let frames = match drained {
-        Ok(HookSelection::Attempt { delivery, record }) => vec![(delivery, *record)],
-        Ok(HookSelection::Frames(frames)) => frames,
-        Ok(HookSelection::Idle) => Vec::new(),
-        Err(_) => {
-            log_event("warn", "drain_refused", &[]);
-            Vec::new()
+    let pulled = match pull::serve(state, harness, &admission, &payload, ask, reader, writer) {
+        pull::Step::Plain => None,
+        pull::Step::Pulled(pulled) => Some(pulled),
+        pull::Step::Abandoned => {
+            // No complete pull answer: nothing is printed and no push frame
+            // is reserved, so queued frames wait for the next hook.
+            let _ = write_response(writer, &ChannelResponse::Ok);
+            return;
         }
     };
-    if frames.is_empty() {
-        let _ = write_response(writer, &ChannelResponse::Ok);
-        return;
-    }
+    let pull_text = pulled.as_ref().map_or("", pull::Pulled::text);
+    let mut frames = match &admission.drain {
+        None => Vec::new(),
+        Some(attestation) => {
+            // Reserve + invoking + frozen manifest commit in one core
+            // transaction, before any payload byte can leave. Pulled items
+            // keep their share of the bounded hook reply.
+            let now = current_unix_millis();
+            let tool_boundary = admission.kind == crate::registry::HookKind::PostToolUse;
+            let drained = match pulled.as_ref().map_or(0, pull::Pulled::reserved_wire_bytes) {
+                0 => state
+                    .delivery
+                    .drain_hook(attestation, now, &state.timing, tool_boundary),
+                reserved => state.delivery.drain_hook_reserving(
+                    attestation,
+                    now,
+                    &state.timing,
+                    tool_boundary,
+                    reserved,
+                ),
+            };
+            match drained {
+                Ok(HookSelection::Attempt { delivery, record }) => vec![(delivery, *record)],
+                Ok(HookSelection::Frames(frames)) => frames,
+                Ok(HookSelection::Idle) => Vec::new(),
+                Err(_) => {
+                    log_event("warn", "drain_refused", &[]);
+                    Vec::new()
+                }
+            }
+        }
+    };
     let now = current_unix_millis();
     if frames.iter().any(|(_, record)| record.deadline_ms <= now) {
-        for (delivery, _) in frames {
+        for (delivery, _) in frames.drain(..) {
             let outcome = Outcome::DeferredKnownUnsent {
                 evidence: "hook frame deadline elapsed before reply".into(),
             };
@@ -1297,10 +1427,15 @@ fn serve_hook(
                 log_event("error", "hook_outcome_unrecorded", &[]);
             }
         }
+    }
+    if frames.is_empty() && pull_text.is_empty() {
         let _ = write_response(writer, &ChannelResponse::Ok);
         return;
     }
-    let mut context = String::new();
+    let mut context = pull_text.to_owned();
+    if !context.is_empty() && !frames.is_empty() {
+        context.push_str("\n\n");
+    }
     let mut includes_note = false;
     for (_, record) in &frames {
         let text = record.recipient_text();
@@ -1341,8 +1476,9 @@ fn serve_hook(
                 harness.as_str(),
             );
             // The wire digest confirms the rendered bytes. Keep the owner
-            // note and its derived digest out of durable evidence.
-            if !includes_note {
+            // note, pulled items and their derived digest out of durable
+            // evidence.
+            if !includes_note && pull_text.is_empty() {
                 use std::fmt::Write as _;
                 let _ = write!(evidence, " digest {}", &digest[..16]);
             }
@@ -1355,6 +1491,7 @@ fn serve_hook(
             reason: "hook reply possibly handed without a flush confirmation".into(),
         },
     };
+    let confirmed = matches!(outcome, Outcome::HookSubmitted { .. });
     let now = current_unix_millis();
     for (delivery, _) in frames {
         if state
@@ -1364,6 +1501,11 @@ fn serve_hook(
         {
             log_event("error", "hook_outcome_unrecorded", &[]);
         }
+    }
+    // Pull cookies follow only the verified flush of the reply that carried
+    // all their items.
+    if confirmed && let Some(pulled) = pulled {
+        pull::commit_flushed(state, &admission, pulled);
     }
 }
 

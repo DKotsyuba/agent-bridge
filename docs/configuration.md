@@ -590,3 +590,55 @@ See the [helper contract](../crates/bridge-interfaces/README.md#diagnostics-obse
   workspace tests (the deterministic Desktop regressions); nothing is downloaded. Not needed to run Bridge or the SDK.
 - Probe variables (`BRIDGE_BIN_DIR`, `BRIDGE_Q4_PAID`, `CODEX_EXE`, `CLAUDE_EXE`)
   belong to the manual [qualification probes](../crates/bridge-adapters/README.md).
+
+## Opt-in Pull (standalone daemon)
+
+Pull lets a hook ask local producer commands for context at a native hook event; Bridge delivers their items ahead of push frames in the same hook reply. It is off unless the daemon configuration names a pull configuration:
+
+```toml
+[pull]
+config = "/absolute/canonical/path/pull.toml"
+```
+
+- Only the standalone daemon reads `[pull]`; the Linux `--system` service refuses it.
+- The file, every enabled producer's `argv[0]` and every ancestor directory of both must be owned by the daemon user or root and must not be group- or world-writable. Paths must be absolute and canonical (no symbolic links). An invalid or untrusted file stops the daemon before anything is served (`pull_config_invalid`).
+- A hook keeps its current behavior unless its command offers Pull with a generation listed in `deliver_generations` or `shadow_generations`.
+
+```toml
+version = 1
+deliver_generations = [2]
+shadow_generations = [1]
+budget_bytes = 24576
+
+[harness.claude-code]
+events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"]
+host_timeout_ms = { SessionStart = 8000, UserPromptSubmit = 8000, PreToolUse = 5000, PostToolUse = 30000 }
+
+[[producer]]
+name = "example-context"
+order = 10
+events = ["SessionStart", "UserPromptSubmit"]
+fields = ["session_id", "hook_event_name", "source", "cwd"]
+deadline_ms = 2500
+max_bytes = 4096
+argv.claude-code = ["/usr/local/bin/example-producer", "pull"]
+```
+
+| Key | Contract |
+|---|---|
+| `version` | Exactly 1. Unknown keys are refused in every table. |
+| `deliver_generations`, `shadow_generations` | Distinct, disjoint sets of at most 16 hook-set generations. Deliver plans deliver items; shadow plans only validate and log replies, deliver nothing and store nothing. |
+| `budget_bytes` | Total item text of one event, 1–24576 (default 24576). Push frames keep the rest of the bounded hook reply. |
+| `[harness.<name>]` | `claude-code` or `codex`; OpenCode has no Pull. `events` lists pull events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`); `host_timeout_ms` gives each listed event's native hook timeout, 1600–600000. A plan deadline is at most that timeout minus 1500 ms. |
+| `[[producer]]` | `name` (`[a-z][a-z0-9-]{0,63}`, unique); `order` (delivery order, ties by name); `events`; `roles` (default `["root"]`; `"child"` is an explicit opt-in); `fields`; `deadline_ms` (1–60000); `max_bytes` (1–`budget_bytes`); `enabled` (default `true`); `argv.<harness>` (1–32 entries of at most 1024 bytes, run directly by the hook as the hook's own user, never through a shell); `tools.<harness>` (required for tool events, refused otherwise: exact native tool names or `"*"`). |
+
+For each harness and event at most five enabled producers may match, and their `max_bytes` may sum to at most `budget_bytes`.
+
+Projected fields are a closed set of string selectors: `session_id`, `hook_event_name`, `source`, `cwd`, `transcript_path`, `turn_id`, `tool_name`, `tool_use_id`, `agent_id`, `agent_transcript_path` and `agent_type`; a selector is copied only when its native value is a string. `prompt`, `tool_input`, `tool_response` and every other native field are never projected. The hook copies the fields from its own payload; the daemon sends only their names and never stores or logs payload values or item text.
+
+Semantics:
+
+- A plan exists only for an admitted hook whose binding grants inject; a `PreToolUse` that receives a Bridge hook token gets none. A payload carrying a non-null `agent_id` or `agent_transcript_path` (either alone, whatever its value) is a child context: it never reaches a root-only producer, and if admission named its actor root it gets no plan at all. Tool events need a native `tool_use_id` and are planned at most once per call; other events have at most one waiting plan per actor and event. Identical repeated prompts are never treated as duplicates.
+- Items follow producer order, then push frames follow. A producer's items are delivered whole or not at all.
+- Cookies are kept in memory per address, actor and producer. `same_context` is true only while the stored cookie's binding epoch and context generation are current; a root `SessionStart` of any source starts a new generation. An `ok` reply's cookie is stored only after the hook confirms the flush of the reply that carried all its items; an `empty` reply's cookie is stored at once while the binding is unchanged; failures, shadow plans and unconfirmed replies store nothing. A restart forgets every cookie, so producers deliver again.
+- A hook that does not complete its plan within the plan deadline plus one second gets an empty reply, and no push frame is reserved for it. Producer failures never hold back push frames.

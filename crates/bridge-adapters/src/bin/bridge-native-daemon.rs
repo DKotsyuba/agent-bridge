@@ -31,6 +31,10 @@
 //! refused before any state changes. A different digest is cached once and stays
 //! refused (update its configured digest and restart).
 //!
+//! An optional `[pull]` table (`config = "<absolute canonical path>"`) enables
+//! opt-in Pull on the adapter channel; that file is loaded, validated and its
+//! commands checked before anything starts (see [`bridge_adapters::server::pull`]).
+//!
 //! Optional `[[producer_ingress]]` entries are off when absent. Each serves
 //! one other local account the narrow producer surface of
 //! [`bridge_adapters::ingress`].
@@ -217,12 +221,24 @@ fn main() -> ExitCode {
         return fail("producer_ingress_invalid", detail);
     }
     let ingress_entries = config.producer_ingress;
+    let pull_settings = config.pull;
     let Some(directory) = config.adapters.channel.parent() else {
         return fail("channel_invalid", "channel socket has no directory");
     };
     let owner = match private_directory(directory) {
         Ok(owner) => owner,
         Err(error) => return fail("channel_directory_refused", &error.to_string()),
+    };
+    // Opt-in Pull: off without `[pull]`; a named configuration must be trusted
+    // and valid before anything starts.
+    let pull = match pull_settings {
+        None => None,
+        Some(settings) => {
+            match bridge_adapters::server::pull::PullConfig::load(&settings.config, owner) {
+                Ok(pull) => Some(pull),
+                Err(detail) => return fail("pull_config_invalid", detail),
+            }
+        }
     };
     let mut registry = match Registry::new(config.adapters.registry, owner) {
         Ok(registry) => registry,
@@ -309,11 +325,12 @@ fn main() -> ExitCode {
     let custody: Arc<dyn Custody> = Arc::clone(&running) as Arc<dyn Custody>;
     late.attach(&custody);
     drop(custody);
-    let channel = match ChannelServer::start(
+    let channel = match ChannelServer::start_with_pull(
         &config.adapters.channel,
         Arc::clone(&registry),
         Arc::clone(&running) as Arc<dyn Custody>,
         DispatchTiming::default(),
+        pull,
     ) {
         Ok(channel) => channel,
         Err(error) => {
