@@ -6592,7 +6592,7 @@ max_admitted_events = 100
 token = "{token}"
 publisher = "synthetic-pull"
 recipients = ["{address}"]
-kinds = ["bridge.pull-probe"]
+kinds = ["bridge.probe"]
 modes = ["inject"]
 policies = ["keep_all"]
 [pull]
