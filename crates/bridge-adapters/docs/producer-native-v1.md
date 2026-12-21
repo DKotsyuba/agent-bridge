@@ -332,19 +332,33 @@ objects, raw structured objects, and Codex JSON-encoded complete MCP result
 strings with `content` or `structuredContent`; human text is ignored, agreeing
 mirrors are accepted, and conflicting mirrors, duplicate keys, failed or
 uncertain envelopes and malformed/empty/oversized batches give no receipt whole
-(an inexact `start_batch` entry is marked at its position). The producer still
-runs with its ordinary call selectors. A plan with wrong fields, tool, host,
-role, child marker, session or call id is refused whole, and a hook predating
-the projection refuses it too, so nothing runs and queued push waits. The hook
-reads at most 64 KiB of native hook input; larger input fails locally before
-projection, and this 64 KiB local limit remains in effect. Bridge alone
-delivers proactive context; Run owns binding and confirmation. The existing
-`agent-run hook bind --quiet` remains an independent binding-only fallback (no
-context output, `{}` on stdout, existing failure status) and shares one binding
-with Pull in either order; `agent-run hook bridge-pull` refuses OpenCode and
-`--quiet`. No live host qualification has been run: only the paired synthetic
-Codex `PostToolUse` check on real binaries (one accepted and one uncertain
-start) is verified; no live activation or full parity is claimed.
+(an inexact `start_batch` entry is marked at its position). Within the ordinary
+64 KiB input limit, duplicate native hook keys suppress only the projected
+receipt while the event proceeds; above 64 KiB, strict decoding rejects the
+whole event before exchange. The producer still runs with its ordinary call
+selectors. A plan with wrong fields, tool, host, role, child marker, session or
+call id is refused whole, and a hook predating the projection refuses it too,
+so nothing runs and queued push waits.
+
+Input limits are layered: ordinary native hook input is capped at 64 KiB. Only
+an opted-in Claude Code or Codex hook with a valid `--pull-gen <G>` has a
+1 MiB read ceiling, and input over 64 KiB is accepted only as a strict
+duplicate-free JSON object for a primary Run receipt event (`PostToolUse`, one
+exact Run start tool, nonblank string `tool_use_id`, absent/null child
+markers). Expanded events additionally preflight their serialized
+registry-only admission frame, with the largest retry `spent_ms` metadata and
+trailing LF, to at most 64 KiB; ordinary events keep only the 64 KiB input cap
+and may exceed 64 KiB on the wire when registry fields alone fill the input.
+Codex serialized result strings decode up to 1 MiB, text mirrors parse up to
+4096 bytes, batches hold 1–20 jobs, and the normalized receipt is at most 2048
+bytes; provider Pull request/reply bounds are unchanged (request at most
+512 KiB, reply at most 256 KiB). Bridge alone delivers proactive context; Run
+owns binding and confirmation. The existing `agent-run hook bind --quiet`
+remains an independent binding-only fallback (no context output, `{}` on
+stdout, existing failure status) and shares one binding with Pull in either
+order; `agent-run hook bridge-pull` refuses OpenCode and `--quiet`. Synthetic
+checks passed for an 80 KiB eligible Run input and contradictory batch refusal;
+no live qualification, activation, or full parity is claimed.
 
 ## Native-owner busy delivery fences
 

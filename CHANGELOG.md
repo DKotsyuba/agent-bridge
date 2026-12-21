@@ -56,14 +56,22 @@ source, and the crates are not published to crates.io.
   JSON); the initial hook frame and daemon carry no raw tool data or receipt,
   and only the matched producer sees it. Failed, uncertain or malformed
   receipts are omitted while the producer still runs with ordinary call
-  selectors; conflicting mirrors and duplicate keys fail closed (duplicate
-  native keys suppress the receipt), and a plan mismatch or older hook refuses
-  the plan whole. Existing `agent-run hook bind --quiet` remains an independent
-  binding-only fallback sharing one binding with Pull in either order. A paired
-  synthetic Codex `PostToolUse` check passed on real binaries with one accepted
-  and one uncertain start; the hook keeps its 64 KiB local input cap, no live
-  host qualification has been run, and no live activation or full parity is
-  claimed. See
+  selectors; conflicting mirrors and duplicate keys fail closed (within 64 KiB
+  native duplicate keys suppress only the receipt, while above 64 KiB strict
+  decoding rejects the whole event; strict text/envelope decoding rejects
+  duplicates), and a plan mismatch or older hook refuses the plan whole.
+  Existing `agent-run hook bind --quiet` remains an independent binding-only
+  fallback sharing one binding with Pull in either order. Ordinary hook input
+  stays capped at 64 KiB; only an opted-in Claude Code or Codex valid
+  `--pull-gen` primary Run receipt event (`PostToolUse`, exact Run tool,
+  nonblank call id, no child marker) may read up to 1 MiB as strict
+  duplicate-free JSON. Expanded events also preflight their registry-only
+  admission frame (largest retry metadata plus LF) to 64 KiB, while ordinary
+  events may exceed 64 KiB on the wire. Codex serialized results decode up to
+  1 MiB, text mirrors 4096 bytes, batches 1–20, normalized receipts 2048 bytes;
+  provider Pull bounds are unchanged. Synthetic checks passed for an 80 KiB
+  eligible Run input and contradictory batch refusal; no live qualification,
+  activation, or full parity is claimed. See
   [run_bind_v1 receipt projection](docs/configuration.md#opt-in-run_bind_v1-receipt-projection).
 
 ### Fixed
