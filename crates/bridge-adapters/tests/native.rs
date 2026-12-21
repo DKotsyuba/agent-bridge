@@ -6019,6 +6019,108 @@ fn urgent_messages_reach_claude_and_codex_at_post_tool_use() {
     }
 }
 
+/// Starts the real native daemon with one trusted Pull configuration for
+/// `harness` under `dir`, returning its guard, channel socket and daemon log.
+fn start_real_pull_daemon(
+    dir: &TempDir,
+    harness: Harness,
+    pull_text: &str,
+) -> (ChildGuard, std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let pull_config = dir.0.join("pull.toml");
+    std::fs::write(&pull_config, pull_text).unwrap();
+    std::fs::set_permissions(&pull_config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let channel_dir = dir.0.join("ch");
+    bridge_adapters::server::private_directory(&channel_dir).unwrap();
+    let channel = channel_dir.join("c.sock");
+    let core = dir.0.join("core.sock");
+    let config_path = dir.0.join("bridge.toml");
+    let (harness_name, namespace) = if harness == Harness::CODEX {
+        ("Codex", "codex-lab")
+    } else {
+        ("ClaudeCode", "claude-lab")
+    };
+    let config = format!(
+        r#"database = "{db}"
+socket = "{core}"
+[limits]
+max_admitted_events = 10
+[pull]
+config = "{pull_config}"
+[adapters]
+channel = "{channel}"
+host_id = "{HOST}"
+[[adapters.harnesses]]
+harness = "{harness_name}"
+namespace = "{namespace}"
+inject = true
+message = true
+executable_markers = ["bridge-fixture"]
+"#,
+        db = dir.0.join("b.db").display(),
+        core = core.display(),
+        channel = channel.display(),
+        pull_config = pull_config.display(),
+    );
+    std::fs::write(&config_path, config).unwrap();
+    let daemon_log = dir.0.join("daemon.log");
+    let daemon = spawn_native_daemon(
+        &config_path,
+        std::process::Stdio::from(std::fs::File::create(&daemon_log).unwrap()),
+    );
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    assert!(
+        eventually(10_000, || {
+            log().contains("native_daemon_started") && channel.exists() && core.exists()
+        }),
+        "{}",
+        log()
+    );
+    (daemon, channel, daemon_log)
+}
+
+/// Writes the owned hook wrapper that clears `unset` variables, selects the
+/// synthetic HOME/state and runs real `bridge-hook` with Pull generation 12.
+fn write_pull_hook_wrapper(
+    root: &std::path::Path,
+    home: &std::path::Path,
+    state: &std::path::Path,
+    unset: &[&str],
+) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let hook_pull = root.join("hook-pull");
+    let variables: String = unset.iter().map(|key| format!("{key} ")).collect();
+    let script = format!(
+        "#!/bin/sh\nunset {variables}\nexport HOME={} XDG_STATE_HOME={}\nexec {} \"$1\" \"$2\" --pull-gen 12\n",
+        quote(&home.to_string_lossy()),
+        quote(&state.to_string_lossy()),
+        quote(&hook_exe().to_string_lossy()),
+    );
+    std::fs::write(&hook_pull, script).unwrap();
+    std::fs::set_permissions(&hook_pull, std::fs::Permissions::from_mode(0o700)).unwrap();
+    hook_pull
+}
+
+/// Runs the owned real `bridge-hook` wrapper through the fixture harness.
+fn run_pull_hook(
+    harness: &mut Harnessed,
+    hook_pull: &std::path::Path,
+    channel: &std::path::Path,
+    harness_kind: Harness,
+    payload: serde_json::Value,
+) -> serde_json::Value {
+    harness.cmd(json!({
+        "cmd": "hook",
+        "bin": hook_pull,
+        "socket": channel,
+        "harness": harness_kind.as_str(),
+        "payload": payload
+    }))
+}
+
 /// Replaces the lab's real channel with one that serves raw legacy hooks,
 /// optionally configured with opt-in Pull; retries the endpoint lock briefly
 /// while a concurrently forked fixture child still holds an inherited copy.
@@ -7512,7 +7614,6 @@ fn real_quota_cli_prompt_submit_delivers_suppresses_outage_and_recovers() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
-    use std::process::Stdio;
 
     const IDENTITY: [&str; 9] = [
         "AGENT_RUN_LAUNCH_ID",
@@ -7610,9 +7711,6 @@ fn real_quota_cli_prompt_submit_delivers_suppresses_outage_and_recovers() {
             std::panic::resume_unwind(panic);
         }
     };
-    let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
-
-    let pull_config = dir.0.join("pull.toml");
     let pull_text = format!(
         r#"version = 1
 deliver_generations = [12]
@@ -7633,62 +7731,10 @@ argv.claude-code = ["{quota}", "hook", "bridge-pull", "--host", "claude", "--soc
         quota = quota.display(),
         socket = socket.display(),
     );
-    std::fs::write(&pull_config, pull_text).unwrap();
-    std::fs::set_permissions(&pull_config, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let channel_dir = dir.0.join("ch");
-    bridge_adapters::server::private_directory(&channel_dir).unwrap();
-    let channel = channel_dir.join("c.sock");
-    let core = dir.0.join("core.sock");
-    let config_path = dir.0.join("bridge.toml");
-    let config = format!(
-        r#"database = "{db}"
-socket = "{core}"
-[limits]
-max_admitted_events = 10
-[pull]
-config = "{pull_config}"
-[adapters]
-channel = "{channel}"
-host_id = "{HOST}"
-[[adapters.harnesses]]
-harness = "ClaudeCode"
-namespace = "claude-lab"
-inject = true
-message = true
-executable_markers = ["bridge-fixture"]
-"#,
-        db = dir.0.join("b.db").display(),
-        core = core.display(),
-        channel = channel.display(),
-        pull_config = pull_config.display(),
-    );
-    std::fs::write(&config_path, config).unwrap();
-    let daemon_log = dir.0.join("daemon.log");
-    let mut daemon = spawn_native_daemon(
-        &config_path,
-        Stdio::from(std::fs::File::create(&daemon_log).unwrap()),
-    );
+    let (mut daemon, channel, daemon_log) =
+        start_real_pull_daemon(&dir, Harness::CLAUDE_CODE, &pull_text);
     let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
-    assert!(
-        eventually(10_000, || {
-            log().contains("native_daemon_started") && channel.exists() && core.exists()
-        }),
-        "{}",
-        log()
-    );
-    let hook_pull = dir.0.join("hook-pull");
-    let unset: String = IDENTITY
-        .iter()
-        .map(|key| format!("{key} "))
-        .collect::<String>();
-    let script = format!(
-        "#!/bin/sh\nunset {unset}\nexport HOME={} XDG_STATE_HOME={}\nexec {} \"$1\" \"$2\" --pull-gen 12\n",
-        shell_quote(&synthetic_home.to_string_lossy()),
-        shell_quote(&quota_state.to_string_lossy()),
-        shell_quote(&hook_exe().to_string_lossy()),
-    );
-    std::fs::write(&hook_pull, script).unwrap();
-    std::fs::set_permissions(&hook_pull, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let hook_pull = write_pull_hook_wrapper(&dir.0, &synthetic_home, &quota_state, &IDENTITY);
     let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &store);
     let bound = harness.hook(
         &channel,
@@ -7810,4 +7856,201 @@ executable_markers = ["bridge-fixture"]
         .unwrap();
     assert!(daemon.wait().unwrap().success(), "{}", log());
     harness.stop();
+}
+
+/// Run-owned opt-in cross-binary acceptance: real `agent-run --home` answers
+/// active root `UserPromptSubmit` context through real Bridge Pull, the first
+/// context names the active agent and is suppressed after verified flush, a
+/// root context reset re-emits it, and the pass marker prints only on success.
+#[test]
+#[ignore = "requires Run-owned BRIDGE_TEST_RUN synthetic active-agent fixture"]
+fn real_run_cli_context_via_pull() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const IDENTITY: [&str; 12] = [
+        "AGENT_RUN_HOME",
+        "AGENT_RUN_CONTEXT_TEST_BINARY",
+        "AGENT_RUN_LAUNCH_ID",
+        "AGENT_RUN_AGENT_ID",
+        "AGENT_RUN_EXECUTION_ID",
+        "AGENT_RUN_WORKER_TOKEN",
+        "AGENT_RUN_SYSTEM_WRITER_SOCKET",
+        "AGENT_RUN_SYSTEM_OPERATOR_SOCKET",
+        "AGENT_BRIDGE_SESSION_ID",
+        "BRIDGE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+    ];
+    let run = std::env::var_os("BRIDGE_TEST_RUN")
+        .expect("BRIDGE_TEST_RUN absolute candidate path required for ignored test");
+    let run = std::path::PathBuf::from(run);
+    assert!(run.is_absolute(), "BRIDGE_TEST_RUN must be absolute");
+    let run = run.canonicalize().expect("BRIDGE_TEST_RUN exists");
+    let run_home = std::env::var_os("BRIDGE_TEST_RUN_HOME")
+        .expect("BRIDGE_TEST_RUN_HOME absolute synthetic home required");
+    let run_home = std::path::PathBuf::from(run_home);
+    assert!(
+        run_home.is_absolute(),
+        "BRIDGE_TEST_RUN_HOME must be absolute"
+    );
+    let run_home = run_home
+        .canonicalize()
+        .expect("BRIDGE_TEST_RUN_HOME exists");
+    assert!(
+        run_home.is_dir(),
+        "BRIDGE_TEST_RUN_HOME must be a directory"
+    );
+    let session =
+        std::env::var("BRIDGE_TEST_RUN_SESSION").expect("BRIDGE_TEST_RUN_SESSION required");
+    assert!(
+        !session.trim().is_empty(),
+        "BRIDGE_TEST_RUN_SESSION must be nonempty"
+    );
+    let agent = std::env::var("BRIDGE_TEST_RUN_AGENT").expect("BRIDGE_TEST_RUN_AGENT required");
+    assert!(
+        !agent.trim().is_empty(),
+        "BRIDGE_TEST_RUN_AGENT must be nonempty"
+    );
+    let harness_name =
+        std::env::var("BRIDGE_TEST_RUN_HARNESS").expect("BRIDGE_TEST_RUN_HARNESS required");
+    let (harness_kind, transport) = match harness_name.as_str() {
+        "claude-code" => (Harness::CLAUDE_CODE, "claude_uds"),
+        "codex" => (Harness::CODEX, "codex_queue"),
+        other => panic!("BRIDGE_TEST_RUN_HARNESS must be claude-code or codex, got {other}"),
+    };
+
+    let dir = TempDir::new("pr");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let private = |name: &str| {
+        let path = dir.0.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        path
+    };
+    let synthetic_home = private("home");
+    let run_state = private("run-state");
+    let store = private("store");
+    let harness_key = harness_kind.as_str();
+    let pull_text = format!(
+        r#"version = 1
+deliver_generations = [12]
+budget_bytes = 16384
+[harness.{harness_key}]
+events = ["UserPromptSubmit"]
+host_timeout_ms = {{ UserPromptSubmit = 6500 }}
+[[producer]]
+name = "run"
+order = 10
+events = ["UserPromptSubmit"]
+roles = ["root"]
+fields = ["session_id", "hook_event_name"]
+deadline_ms = 2500
+max_bytes = 16384
+argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--transport", "{transport}"]
+"#,
+        run = run.display(),
+        home = run_home.display(),
+    );
+    let (mut daemon, channel, daemon_log) = start_real_pull_daemon(&dir, harness_kind, &pull_text);
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    let hook_pull = write_pull_hook_wrapper(&dir.0, &synthetic_home, &run_state, &IDENTITY);
+    let mut harness = Harnessed::start(harness_kind, &store);
+    let bound = harness.hook(
+        &channel,
+        harness_kind,
+        hook("SessionStart", session.as_str()),
+    );
+    assert_eq!(bound["status"], 0, "{bound}");
+    assert_eq!(bound["stdout"], "", "{bound}");
+    let context = |reply: &serde_json::Value| -> String {
+        assert_eq!(reply["status"], 0, "{reply}");
+        let stdout = reply["stdout"].as_str().unwrap_or_default().trim_end();
+        assert!(!stdout.contains('\n'), "one envelope: {stdout}");
+        let envelope: serde_json::Value =
+            serde_json::from_str(stdout).expect("Run hook envelope JSON");
+        assert_eq!(envelope.as_object().unwrap().len(), 1, "{envelope}");
+        assert_eq!(
+            envelope["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit",
+            "{envelope}"
+        );
+        envelope["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("Run context")
+            .to_owned()
+    };
+
+    let first = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        hook("UserPromptSubmit", session.as_str()),
+    );
+    let first_context = context(&first);
+    assert!(
+        first_context.contains("Active agents (1)"),
+        "{first_context}"
+    );
+    assert!(first_context.contains(&agent), "{first_context}");
+    std::thread::sleep(Duration::from_millis(100));
+    let suppressed = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        hook("UserPromptSubmit", session.as_str()),
+    );
+    assert_eq!(suppressed["status"], 0, "{suppressed}");
+    assert_eq!(
+        suppressed["stdout"], "",
+        "unchanged context suppressed after verified flush: {suppressed}"
+    );
+    let reset = harness.hook(
+        &channel,
+        harness_kind,
+        hook("SessionStart", session.as_str()),
+    );
+    assert_eq!(reset["status"], 0, "{reset}");
+    assert_eq!(reset["stdout"], "", "{reset}");
+    let reemitted = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        hook("UserPromptSubmit", session.as_str()),
+    );
+    let reemitted_context = context(&reemitted);
+    assert!(
+        reemitted_context.contains("Active agents (1)"),
+        "{reemitted_context}"
+    );
+    assert!(reemitted_context.contains(&agent), "{reemitted_context}");
+    let pull_codes = || -> Vec<String> {
+        log()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|value| {
+                value["event"] == "UserPromptSubmit"
+                    && value["producer"] == "run"
+                    && value.get("code").is_some()
+            })
+            .filter_map(|value| value["code"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert!(
+        eventually(5_000, || {
+            pull_codes().iter().map(String::as_str).collect::<Vec<_>>() == ["ok", "empty", "ok"]
+        }),
+        "{}",
+        log()
+    );
+    std::process::Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(daemon.wait().unwrap().success(), "{}", log());
+    harness.stop();
+    println!("BRIDGE_RUN_CONTEXT_PASS");
 }
