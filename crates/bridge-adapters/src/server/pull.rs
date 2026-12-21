@@ -39,6 +39,17 @@
 //! from its own payload; the daemon never reads, stores or logs tool input,
 //! and configured `fields` can never name a tool selector.
 //!
+//! In the same way, a tool response receipt reaches only a producer configured
+//! with `tool_projection = "run_bind_v1"`, at a root Claude Code or Codex
+//! `PostToolUse` of one of its exact Agent Run start tools (`RUN_BIND_TOOLS`).
+//! The configured fields are exactly the ordinary selectors of
+//! `RUN_BIND_FIELDS` (and optionally `turn_id`). The plan entry adds only
+//! `tool_match:<tool>` and `tool_response.run_bind_v1`. The hook alone selects
+//! the compact receipt from its own payload, and the daemon never parses it.
+//! A hook that predates this projection refuses the whole plan, so nothing runs
+//! and push stays queued. The projection must therefore be configured only
+//! when every listed generation is a hook that implements it.
+//!
 //! Cookies, context generations and tool-call deduplication live in bounded
 //! memory only. A cookie belongs to one address, actor and producer. It is
 //! written by compare-and-set, only while the binding epoch, the context
@@ -143,12 +154,35 @@ const MAX_ARG_BYTES: usize = 1024;
 /// Most tool names of one producer and harness.
 const MAX_TOOLS: usize = 32;
 
-/// The only opt-in tool input projection, `tool_projection = "search_v1"`.
+/// The opt-in tool input projection, `tool_projection = "search_v1"`.
 const SEARCH_V1: &str = "search_v1";
 
 /// The `search_v1` tools and, for each, the reserved `tool_input` keys the hook
 /// may project (required key first); the daemon only names them.
 const SEARCH_TOOLS: [(&str, &[&str]); 2] = [("Bash", &["command"]), ("Grep", &["pattern", "path"])];
+
+/// The opt-in tool response receipt projection, `tool_projection =
+/// "run_bind_v1"`.
+const RUN_BIND_V1: &str = "run_bind_v1";
+
+/// The exact native names of the Agent Run start tools a `run_bind_v1`
+/// producer may serve, under both MCP server name spellings.
+const RUN_BIND_TOOLS: [&str; 6] = [
+    "mcp__agent-run__start",
+    "mcp__agent-run__resume",
+    "mcp__agent-run__start_batch",
+    "mcp__agent_run__start",
+    "mcp__agent_run__resume",
+    "mcp__agent_run__start_batch",
+];
+
+/// The ordinary selectors every `run_bind_v1` producer configures; `turn_id`
+/// is the only other field it may add.
+const RUN_BIND_FIELDS: [&str; 4] = ["session_id", "hook_event_name", "tool_name", "tool_use_id"];
+
+/// The reserved selector a `run_bind_v1` plan entry names; the hook alone
+/// fills it with the compact receipt it selects from its own payload.
+const RUN_BIND_SELECTOR: &str = "tool_response.run_bind_v1";
 
 /// Largest pull configuration file in bytes.
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
@@ -211,8 +245,8 @@ pub(crate) struct PlannedPull {
     /// [`trusted_executable`].
     pub argv: Vec<String>,
     /// Top-level native payload fields the hook copies into `request.native` with
-    /// [`project_native`]; for a `search_v1` producer also the reserved
-    /// selectors of the current tool, which the hook alone fills.
+    /// [`project_native`]; for a `search_v1` or `run_bind_v1` producer also the
+    /// reserved selectors of the current tool, which the hook alone fills.
     pub fields: Vec<String>,
     /// The complete request except `native`, which is empty.
     pub request: PullRequestV1,
@@ -472,7 +506,7 @@ struct RawProducer {
     enabled: bool,
     /// Command by harness.
     argv: BTreeMap<String, Vec<String>>,
-    /// Opt-in reserved tool input; only [`SEARCH_V1`].
+    /// Opt-in reserved tool selectors; only [`SEARCH_V1`] or [`RUN_BIND_V1`].
     #[serde(default)]
     tool_projection: Option<String>,
 }
@@ -490,6 +524,41 @@ fn default_roles() -> Vec<String> {
 /// Producers are enabled unless they say otherwise.
 fn enabled_by_default() -> bool {
     true
+}
+
+/// An opt-in reserved tool projection (`tool_projection`): a root producer of
+/// one tool event and exact tools, whose plan entries name reserved selectors
+/// that the hook alone fills from its own payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    /// `search_v1`: the reserved `tool_input` keys of a root Claude Code
+    /// `PreToolUse` of exact search tools ([`SEARCH_TOOLS`]).
+    SearchV1,
+    /// `run_bind_v1`: the receipt selector [`RUN_BIND_SELECTOR`] of a root
+    /// Claude Code or Codex `PostToolUse` of exact Agent Run start tools
+    /// ([`RUN_BIND_TOOLS`]).
+    RunBindV1,
+}
+
+impl Projection {
+    /// The one event and the harnesses this projection serves.
+    fn scope(self) -> (HookKind, &'static [Harness]) {
+        match self {
+            Self::SearchV1 => (HookKind::PreToolUse, &[Harness::CLAUDE_CODE]),
+            Self::RunBindV1 => (
+                HookKind::PostToolUse,
+                &[Harness::CLAUDE_CODE, Harness::CODEX],
+            ),
+        }
+    }
+
+    /// Whether `tool` is exactly one of this projection's tools.
+    fn has_tool(self, tool: &str) -> bool {
+        match self {
+            Self::SearchV1 => SEARCH_TOOLS.iter().any(|(name, _)| *name == tool),
+            Self::RunBindV1 => RUN_BIND_TOOLS.contains(&tool),
+        }
+    }
 }
 
 /// One validated, enabled producer.
@@ -515,9 +584,9 @@ struct Producer {
     max_bytes: u32,
     /// Trusted command by harness.
     argv: BTreeMap<String, Vec<String>>,
-    /// `search_v1`: a root Claude Code `PreToolUse` producer of exact search
-    /// tools that also receives the current tool's reserved input.
-    search: bool,
+    /// Opt-in reserved tool selectors of the current tool; such a producer
+    /// serves only root actors at its projection's one event and exact tools.
+    projection: Option<Projection>,
 }
 
 impl Producer {
@@ -536,20 +605,30 @@ impl Producer {
     }
 
     /// The fields of this producer's plan entry for an event of `tool`: the
-    /// configured selectors, and for a `search_v1` producer the reserved
-    /// selectors of exactly that tool, with `tool_name` added once. Planning
-    /// guarantees a `search_v1` producer serves only its exact search tools.
+    /// configured selectors, then the reserved selectors of exactly that tool
+    /// for a projecting producer. A `search_v1` entry adds `tool_name` once,
+    /// `tool_match:<tool>` and the tool's `tool_input` keys; a `run_bind_v1`
+    /// entry (which configures `tool_name` itself) adds `tool_match:<tool>` and
+    /// [`RUN_BIND_SELECTOR`]. Planning guarantees a projecting producer serves
+    /// only its exact tools; every added name is a constant, never a value.
     fn plan_fields(&self, tool: Option<&str>) -> Vec<String> {
         let mut fields = self.fields.clone();
         let search = SEARCH_TOOLS
             .iter()
-            .find(|(name, _)| self.search && tool == Some(*name));
+            .find(|(name, _)| self.projection == Some(Projection::SearchV1) && tool == Some(*name));
         if let Some((name, keys)) = search {
             if !fields.iter().any(|field| field == "tool_name") {
                 fields.push("tool_name".into());
             }
             fields.push(format!("tool_match:{name}"));
             fields.extend(keys.iter().map(|key| format!("tool_input.{key}")));
+        }
+        let run_bind = RUN_BIND_TOOLS
+            .iter()
+            .find(|name| self.projection == Some(Projection::RunBindV1) && tool == Some(**name));
+        if let Some(name) = run_bind {
+            fields.push(format!("tool_match:{name}"));
+            fields.push(RUN_BIND_SELECTOR.into());
         }
         fields
     }
@@ -655,15 +734,28 @@ impl PullConfig {
             }
         }
         producers.sort_by(|a, b| (a.order, &a.name).cmp(&(b.order, &b.name)));
-        // The hook projects one tool's input for at most one producer.
-        for (tool, _) in SEARCH_TOOLS {
-            let claude = Harness::CLAUDE_CODE.as_str();
-            let claims = producers
-                .iter()
-                .filter(|p| p.search && p.serves(claude, HookKind::PreToolUse, true, Some(tool)))
-                .count();
-            if claims > 1 {
-                return Err("at most one pull search_v1 producer per tool");
+        // The hook fills one tool's reserved selectors for at most one
+        // producer of the event.
+        for producer in producers.iter().filter(|p| p.projection.is_some()) {
+            for (harness, tools) in &producer.tools {
+                let claimed = |kind: &HookKind, tool: &String| {
+                    producers
+                        .iter()
+                        .filter(|p| {
+                            p.projection.is_some() && p.serves(harness, *kind, true, Some(tool))
+                        })
+                        .count()
+                        > 1
+                };
+                if producer
+                    .events
+                    .iter()
+                    .any(|kind| tools.iter().any(|tool| claimed(kind, tool)))
+                {
+                    return Err(
+                        "at most one pull tool_projection producer per harness, event and tool",
+                    );
+                }
             }
         }
         for (harness, kinds) in &events {
@@ -758,31 +850,50 @@ fn producer(
     } else if !raw.tools.is_empty() {
         return Err("pull producer tools need a tool event");
     }
-    // Tool input is opt-in and narrow: root Claude Code `PreToolUse` only, of
-    // exact, distinct search tools (no wildcard). The tools match the argv
-    // harnesses (checked above), so Claude Code is the only harness.
-    let search = match raw.tool_projection.as_deref() {
-        None => false,
-        Some(SEARCH_V1) => {
-            let tools = raw.tools.get(Harness::CLAUDE_CODE.as_str());
-            if kinds != [HookKind::PreToolUse]
-                || raw.roles != ["root"]
-                || raw.argv.len() != 1
-                || tools.is_none_or(|names| {
-                    !distinct(names)
-                        || names
-                            .iter()
-                            .any(|name| SEARCH_TOOLS.iter().all(|(tool, _)| name != tool))
-                })
-            {
-                return Err(
-                    "pull search_v1 producer must be root claude-code PreToolUse of distinct Bash or Grep tools",
-                );
-            }
-            true
-        }
-        Some(_) => return Err("pull producer tool_projection must be search_v1"),
+    // A tool projection is opt-in and narrow: root actors at its one event
+    // only, of exact, distinct tools of its own (no wildcard), on its own
+    // harnesses. The tools match the argv harnesses (checked above).
+    let projection = match raw.tool_projection.as_deref() {
+        None => None,
+        Some(SEARCH_V1) => Some(Projection::SearchV1),
+        Some(RUN_BIND_V1) => Some(Projection::RunBindV1),
+        Some(_) => return Err("pull producer tool_projection must be search_v1 or run_bind_v1"),
     };
+    if let Some(projection) = projection {
+        let (event, harnesses) = projection.scope();
+        if kinds != [event]
+            || raw.roles != ["root"]
+            || raw.tools.iter().any(|(harness, names)| {
+                harnesses.iter().all(|allowed| allowed.as_str() != harness)
+                    || !distinct(names)
+                    || names.iter().any(|name| !projection.has_tool(name))
+            })
+        {
+            return Err(match projection {
+                Projection::SearchV1 => {
+                    "pull search_v1 producer must be root claude-code PreToolUse of distinct Bash or Grep tools"
+                }
+                Projection::RunBindV1 => {
+                    "pull run_bind_v1 producer must be root PostToolUse of distinct Agent Run start tools"
+                }
+            });
+        }
+    }
+    // A receipt producer gets the ordinary selectors of its call and nothing
+    // else (no raw field).
+    if projection == Some(Projection::RunBindV1)
+        && (RUN_BIND_FIELDS
+            .iter()
+            .any(|field| !raw.fields.iter().any(|configured| configured == field))
+            || raw
+                .fields
+                .iter()
+                .any(|field| field != "turn_id" && !RUN_BIND_FIELDS.contains(&field.as_str())))
+    {
+        return Err(
+            "pull run_bind_v1 producer fields must be session_id, hook_event_name, tool_name, tool_use_id and optionally turn_id",
+        );
+    }
     if !raw.enabled {
         return Ok(None);
     }
@@ -801,7 +912,7 @@ fn producer(
         deadline_ms: raw.deadline_ms,
         max_bytes: raw.max_bytes,
         argv: raw.argv,
-        search,
+        projection,
     }))
 }
 
@@ -1049,9 +1160,9 @@ impl PullState {
     /// exhausted, the same actor event already waits, or the tool call was
     /// planned before. A root admission whose payload marks a child context
     /// gets no plan, so a child session never reaches a root-only producer.
-    /// A `search_v1` producer is planned only with a nonblank call id, and its
-    /// entry names the reserved selectors of the current tool. Payload content
-    /// is never compared.
+    /// A projecting (`search_v1` or `run_bind_v1`) producer is planned only
+    /// with a nonblank call id, and its entry names the reserved selectors of
+    /// the current tool. Payload content is never compared.
     pub(crate) fn plan(
         &self,
         harness: Harness,
@@ -1092,9 +1203,9 @@ impl PullState {
                     root,
                     payload.tool_name.as_deref(),
                 )
-                    // The hook projects search input only for a nonblank call
-                    // id and refuses the whole plan otherwise.
-                    && (!producer.search
+                    // The hook fills reserved selectors only for a nonblank
+                    // call id and refuses the whole plan otherwise.
+                    && (producer.projection.is_none()
                         || payload
                             .tool_use_id
                             .as_deref()
@@ -1648,7 +1759,7 @@ mod tests {
             deadline_ms: 2500,
             max_bytes,
             argv: argv(name),
-            search: false,
+            projection: None,
         };
         let mut nudge = producer("nudge", 40, vec![HookKind::PreToolUse], 1024);
         nudge.child = true;
@@ -2610,7 +2721,7 @@ argv.claude-code = ["{exe}", "memory"]
                 deadline_ms: 1500,
                 max_bytes: 1024,
                 argv: [(claude, vec![sleep, "30".into()])].into(),
-                search: false,
+                projection: None,
             }],
             ..config()
         }
@@ -3777,8 +3888,8 @@ argv.codex = ["{exe}"]
         let exe = system_executable();
         let base = search_toml();
         let parsed = PullConfig::parse(&base, 4242).unwrap();
-        let search: Vec<_> = parsed.producers.iter().map(|p| p.search).collect();
-        assert_eq!(search, [true, false]);
+        let projections: Vec<_> = parsed.producers.iter().map(|p| p.projection).collect();
+        assert_eq!(projections, [Some(Projection::SearchV1), None]);
         let grep = format!(
             "[[producer]]\nname = \"grep\"\norder = 21\nevents = [\"PreToolUse\"]\ntools.claude-code = [\"Grep\"]\ntool_projection = \"search_v1\"\nfields = []\ndeadline_ms = 1500\nmax_bytes = 1024\nargv.claude-code = [\"{exe}\"]\n"
         );
@@ -4020,5 +4131,438 @@ argv.codex = ["{exe}"]
             ]
         );
         crate::client::pull::plan_jobs(planned.plan(), Harness::CLAUDE_CODE, &bash).unwrap();
+    }
+
+    /// The Agent Run start tools under the dashed MCP server name.
+    const DASHED: [&str; 3] = [
+        "mcp__agent-run__start",
+        "mcp__agent-run__resume",
+        "mcp__agent-run__start_batch",
+    ];
+
+    /// The Agent Run start tools under the underscored MCP server name.
+    const UNDERSCORED: [&str; 3] = [
+        "mcp__agent_run__start",
+        "mcp__agent_run__resume",
+        "mcp__agent_run__start_batch",
+    ];
+
+    /// Near misses of the Agent Run start tools: case, separators, server
+    /// names, other tools, surrounding space and wildcards.
+    const NEAR_MISSES: [&str; 15] = [
+        "mcp__agent-run__Start",
+        "MCP__agent-run__start",
+        "mcp__agent-run__start ",
+        " mcp__agent-run__start",
+        "mcp__agent-run_start",
+        "mcp_agent-run__start",
+        "mcp__agentrun__start",
+        "mcp__agent_run-start",
+        "mcp__agent-run__stop",
+        "mcp__agent-run__start_batch2",
+        "mcp__agent-memory__start",
+        "mcp__agent-run__",
+        "mcp__agent-run__*",
+        "*",
+        "Bash",
+    ];
+
+    /// The ordinary call selectors of a `run_bind_v1` producer, as a TOML list
+    /// body.
+    const BIND_FIELDS: &str = r#""session_id", "hook_event_name", "tool_name", "tool_use_id""#;
+
+    /// [`search_toml`] with `PostToolUse` (host timeout 30 s) on both
+    /// harnesses, followed by `entries`.
+    fn post_tool_toml(entries: &[String]) -> String {
+        search_toml().replace(
+            "\"PreToolUse\"]\nhost_timeout_ms = {",
+            "\"PreToolUse\", \"PostToolUse\"]\nhost_timeout_ms = { PostToolUse = 30000,",
+        ) + &entries.concat()
+    }
+
+    /// A `run_bind_v1` producer entry `name` (order 30) with `fields` (a TOML
+    /// list body) and `tools` by harness, each harness with its own argv.
+    fn bind_entry(name: &str, fields: &str, tools: &[(&str, &[&str])]) -> String {
+        let exe = system_executable();
+        let mut entry = format!(
+            "[[producer]]\nname = \"{name}\"\norder = 30\nevents = [\"PostToolUse\"]\ntool_projection = \"run_bind_v1\"\nfields = [{fields}]\ndeadline_ms = 1500\nmax_bytes = 1024\n"
+        );
+        for (harness, names) in tools {
+            let names: Vec<String> = names.iter().map(|name| format!("\"{name}\"")).collect();
+            entry += &format!("tools.{harness} = [{}]\n", names.join(", "));
+        }
+        for (harness, _) in tools {
+            entry += &format!("argv.{harness} = [\"{exe}\", \"bind\"]\n");
+        }
+        entry
+    }
+
+    /// A generic root and child `PostToolUse` producer (`audit`, order 50) of
+    /// every tool on both harnesses.
+    fn audit_entry() -> String {
+        let exe = system_executable();
+        format!(
+            "[[producer]]\nname = \"audit\"\norder = 50\nevents = [\"PostToolUse\"]\nroles = [\"root\", \"child\"]\ntools.claude-code = [\"*\"]\ntools.codex = [\"*\"]\nfields = [\"session_id\", \"cwd\"]\ndeadline_ms = 1500\nmax_bytes = 1024\nargv.claude-code = [\"{exe}\"]\nargv.codex = [\"{exe}\"]\n"
+        )
+    }
+
+    /// [`search_toml`] with `PostToolUse` on both harnesses, a `run_bind_v1`
+    /// producer (`bind`) of the dashed tools on Claude Code and the
+    /// underscored ones on Codex, and [`audit_entry`].
+    fn run_bind_toml() -> String {
+        post_tool_toml(&[
+            bind_entry(
+                "bind",
+                BIND_FIELDS,
+                &[("claude-code", &DASHED), ("codex", &UNDERSCORED)],
+            ),
+            audit_entry(),
+        ])
+    }
+
+    /// `run_bind_v1` is an exact opt-in: a root `PostToolUse` producer of a
+    /// nonempty, distinct subset of the six Agent Run start tools for each of
+    /// its harnesses (Claude Code, Codex), configuring exactly the ordinary
+    /// call selectors (`turn_id` optional) and a trusted executable, at most
+    /// one per harness, event and tool. Search and generic producers parse as
+    /// before, a generic producer of the same tools is no overlap, and every
+    /// refusal is value-free.
+    #[test]
+    fn run_bind_projection_configuration_is_exact_and_exclusive() {
+        let exe = system_executable();
+        let base = run_bind_toml();
+        let parsed = PullConfig::parse(&base, 4242).unwrap();
+        let shape: Vec<_> = parsed
+            .producers
+            .iter()
+            .map(|p| (p.name.as_str(), p.projection))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("search", Some(Projection::SearchV1)),
+                ("bind", Some(Projection::RunBindV1)),
+                ("nudge", None),
+                ("audit", None),
+            ]
+        );
+        for producer in PullConfig::parse(&search_toml(), 4242).unwrap().producers {
+            let same = parsed.producers.iter().find(|p| p.name == producer.name);
+            assert_eq!(format!("{same:?}"), format!("{:?}", Some(&producer)));
+        }
+        let bind = |fields: &str, tools: &[(&str, &[&str])]| {
+            post_tool_toml(&[bind_entry("bind", fields, tools)])
+        };
+        // Every exact tool alone on either harness, all six on both, optional
+        // `turn_id` in any field order; producers of different tools or
+        // harnesses do not overlap, and a disabled twin is dropped.
+        let all: Vec<&str> = DASHED.iter().chain(&UNDERSCORED).copied().collect();
+        let mut valid: Vec<String> = all
+            .iter()
+            .flat_map(|tool| {
+                [
+                    bind(BIND_FIELDS, &[("claude-code", &[*tool])]),
+                    bind(BIND_FIELDS, &[("codex", &[*tool])]),
+                ]
+            })
+            .collect();
+        valid.extend([
+            bind(BIND_FIELDS, &[("claude-code", &all), ("codex", &all)]),
+            bind(
+                &format!("{BIND_FIELDS}, \"turn_id\""),
+                &[("codex", &DASHED)],
+            ),
+            bind(
+                r#""turn_id", "tool_use_id", "tool_name", "hook_event_name", "session_id""#,
+                &[("claude-code", &UNDERSCORED)],
+            ),
+            post_tool_toml(&[
+                bind_entry("bind", BIND_FIELDS, &[("claude-code", &DASHED[..1])]),
+                bind_entry("bind-codex", BIND_FIELDS, &[("codex", &DASHED[..1])]),
+                bind_entry("bind-rest", BIND_FIELDS, &[("claude-code", &DASHED[1..])]),
+            ]),
+        ]);
+        for text in &valid {
+            let config = PullConfig::parse(text, 4242).expect(text);
+            assert!(
+                config
+                    .producers
+                    .iter()
+                    .any(|p| p.projection == Some(Projection::RunBindV1))
+            );
+        }
+        let twin = bind_entry("twin", BIND_FIELDS, &[("claude-code", &DASHED[2..])]);
+        let disabled = post_tool_toml(&[
+            bind_entry("bind", BIND_FIELDS, &[("claude-code", &DASHED)]),
+            twin.replace("order = 30", "order = 30\nenabled = false"),
+        ]);
+        assert_eq!(
+            PullConfig::parse(&disabled, 4242).unwrap().producers.len(),
+            3
+        );
+        let only = |text: String, from: &str, to: &str| {
+            assert_eq!(text.matches(from).count(), 1, "{from}");
+            text.replace(from, to)
+        };
+        let dashed = || bind(BIND_FIELDS, &[("claude-code", &DASHED)]);
+        let mut invalid: Vec<String> = NEAR_MISSES
+            .iter()
+            .map(|tool| bind(BIND_FIELDS, &[("claude-code", &[*tool])]))
+            .collect();
+        invalid.extend([
+            bind(BIND_FIELDS, &[("claude-code", &[])]),
+            bind(BIND_FIELDS, &[("claude-code", &[DASHED[0], DASHED[0]])]),
+            bind(BIND_FIELDS, &[("claude-code", &[DASHED[0], "*"])]),
+            bind(BIND_FIELDS, &[("opencode", &[DASHED[0]])]),
+            only(dashed(), "[\"PostToolUse\"]", "[\"PreToolUse\"]"),
+            only(
+                dashed(),
+                "[\"PostToolUse\"]",
+                "[\"PostToolUse\", \"PreToolUse\"]",
+            ),
+            only(dashed(), "[\"PostToolUse\"]", "[\"UserPromptSubmit\"]"),
+            only(dashed(), "order = 30", "order = 30\nroles = [\"child\"]"),
+            only(
+                dashed(),
+                "order = 30",
+                "order = 30\nroles = [\"root\", \"child\"]",
+            ),
+            only(dashed(), "\"run_bind_v1\"", "\"run_bind_v2\""),
+            only(dashed(), "\"run_bind_v1\"", "\"Run_bind_v1\""),
+            only(dashed(), "\"run_bind_v1\"", "\"run-bind-v1\""),
+            only(dashed(), "\"run_bind_v1\"", "\"run_bind_v1 \""),
+            only(dashed(), "\"run_bind_v1\"", "\"\""),
+            only(
+                dashed(),
+                &format!("[\"{exe}\", \"bind\"]"),
+                "[\"/nonexistent/bind\", \"bind\"]",
+            ),
+            post_tool_toml(&[
+                bind_entry("bind", BIND_FIELDS, &[("claude-code", &DASHED)]),
+                twin.clone(),
+            ]),
+            post_tool_toml(&[
+                bind_entry("bind", BIND_FIELDS, &[("codex", &UNDERSCORED[..1])]),
+                bind_entry(
+                    "twin",
+                    BIND_FIELDS,
+                    &[("claude-code", &DASHED), ("codex", &UNDERSCORED[..1])],
+                ),
+            ]),
+            only(search_toml(), "\"search_v1\"", "\"run_bind_v1\""),
+        ]);
+        // Exactly the four call selectors and optionally `turn_id`: never a
+        // raw or reserved field, and no field twice.
+        for fields in [
+            r#""hook_event_name", "tool_name", "tool_use_id""#,
+            r#""session_id", "tool_name", "tool_use_id""#,
+            r#""session_id", "hook_event_name", "tool_use_id""#,
+            r#""session_id", "hook_event_name", "tool_name""#,
+            r#""turn_id""#,
+            "",
+        ] {
+            invalid.push(bind(fields, &[("claude-code", &DASHED)]));
+        }
+        for extra in [
+            "cwd",
+            "source",
+            "transcript_path",
+            "agent_id",
+            "agent_transcript_path",
+            "agent_type",
+            "session_id",
+            "turn_id\", \"turn_id",
+            "prompt",
+            "tool_input",
+            "tool_input.command",
+            "tool_response",
+            "tool_response.run_bind_v1",
+            "tool_match:mcp__agent-run__start",
+        ] {
+            invalid.push(bind(
+                &format!("{BIND_FIELDS}, \"{extra}\""),
+                &[("claude-code", &DASHED)],
+            ));
+        }
+        // A generic producer never names the reserved selectors.
+        for selector in [
+            "tool_response.run_bind_v1",
+            "tool_match:mcp__agent-run__start",
+        ] {
+            let generic = audit_entry().replace("\"cwd\"]", &format!("\"cwd\", \"{selector}\"]"));
+            invalid.push(post_tool_toml(&[generic]));
+        }
+        for text in &invalid {
+            let error = PullConfig::parse(text, 4242).expect_err(text);
+            assert!(!error.contains(&exe) && !error.contains("mcp__"), "{error}");
+        }
+    }
+
+    /// A `run_bind_v1` plan entry adds only `tool_match:<tool>` and
+    /// `tool_response.run_bind_v1` to its configured call selectors, never a
+    /// value, and its request has the generic shape with an empty `native`.
+    /// It is planned only for a configured generation's root `PostToolUse` of
+    /// an exact tool configured for that harness, with a nonblank call id and
+    /// no child marker; generic and search entries stay as they were. A hook
+    /// that predates the projection refuses such a plan whole, so it runs
+    /// nothing.
+    #[test]
+    fn run_bind_plans_name_only_the_receipt_selector() {
+        let state = PullState::new(PullConfig::parse(&run_bind_toml(), 4242).unwrap());
+        let search = PullState::new(PullConfig::parse(&search_toml(), 4242).unwrap());
+        let claude = admission(HookKind::PostToolUse, "s1");
+        let codex_address = bridge_core::NativeAddress::new(
+            "host".to_owned(),
+            Harness::CODEX,
+            "store".to_owned(),
+            "s1".to_owned(),
+        )
+        .unwrap();
+        let mut codex = admission(HookKind::PostToolUse, "s1");
+        codex.address = codex_address.clone();
+        let native = |event: &str, tool: &str, call: Option<&str>| {
+            let mut value = serde_json::json!({
+                "hook_event_name": event, "session_id": "s1", "cwd": "/private-cwd",
+                "turn_id": "private-turn", "tool_name": tool,
+                "tool_input": {"prompt": "private-input"},
+                "tool_response": {"run_bind_v1": {"run": "private-receipt"}},
+            });
+            if let Some(call) = call {
+                value["tool_use_id"] = call.into();
+            }
+            value
+        };
+        let payload = |value: &serde_json::Value| -> HookPayload {
+            serde_json::from_value(value.clone()).unwrap()
+        };
+        let calls = std::cell::Cell::new(0);
+        let plan_for = |harness: Harness, actor: &HookAdmission, ask: PullAsk, tool: &str| {
+            calls.set(calls.get() + 1);
+            let value = native("PostToolUse", tool, Some(&format!("call-{}", calls.get())));
+            (state.plan(harness, actor, &payload(&value), ask, 3), value)
+        };
+        let plan_claude = |actor: &HookAdmission, value: &serde_json::Value| {
+            state.plan(Harness::CLAUDE_CODE, actor, &payload(value), deliver(), 3)
+        };
+        let entries = |planned: &Planned<'_>| -> Vec<(String, Vec<String>)> {
+            planned
+                .plan()
+                .pulls
+                .iter()
+                .map(|p| (p.producer.clone(), p.fields.clone()))
+                .collect()
+        };
+        let named = |producer: &str, fields: &[&str]| {
+            let fields = fields.iter().map(|field| (*field).to_owned()).collect();
+            (producer.to_owned(), fields)
+        };
+        let audit_only = vec![named("audit", &["session_id", "cwd"])];
+        // The request apart from its id, which names the producer.
+        let shape = |pull: &PlannedPull| {
+            let mut request = serde_json::to_value(&pull.request).unwrap();
+            request.as_object_mut().unwrap().remove("request_id");
+            request
+        };
+        for (harness, actor, mine, other) in [
+            (Harness::CLAUDE_CODE, &claude, DASHED, UNDERSCORED),
+            (Harness::CODEX, &codex, UNDERSCORED, DASHED),
+        ] {
+            for tool in mine {
+                let (planned, value) = plan_for(harness, actor, deliver(), tool);
+                let planned = planned.unwrap();
+                let selectors = [
+                    "session_id",
+                    "hook_event_name",
+                    "tool_name",
+                    "tool_use_id",
+                    &format!("tool_match:{tool}"),
+                    "tool_response.run_bind_v1",
+                ];
+                assert_eq!(
+                    entries(&planned),
+                    [named("bind", &selectors), audit_only[0].clone()]
+                );
+                let plan = serde_json::to_value(planned.plan()).unwrap();
+                assert!(!plan.to_string().contains("private-"), "{plan}");
+                for pull in plan["pulls"].as_array().unwrap() {
+                    let mut keys: Vec<&String> = pull.as_object().unwrap().keys().collect();
+                    keys.sort_unstable();
+                    assert_eq!(keys, ["argv", "fields", "producer", "request"]);
+                }
+                let [bound, generic] = &planned.plan().pulls[..] else {
+                    panic!("two entries");
+                };
+                assert!(bound.request.native.is_empty());
+                assert_eq!(shape(bound), shape(generic));
+                assert_eq!(
+                    crate::client::pull::plan_jobs(planned.plan(), harness, &value).err(),
+                    Some("plan tool fields are not an exact supported set")
+                );
+            }
+            for tool in other {
+                let (planned, value) = plan_for(harness, actor, deliver(), tool);
+                let planned = planned.unwrap();
+                assert_eq!(entries(&planned), audit_only);
+                crate::client::pull::plan_jobs(planned.plan(), harness, &value).unwrap();
+            }
+        }
+        for tool in NEAR_MISSES {
+            let (planned, _) = plan_for(Harness::CLAUDE_CODE, &claude, deliver(), tool);
+            assert_eq!(entries(&planned.unwrap()), audit_only, "{tool}");
+        }
+        // Without its call id a tool event plans nothing; a blank one plans
+        // no receipt entry, and the generic entry stays.
+        let missing = native("PostToolUse", DASHED[0], None);
+        assert!(plan_claude(&claude, &missing).is_none());
+        for blank in ["", "  "] {
+            let value = native("PostToolUse", DASHED[0], Some(blank));
+            let planned = plan_claude(&claude, &value).unwrap();
+            assert_eq!(entries(&planned), audit_only);
+            crate::client::pull::plan_jobs(planned.plan(), Harness::CLAUDE_CODE, &value).unwrap();
+        }
+        // A root admission whose payload marks a child gets no plan at all; a
+        // child gets only the generic entry.
+        let marked = PullAsk {
+            child_marked: true,
+            ..deliver()
+        };
+        let (planned, _) = plan_for(Harness::CLAUDE_CODE, &claude, marked, DASHED[0]);
+        assert!(planned.is_none());
+        let child = admission(HookKind::PostToolUse, "agent-7");
+        let (planned, _) = plan_for(Harness::CLAUDE_CODE, &child, marked, DASHED[0]);
+        assert_eq!(entries(&planned.unwrap()), audit_only);
+        // Only `PostToolUse`, and only from a configured generation.
+        let pre = admission(HookKind::PreToolUse, "s1");
+        let value = native("PreToolUse", DASHED[0], Some("pre-call"));
+        assert!(plan_claude(&pre, &value).is_none());
+        let unpaired = PullAsk {
+            offer: PullOffer {
+                generation: 13,
+                ..OFFER
+            },
+            ..deliver()
+        };
+        let (planned, _) = plan_for(Harness::CLAUDE_CODE, &claude, unpaired, DASHED[0]);
+        assert!(planned.is_none());
+        // Search and generic `PreToolUse` entries match the search-only
+        // configuration exactly.
+        let mut codex_pre = admission(HookKind::PreToolUse, "s1");
+        codex_pre.address = codex_address;
+        for (index, (harness, actor, tool)) in [
+            (Harness::CLAUDE_CODE, &pre, "Bash"),
+            (Harness::CLAUDE_CODE, &pre, "Grep"),
+            (Harness::CODEX, &codex_pre, "Bash"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = native("PreToolUse", tool, Some(&format!("pre-{index}")));
+            let with = state.plan(harness, actor, &payload(&value), deliver(), 3);
+            let without = search.plan(harness, actor, &payload(&value), deliver(), 3);
+            let with = with.map(|planned| entries(&planned));
+            assert!(with.is_some(), "{tool}");
+            assert_eq!(with, without.map(|planned| entries(&planned)), "{tool}");
+        }
+        assert_eq!(state.memory().active, 0);
     }
 }
