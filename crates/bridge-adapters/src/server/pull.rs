@@ -4403,9 +4403,9 @@ argv.codex = ["{exe}"]
     /// value, and its request has the generic shape with an empty `native`.
     /// It is planned only for a configured generation's root `PostToolUse` of
     /// an exact tool configured for that harness, with a nonblank call id and
-    /// no child marker; generic and search entries stay as they were. A hook
-    /// that predates the projection refuses such a plan whole, so it runs
-    /// nothing.
+    /// no child marker. The current hook projects the receipt only for the
+    /// reserving producer. Older hooks with no support for the selector refuse
+    /// the plan, as the current hook does for an unknown selector.
     #[test]
     fn run_bind_plans_name_only_the_receipt_selector() {
         let state = PullState::new(PullConfig::parse(&run_bind_toml(), 4242).unwrap());
@@ -4468,7 +4468,7 @@ argv.codex = ["{exe}"]
             (Harness::CODEX, &codex, UNDERSCORED, DASHED),
         ] {
             for tool in mine {
-                let (planned, value) = plan_for(harness, actor, deliver(), tool);
+                let (planned, mut value) = plan_for(harness, actor, deliver(), tool);
                 let planned = planned.unwrap();
                 let selectors = [
                     "session_id",
@@ -4494,8 +4494,60 @@ argv.codex = ["{exe}"]
                 };
                 assert!(bound.request.native.is_empty());
                 assert_eq!(shape(bound), shape(generic));
+                let check = |value: &serde_json::Value, receipt: Option<&serde_json::Value>| {
+                    let jobs =
+                        crate::client::pull::plan_jobs(planned.plan(), harness, value).unwrap();
+                    let mut expected = serde_json::json!({
+                        "session_id": "s1", "hook_event_name": "PostToolUse",
+                        "tool_name": tool, "tool_use_id": value["tool_use_id"],
+                    });
+                    if let Some(receipt) = receipt {
+                        expected["tool_response"] = receipt.clone();
+                    }
+                    assert_eq!(jobs[0].request.native, *expected.as_object().unwrap());
+                    assert_eq!(
+                        jobs[1].request.native,
+                        serde_json::json!({
+                            "session_id": "s1", "cwd": "/private-cwd",
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone()
+                    );
+                };
+                check(&value, None);
+                value.as_object_mut().unwrap().remove("tool_response");
+                check(&value, None);
+                let pair = serde_json::json!({
+                    "agent_id": "ag-20260101-010203-0123456789", "sequence": 1,
+                });
+                let (blocks, structured, expected) = if tool.ends_with("__start_batch") {
+                    let expected = serde_json::json!({"jobs": [pair]});
+                    let structured = serde_json::json!({
+                        "receipt": {"jobs": [{
+                            "index": 0, "agent_id": pair["agent_id"], "sequence": 1,
+                            "execution_ref": "private-ref",
+                        }]},
+                        "replayed": false,
+                    });
+                    (
+                        vec![serde_json::json!({"type": "text", "text": expected.to_string()})],
+                        structured,
+                        expected,
+                    )
+                } else {
+                    (Vec::new(), pair.clone(), pair)
+                };
+                value["tool_response"] = serde_json::json!({
+                    "content": blocks, "structuredContent": structured, "isError": false,
+                    "_meta": {"private": "private-output"},
+                });
+                check(&value, Some(&expected));
+
+                let mut unknown = planned.plan().clone();
+                *unknown.pulls[0].fields.last_mut().unwrap() = "tool_response.run_bind_v2".into();
                 assert_eq!(
-                    crate::client::pull::plan_jobs(planned.plan(), harness, &value).err(),
+                    crate::client::pull::plan_jobs(&unknown, harness, &value).err(),
                     Some("plan tool fields are not an exact supported set")
                 );
             }
