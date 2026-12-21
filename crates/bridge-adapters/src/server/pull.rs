@@ -13,9 +13,17 @@
 //! 2. daemon: an ordinary channel reply, or `{"result":"pull_plan",..}`
 //!    (`PullPlan`);
 //! 3. hook, after a plan only: `{"op":"pull_complete",..}` with at most one
-//!    `PullResult` per planned producer, within the plan deadline;
+//!    `PullResult` per planned producer, due a short report margin after the
+//!    plan deadline;
 //! 4. daemon: the ordinary `inject` (pull items, then push frames) or `ok`;
 //!    after `inject` the hook prints, flushes and answers `flushed` as for push.
+//!
+//! The host's hook timeout runs from before the daemon accepts the connection,
+//! so a plan gets only what admission left of its event's ceiling. A completion
+//! that is late (even within the grace period the daemon still reads it), or
+//! whose hook has already left, gets `ok`: no item is delivered, no cookie is
+//! written and no push frame is reserved, so queued push waits for a later hook
+//! instead of becoming an unconfirmed hand-off.
 //!
 //! The daemon never starts a producer: the hook runs the plan's argv as its own
 //! user, and that argv comes only from the trusted configuration. The daemon
@@ -38,7 +46,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bridge_core::Harness;
 use bridge_core::service::log_event;
@@ -48,7 +56,7 @@ use bridge_protocol::pull::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{ChannelRequest, ChannelResponse, ChannelState, lock_registry, read_line};
+use super::{ChannelRequest, ChannelResponse, ChannelState, client_gone, lock_registry, read_line};
 use crate::registry::{ActorRole, HookAdmission, HookKind, HookPayload};
 
 /// The only pull offer version this daemon understands.
@@ -57,15 +65,22 @@ pub(crate) const PULL_OFFER_V1: u32 = 1;
 /// Most producers one plan names; the hook runs them in parallel.
 pub(crate) const MAX_PLAN_PULLS: usize = 5;
 
-/// Time beyond a plan's deadline the daemon still waits for `pull_complete`.
+/// Time beyond a completion's due time the daemon still reads a late
+/// `pull_complete`, so the hook gets an ordinary `ok`; a late completion
+/// delivers nothing and changes nothing.
 pub(crate) const PULL_COMPLETE_GRACE_MS: u64 = 1000;
+
+/// Time after a plan's deadline for the hook to stop its runs and send
+/// `pull_complete`, so a producer timeout never makes the completion late.
+const REPORT_MARGIN_MS: u64 = 250;
 
 /// Default and largest total item text of one event. Escaped twice it stays
 /// small enough that the largest push frame still fits beside it in the bounded
 /// hook reply, so pull never starves push.
 const MAX_BUDGET_BYTES: u32 = 24 * 1024;
 
-/// Host hook time kept back for assembly, printing and confirmation.
+/// Host hook time kept back beyond an event's ceiling: the hook's start before
+/// accept, the report margin, assembly, printing and confirmation.
 const HOST_MARGIN_MS: u32 = 1500;
 
 /// Shortest plan deadline worth starting.
@@ -327,8 +342,8 @@ fn trusted_path(path: &Path, uid: u32, executable: bool) -> Result<(), &'static 
     Ok(())
 }
 
-/// What a `hook` request line asks of Pull: its valid offer, and whether its
-/// native payload marks a child context.
+/// What a `hook` request line asks of Pull: its valid offer, whether its
+/// native payload marks a child context, and when its connection was accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PullAsk {
     /// The offer.
@@ -336,11 +351,14 @@ pub(crate) struct PullAsk {
     /// The payload carries a non-null `agent_id` or `agent_transcript_path`,
     /// whatever fields any producer projects.
     child_marked: bool,
+    /// When the daemon accepted the hook's connection: the plan's budget counts
+    /// from here, so time spent before planning is never planned again.
+    accepted: Instant,
 }
 
-/// The Pull ask of a parsed `hook` request line, or `None` without a valid
-/// offer (served as without pull).
-pub(super) fn ask_of(request: &serde_json::Value) -> Option<PullAsk> {
+/// The Pull ask of a parsed `hook` request line whose connection was accepted
+/// at `accepted`, or `None` without a valid offer (served as without pull).
+pub(super) fn ask_of(request: &serde_json::Value, accepted: Instant) -> Option<PullAsk> {
     let offer = offer_of(request)?;
     let payload = request.get("payload");
     let child_marked = ["agent_id", "agent_transcript_path"].iter().any(|key| {
@@ -351,6 +369,7 @@ pub(super) fn ask_of(request: &serde_json::Value) -> Option<PullAsk> {
     Some(PullAsk {
         offer,
         child_marked,
+        accepted,
     })
 }
 
@@ -936,11 +955,12 @@ impl PullState {
     /// Plans pull for one admitted hook whose binding grants inject at `epoch`,
     /// or returns `None` to serve the hook as without pull: the offer's
     /// generation is not configured, the harness, event, role or tool has no
-    /// producer, a tool event lacks its call id, the plan capacity is exhausted,
-    /// the same actor event already waits, or the tool call was planned before.
-    /// A root admission whose payload marks a child context gets no plan, so a
-    /// child session never reaches a root-only producer. Payload content is
-    /// never compared.
+    /// producer, a tool event lacks its call id, less than the shortest plan
+    /// is left of the event's ceiling since accept, the plan capacity is
+    /// exhausted, the same actor event already waits, or the tool call was
+    /// planned before. A root admission whose payload marks a child context
+    /// gets no plan, so a child session never reaches a root-only producer.
+    /// Payload content is never compared.
     pub(crate) fn plan(
         &self,
         harness: Harness,
@@ -994,6 +1014,15 @@ impl PullState {
         } else {
             String::new()
         };
+        // The host timeout already ran during admission: the runs get only what
+        // is left of the ceiling, and a nearly spent hook is served without
+        // pull (before its slot or tool call is taken).
+        let elapsed = u32::try_from(ask.accepted.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let budget = ceiling.saturating_sub(elapsed);
+        if budget < MIN_PLAN_MS {
+            log_event("warn", "pull_skipped", &[("code", "budget_elapsed")]);
+            return None;
+        }
         let event_key = format!("ev-{}", hex(&crate::os::random_bytes().ok()?[..8]));
         let address = admission.address.to_canonical_string();
         let event = admission.kind.as_str();
@@ -1011,7 +1040,7 @@ impl PullState {
                 protocol: PullProtocol::V1,
                 request_id: format!("{event_key}:{}", producer.name),
                 mode,
-                deadline_ms: producer.deadline_ms.min(ceiling),
+                deadline_ms: producer.deadline_ms.min(budget),
                 max_bytes: producer.max_bytes,
                 event: PullEvent {
                     name: event.into(),
@@ -1056,6 +1085,7 @@ impl PullState {
             event,
             generation,
             epoch,
+            budget_end: ask.accepted + Duration::from_millis(u64::from(ceiling)),
         })
     }
 
@@ -1155,6 +1185,9 @@ pub(crate) struct Planned<'a> {
     generation: u64,
     /// Binding inject epoch at planning.
     epoch: u64,
+    /// Latest end of the runs: the accept time plus the event's ceiling, so
+    /// the host margin stays for the reply.
+    budget_end: Instant,
 }
 
 impl Planned<'_> {
@@ -1164,13 +1197,19 @@ impl Planned<'_> {
         &self.plan
     }
 
-    /// Sends the plan and waits for its `pull_complete` (plan deadline plus
-    /// [`PULL_COMPLETE_GRACE_MS`]), then checks every result against its own
-    /// request and assembles the deliverable items. `current_epoch` reads the
-    /// binding's inject epoch after the wait, without any lock held before.
+    /// Sends the plan and reads its `pull_complete`, then checks every result
+    /// against its own request and assembles the deliverable items.
+    /// `current_epoch` reads the binding's inject epoch after the wait, without
+    /// any lock held before.
     ///
-    /// `None`: the hook never completed the plan (write failure, EOF, timeout,
-    /// a malformed line, a foreign key, an unknown or repeated producer).
+    /// The completion is due [`REPORT_MARGIN_MS`] after the plan deadline,
+    /// counted from sending and never past the plan's budget end. A later one
+    /// is still read for [`PULL_COMPLETE_GRACE_MS`], but it is stale.
+    ///
+    /// `None` (nothing delivered, no cookie written): the hook did not complete
+    /// the plan by its due time (write failure, EOF, timeout, a late or
+    /// malformed line, a foreign key, an unknown or repeated producer), or it
+    /// left right after completing.
     pub(crate) fn exchange(
         self,
         reader: &mut BufReader<UnixStream>,
@@ -1184,7 +1223,10 @@ impl Planned<'_> {
                 writer.write_all(&line)?;
                 writer.flush()
             });
-        let wait = Duration::from_millis(u64::from(self.plan.deadline_ms) + PULL_COMPLETE_GRACE_MS);
+        let deadline = Instant::now() + Duration::from_millis(u64::from(self.plan.deadline_ms));
+        let due = deadline.min(self.budget_end) + Duration::from_millis(REPORT_MARGIN_MS);
+        let wait = (due + Duration::from_millis(PULL_COMPLETE_GRACE_MS))
+            .saturating_duration_since(Instant::now());
         let results = sent
             .ok()
             .and_then(|()| read_line(reader, wait))
@@ -1198,11 +1240,30 @@ impl Planned<'_> {
                 _ => None,
             });
         let Some(results) = results else {
-            log_event("warn", "pull_abandoned", &[("event", self.event)]);
-            return None;
+            return self.abandon("incomplete");
         };
         let epoch = current_epoch();
+        // Past its due time the reply could outlive the host's hook timeout,
+        // and a client that left can confirm nothing: either way, reserving
+        // push frames would only make them unknown outcomes.
+        if Instant::now() > due {
+            return self.abandon("late");
+        }
+        if client_gone(reader) {
+            return self.abandon("client_gone");
+        }
         Some(self.assemble(results, epoch))
+    }
+
+    /// Logs, value-free, why the plan delivers nothing; dropping the plan then
+    /// releases its slot.
+    fn abandon(&self, code: &str) -> Option<Pulled> {
+        log_event(
+            "warn",
+            "pull_abandoned",
+            &[("event", self.event), ("code", code)],
+        );
+        None
     }
 
     /// Orders `results` like the planned pulls; `None` for an unknown or
@@ -1346,7 +1407,8 @@ pub(super) enum Step {
     Plain,
     /// The plan completed; deliver its items ahead of push.
     Pulled(Pulled),
-    /// The hook never completed its plan: reply `ok` and reserve no push frame.
+    /// The hook did not complete its plan in time, or left: reply `ok`, reserve
+    /// no push frame and write no cookie.
     Abandoned,
 }
 
@@ -1396,11 +1458,18 @@ pub(super) fn commit_flushed(state: &ChannelState, admission: &HookAdmission, pu
 #[cfg(test)]
 mod tests {
     //! Daemon-side Pull: wire shapes and old-daemon compatibility, strict
-    //! value-free configuration, executable trust, planning, and the exchange's
-    //! budget, deduplication, authority and cookie semantics over a socket pair.
+    //! value-free configuration, executable trust, planning, the exchange's
+    //! budget, deduplication, authority and cookie semantics over a socket pair,
+    //! and the hook time budget with the push frames it protects.
 
+    use super::super::{DeliveryRef, DeliverySink, HookSelection, LateCustody, Limits, reply_hook};
     use super::*;
+    use crate::registry::{Registry, RegistryConfig};
+    use bridge_core::dispatch::{Attestation, Capabilities, DispatchTiming, Lifecycle, Outcome};
+    use bridge_core::recovery::EvidenceTier;
     use bridge_protocol::pull::{PullDiag, PullItem};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     /// A canonical root-owned system executable trusted for any user.
     fn system_executable() -> String {
@@ -1508,11 +1577,14 @@ mod tests {
         generation: 12,
     };
 
-    /// A deliver ask from a payload without child markers.
-    const DELIVER: PullAsk = PullAsk {
-        offer: OFFER,
-        child_marked: false,
-    };
+    /// A deliver ask from a payload without child markers, accepted now.
+    fn deliver() -> PullAsk {
+        PullAsk {
+            offer: OFFER,
+            child_marked: false,
+            accepted: Instant::now(),
+        }
+    }
 
     /// A reply for `pull` with `status`, one item per text and `cookie`.
     fn reply(
@@ -1544,9 +1616,28 @@ mod tests {
         PullCookieUpdate::Replace(PullCookie::new(text).unwrap())
     }
 
+    /// Writes the `pull_complete` line of `plan` with `results`.
+    fn complete(hook: &mut UnixStream, plan: &PullPlan, results: Vec<PullResult>) {
+        let complete = ChannelRequest::PullComplete {
+            event_key: plan.event_key.clone(),
+            results,
+        };
+        let mut line = serde_json::to_vec(&complete).unwrap();
+        line.push(b'\n');
+        hook.write_all(&line).unwrap();
+    }
+
+    /// The next line the hook receives, decoded.
+    fn received(hook: &mut BufReader<UnixStream>) -> HookReply {
+        let mut line = String::new();
+        std::io::BufRead::read_line(hook, &mut line).unwrap();
+        decode_hook_reply(&line).unwrap()
+    }
+
     /// Plays the hook for `planned` over a socket pair: decodes the plan, sends
-    /// `respond`'s results (or closes when it returns `None`), and returns the
-    /// daemon's exchange result with `epoch` as the binding's epoch after it.
+    /// `respond`'s results and waits for its reply like a live hook (or closes
+    /// at once when `respond` returns `None`), and returns the daemon's exchange
+    /// result with `epoch` as the binding's epoch after it.
     fn play(
         planned: Planned<'_>,
         epoch: Option<u64>,
@@ -1555,25 +1646,20 @@ mod tests {
         let (daemon, hook) = UnixStream::pair().unwrap();
         let hook = std::thread::spawn(move || {
             let mut reader = BufReader::new(hook.try_clone().unwrap());
-            let mut line = String::new();
-            std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-            let HookReply::Plan(plan) = decode_hook_reply(&line).unwrap() else {
+            let HookReply::Plan(plan) = received(&mut reader) else {
                 panic!("expected a plan");
             };
             let mut hook = hook;
             if let Some(results) = respond(&plan) {
-                let complete = ChannelRequest::PullComplete {
-                    event_key: plan.event_key.clone(),
-                    results,
-                };
-                let mut line = serde_json::to_vec(&complete).unwrap();
-                line.push(b'\n');
-                hook.write_all(&line).unwrap();
+                complete(&mut hook, &plan, results);
+                // Present until the daemon is done with the exchange.
+                let _ = reader.read_to_end(&mut Vec::new());
             }
         });
         let mut writer = daemon.try_clone().unwrap();
         let mut reader = BufReader::new(daemon);
         let pulled = planned.exchange(&mut reader, &mut writer, || epoch);
+        drop((reader, writer));
         hook.join().unwrap();
         pulled
     }
@@ -1601,17 +1687,23 @@ mod tests {
             ChannelRequest::Hook { .. }
         ));
         assert_eq!(offer_of(&value), Some(OFFER));
+        let at = Instant::now();
         let marked = serde_json::json!({"payload": {"agent_transcript_path": "/t"}, "pull": {"v": 1, "gen": 12}});
         assert_eq!(
-            ask_of(&marked),
+            ask_of(&marked, at),
             Some(PullAsk {
                 offer: OFFER,
-                child_marked: true
+                child_marked: true,
+                accepted: at,
             })
         );
         let unmarked =
             serde_json::json!({"payload": {"agent_id": null}, "pull": {"v": 1, "gen": 12}});
-        assert_eq!(ask_of(&unmarked), Some(DELIVER));
+        let unmarked_ask = PullAsk {
+            accepted: at,
+            ..deliver()
+        };
+        assert_eq!(ask_of(&unmarked, at), Some(unmarked_ask));
         // Either marker alone, even malformed, marks a child; null marks nothing.
         for payload in [
             serde_json::json!({"agent_id": "a1"}),
@@ -1621,13 +1713,13 @@ mod tests {
         ] {
             let line = serde_json::json!({"payload": payload, "pull": {"v": 1, "gen": 12}});
             assert_eq!(
-                ask_of(&line).map(|ask| ask.child_marked),
+                ask_of(&line, at).map(|ask| ask.child_marked),
                 Some(true),
                 "{payload}"
             );
         }
         let nulls = serde_json::json!({"payload": {"agent_id": null, "agent_transcript_path": null}, "pull": {"v": 1, "gen": 12}});
-        assert_eq!(ask_of(&nulls), Some(DELIVER));
+        assert_eq!(ask_of(&nulls, at), Some(unmarked_ask));
         let plain = serde_json::json!({"op": "hook", "harness": "codex", "payload": {}});
         assert_eq!(offer_of(&plain), None);
         for invalid in [
@@ -1644,7 +1736,7 @@ mod tests {
                 Harness::CLAUDE_CODE,
                 &admission,
                 &payload(HookKind::UserPromptSubmit, None),
-                DELIVER,
+                deliver(),
                 3,
             )
             .unwrap();
@@ -1817,7 +1909,7 @@ argv.claude-code = ["{exe}", "memory"]
         let ups = payload(HookKind::UserPromptSubmit, None);
         let root = admission(HookKind::UserPromptSubmit, "s1");
         let planned = state
-            .plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 3)
+            .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
             .unwrap();
         let plan = planned.plan();
         let names: Vec<_> = plan.pulls.iter().map(|p| p.producer.as_str()).collect();
@@ -1841,7 +1933,7 @@ argv.claude-code = ["{exe}", "memory"]
                 v: 1,
                 generation: 11,
             },
-            child_marked: false,
+            ..deliver()
         };
         let planned = state
             .plan(Harness::CLAUDE_CODE, &root, &ups, shadow, 3)
@@ -1859,7 +1951,7 @@ argv.claude-code = ["{exe}", "memory"]
                 v: 1,
                 generation: 13,
             },
-            child_marked: false,
+            ..deliver()
         };
         assert!(
             state
@@ -1868,19 +1960,19 @@ argv.claude-code = ["{exe}", "memory"]
         );
         assert!(
             state
-                .plan(Harness::OPENCODE, &root, &ups, DELIVER, 3)
+                .plan(Harness::OPENCODE, &root, &ups, deliver(), 3)
                 .is_none()
         );
         let stop = admission(HookKind::Stop, "s1");
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &stop, &ups, DELIVER, 3)
+                .plan(Harness::CLAUDE_CODE, &stop, &ups, deliver(), 3)
                 .is_none()
         );
         let pre = payload(HookKind::PreToolUse, Some("call-1"));
         let child = admission(HookKind::PreToolUse, "agent-7");
         let planned = state
-            .plan(Harness::CLAUDE_CODE, &child, &pre, DELIVER, 3)
+            .plan(Harness::CLAUDE_CODE, &child, &pre, deliver(), 3)
             .unwrap();
         assert_eq!(planned.plan().pulls[0].producer, "nudge");
         assert_eq!(planned.plan().pulls[0].request.actor.role, "child");
@@ -1889,7 +1981,7 @@ argv.claude-code = ["{exe}", "memory"]
         let child_ups = admission(HookKind::UserPromptSubmit, "agent-7");
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &child_ups, &ups, DELIVER, 3)
+                .plan(Harness::CLAUDE_CODE, &child_ups, &ups, deliver(), 3)
                 .is_none()
         );
         let mut bash = payload(HookKind::PreToolUse, Some("call-2"));
@@ -1897,20 +1989,20 @@ argv.claude-code = ["{exe}", "memory"]
         let root_pre = admission(HookKind::PreToolUse, "s1");
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &root_pre, &bash, DELIVER, 3)
+                .plan(Harness::CLAUDE_CODE, &root_pre, &bash, deliver(), 3)
                 .is_none()
         );
         let no_call = payload(HookKind::PreToolUse, None);
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &root_pre, &no_call, DELIVER, 3)
+                .plan(Harness::CLAUDE_CODE, &root_pre, &no_call, deliver(), 3)
                 .is_none()
         );
         // A payload marking a child context never reaches a root plan, whatever
         // the projected fields; a child admission keeps its opted-in producers.
         let marked = PullAsk {
             child_marked: true,
-            ..DELIVER
+            ..deliver()
         };
         assert!(
             state
@@ -1936,7 +2028,7 @@ argv.claude-code = ["{exe}", "memory"]
         let root = admission(HookKind::UserPromptSubmit, "s1");
         let plan = || {
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 3)
+                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                 .unwrap()
         };
         let pulled = play(plan(), Some(3), |plan| {
@@ -1998,7 +2090,7 @@ argv.claude-code = ["{exe}", "memory"]
         let nudge = |actor: &HookAdmission, call: &str| {
             let pre = payload(HookKind::PreToolUse, Some(call));
             state
-                .plan(Harness::CLAUDE_CODE, actor, &pre, DELIVER, 3)
+                .plan(Harness::CLAUDE_CODE, actor, &pre, deliver(), 3)
                 .unwrap()
         };
         let pulled = play(nudge(&root_pre, "call-7"), Some(3), |plan| {
@@ -2037,7 +2129,7 @@ argv.claude-code = ["{exe}", "memory"]
         }
         // A different epoch, then a root SessionStart, report a new context.
         let other_epoch = state
-            .plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 4)
+            .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 4)
             .unwrap();
         assert!(
             !other_epoch.plan().pulls[0]
@@ -2085,7 +2177,7 @@ argv.claude-code = ["{exe}", "memory"]
         };
         let stored = |state: &PullState| {
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 3)
+                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                 .unwrap()
                 .plan()
                 .pulls
@@ -2099,7 +2191,7 @@ argv.claude-code = ["{exe}", "memory"]
                     v: 1,
                     generation: 11,
                 },
-                child_marked: false,
+                ..deliver()
             }),
             Some(3),
             |plan| {
@@ -2113,7 +2205,7 @@ argv.claude-code = ["{exe}", "memory"]
         assert_eq!(pulled.text(), "");
         flush(&state, pulled, 3);
         assert_eq!(stored(&state), [false, false]);
-        let pulled = play(plan(DELIVER), Some(9), |plan| {
+        let pulled = play(plan(deliver()), Some(9), |plan| {
             Some(vec![
                 reply(&plan.pulls[0], PullStatus::Ok, &["late"], cookie("m1")),
                 reply(&plan.pulls[1], PullStatus::Empty, &[], cookie("q1")),
@@ -2123,7 +2215,7 @@ argv.claude-code = ["{exe}", "memory"]
         assert_eq!(pulled.text(), "");
         flush(&state, pulled, 9);
         assert_eq!(stored(&state), [false, false]);
-        let pulled = play(plan(DELIVER), Some(3), |plan| {
+        let pulled = play(plan(deliver()), Some(3), |plan| {
             let mut failed = reply(&plan.pulls[0], PullStatus::Ok, &["x"], cookie("m1"));
             failed.failure = Some(PullFailure::Timeout);
             Some(vec![
@@ -2139,7 +2231,7 @@ argv.claude-code = ["{exe}", "memory"]
         let state = PullState::new(small);
         let pulled = play(
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 3)
+                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                 .unwrap(),
             Some(3),
             |plan| {
@@ -2169,7 +2261,7 @@ argv.claude-code = ["{exe}", "memory"]
         let state = PullState::new(config());
         let ups = payload(HookKind::UserPromptSubmit, None);
         let root = admission(HookKind::UserPromptSubmit, "s1");
-        let plan = || state.plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 3);
+        let plan = || state.plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3);
         assert!(play(plan().unwrap(), Some(3), |_| None).is_none());
         assert!(
             play(plan().unwrap(), Some(3), |plan| {
@@ -2193,16 +2285,16 @@ argv.claude-code = ["{exe}", "memory"]
         let pre = payload(HookKind::PreToolUse, Some("call-1"));
         let root_pre = admission(HookKind::PreToolUse, "s1");
         let once = state
-            .plan(Harness::CLAUDE_CODE, &root_pre, &pre, DELIVER, 3)
+            .plan(Harness::CLAUDE_CODE, &root_pre, &pre, deliver(), 3)
             .unwrap();
         let parallel = payload(HookKind::PreToolUse, Some("call-2"));
         let other = state
-            .plan(Harness::CLAUDE_CODE, &root_pre, &parallel, DELIVER, 3)
+            .plan(Harness::CLAUDE_CODE, &root_pre, &parallel, deliver(), 3)
             .unwrap();
         drop((once, other));
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &root_pre, &pre, DELIVER, 3)
+                .plan(Harness::CLAUDE_CODE, &root_pre, &pre, deliver(), 3)
                 .is_none()
         );
         let first = plan().unwrap();
@@ -2235,5 +2327,272 @@ argv.claude-code = ["{exe}", "memory"]
             .unwrap();
         assert_eq!(last.cookie.unwrap().as_str(), "m1");
         assert_eq!(state.memory().active, 1);
+    }
+
+    /// A plan gets only what admission left of its event's ceiling since
+    /// accept; a nearly spent hook gets no plan, takes no slot and leaves its
+    /// tool call plannable.
+    #[test]
+    fn planning_counts_the_time_since_accept() {
+        let state = PullState::new(config());
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = admission(HookKind::UserPromptSubmit, "s1");
+        let spent = |ms: u64| PullAsk {
+            accepted: Instant::now()
+                .checked_sub(Duration::from_millis(ms))
+                .unwrap(),
+            ..deliver()
+        };
+        // A 6500 ms ceiling with 5000 ms spent leaves at most 1500 ms for runs
+        // the producers would otherwise get 2500 ms for.
+        let planned = state
+            .plan(Harness::CLAUDE_CODE, &root, &ups, spent(5000), 3)
+            .unwrap();
+        let plan = planned.plan();
+        assert!(plan.deadline_ms <= 1500, "{}", plan.deadline_ms);
+        assert!(
+            plan.pulls
+                .iter()
+                .all(|pull| pull.request.deadline_ms == plan.deadline_ms)
+        );
+        drop(planned);
+        assert!(
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, spent(6450), 3)
+                .is_none()
+        );
+        let pre = payload(HookKind::PreToolUse, Some("call-1"));
+        let root_pre = admission(HookKind::PreToolUse, "s1");
+        assert!(
+            state
+                .plan(Harness::CLAUDE_CODE, &root_pre, &pre, spent(3500), 3)
+                .is_none()
+        );
+        assert_eq!(state.memory().active, 0);
+        let fresh = state
+            .plan(Harness::CLAUDE_CODE, &root_pre, &pre, deliver(), 3)
+            .unwrap();
+        assert_eq!(fresh.plan().deadline_ms, 2500);
+    }
+
+    /// A delivery sink that counts drains, each of which would reserve queued
+    /// push frames as invoking, and recorded outcomes; it selects nothing.
+    #[derive(Default)]
+    struct Sink {
+        /// `drain_hook` and `drain_hook_reserving` calls.
+        drains: AtomicUsize,
+        /// `record_outcome` calls.
+        outcomes: AtomicUsize,
+    }
+
+    impl DeliverySink for Sink {
+        /// Accepts every binding.
+        fn observe_binding(&self, _: &Attestation, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        /// Counts the drain and selects nothing.
+        fn drain_hook(
+            &self,
+            _: &Attestation,
+            _: u64,
+            _: &DispatchTiming,
+            _: bool,
+        ) -> Result<HookSelection, String> {
+            self.drains.fetch_add(1, Ordering::SeqCst);
+            Ok(HookSelection::Idle)
+        }
+
+        /// Counts the drain and selects nothing.
+        fn drain_hook_reserving(
+            &self,
+            _: &Attestation,
+            _: u64,
+            _: &DispatchTiming,
+            _: bool,
+            _: usize,
+        ) -> Result<HookSelection, String> {
+            self.drains.fetch_add(1, Ordering::SeqCst);
+            Ok(HookSelection::Idle)
+        }
+
+        /// Counts the outcome.
+        fn record_outcome(&self, _: &DeliveryRef, _: Outcome, _: u64) -> Result<(), String> {
+            self.outcomes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        /// Ignores the evidence.
+        fn record_evidence(
+            &self,
+            _: &DeliveryRef,
+            _: &(String, String),
+            _: EvidenceTier,
+            _: &str,
+            _: u64,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A channel serving pull with the test configuration and delivering
+    /// through `sink`, with an empty registry and no custody.
+    fn channel(sink: Arc<Sink>) -> ChannelState {
+        let registry: RegistryConfig =
+            serde_json::from_value(serde_json::json!({"host_id": "h"})).unwrap();
+        ChannelState {
+            registry: Arc::new(Mutex::new(Registry::new(registry, 0).unwrap())),
+            custody: Arc::new(LateCustody::default()),
+            delivery: sink,
+            timing: DispatchTiming::default(),
+            pull: Some(Arc::new(PullState::new(config()))),
+            running: AtomicBool::new(true),
+            active: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
+            busy_refusals: AtomicU64::new(0),
+            limits: Limits::DEFAULT,
+            store_id: "store".into(),
+            #[cfg(target_os = "linux")]
+            owner_compaction_cursor: AtomicUsize::new(0),
+        }
+    }
+
+    /// The root's `UserPromptSubmit` at a context point where it may drain
+    /// push frames.
+    fn draining() -> HookAdmission {
+        let mut admitted = admission(HookKind::UserPromptSubmit, "s1");
+        let capabilities = Capabilities {
+            inject: true,
+            message: false,
+        };
+        admitted.drain = Some(
+            Attestation::verified(
+                admitted.address.clone(),
+                "s1",
+                3,
+                Lifecycle::Active,
+                capabilities,
+                "binding",
+            )
+            .unwrap(),
+        );
+        admitted
+    }
+
+    /// Serves one hook of `channel` whose `pull_complete` for `planned`, with
+    /// `results`, is already sent when the daemon starts; with `leave` its
+    /// client exits right after sending it, otherwise right after the exchange
+    /// (sending no flush confirmation). The hook sends on its own socket pair,
+    /// so it can close while the daemon's replies stay readable. Returns every
+    /// line the hook receives.
+    fn serve_completed(
+        channel: &ChannelState,
+        planned: Planned<'_>,
+        results: Vec<PullResult>,
+        leave: bool,
+    ) -> Vec<HookReply> {
+        let (daemon_in, mut hook_out) = UnixStream::pair().unwrap();
+        let (mut daemon_out, hook_in) = UnixStream::pair().unwrap();
+        complete(&mut hook_out, planned.plan(), results);
+        // A leaving client's sending side is closed (dropped) here.
+        let hook_out = (!leave).then_some(hook_out);
+        let mut reader = BufReader::new(daemon_in);
+        let pulled = planned.exchange(&mut reader, &mut daemon_out, || Some(3));
+        drop(hook_out);
+        // The step `serve` makes of the exchange.
+        let step = pulled.map_or(Step::Abandoned, Step::Pulled);
+        let peer = crate::os::PeerIdentity {
+            pid: std::process::id(),
+            uid: 0,
+        };
+        reply_hook(
+            channel,
+            peer,
+            Harness::CLAUDE_CODE,
+            &draining(),
+            step,
+            &mut reader,
+            &mut daemon_out,
+        );
+        drop((reader, daemon_out));
+        let mut hook_in = BufReader::new(hook_in);
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        while std::io::BufRead::read_line(&mut hook_in, &mut line).unwrap() > 0 {
+            lines.push(decode_hook_reply(&line).unwrap());
+            line.clear();
+        }
+        lines
+    }
+
+    /// A client that leaves right after `pull_complete`, and a completion that
+    /// arrives only in the grace period after its due time, deliver nothing:
+    /// the hook gets `ok`, no cookie changes (not even an `empty` one's) and no
+    /// push frame is reserved, so queued frames stay queued for a later hook
+    /// instead of becoming unconfirmed invoking attempts. A present client's
+    /// on-time completion is the control.
+    #[test]
+    fn late_or_departed_completions_keep_push_queued() {
+        let sink = Arc::new(Sink::default());
+        let channel = channel(Arc::clone(&sink));
+        let state = channel.pull.as_deref().unwrap();
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = draining();
+        let plan = || {
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .unwrap()
+        };
+        let results = |planned: &Planned<'_>| {
+            let pulls = &planned.plan().pulls;
+            vec![
+                reply(&pulls[0], PullStatus::Ok, &["brief"], cookie("m1")),
+                reply(&pulls[1], PullStatus::Empty, &[], cookie("q1")),
+            ]
+        };
+        let stored = || {
+            plan()
+                .plan()
+                .pulls
+                .iter()
+                .map(|pull| pull.request.last_delivered.is_some())
+                .collect::<Vec<_>>()
+        };
+        let abandoned = |lines: &[HookReply]| {
+            matches!(
+                lines,
+                [HookReply::Plan(_), HookReply::Channel(ChannelResponse::Ok)]
+            )
+        };
+        // The client sends its completion on time, then exits.
+        let planned = plan();
+        let sent = results(&planned);
+        assert!(abandoned(&serve_completed(&channel, planned, sent, true)));
+        // The completion arrives within the grace period after its due time:
+        // the plan's budget ran out while the hook ran its producers.
+        let mut planned = plan();
+        planned.budget_end = Instant::now()
+            .checked_sub(Duration::from_millis(REPORT_MARGIN_MS + 1))
+            .unwrap();
+        let sent = results(&planned);
+        assert!(abandoned(&serve_completed(&channel, planned, sent, false)));
+        assert_eq!(sink.drains.load(Ordering::SeqCst), 0, "nothing reserved");
+        assert_eq!(sink.outcomes.load(Ordering::SeqCst), 0);
+        assert_eq!(stored(), [false, false], "cookies unchanged");
+        assert_eq!(state.memory().active, 0);
+        // Control: a present client completing on time is drained and
+        // answered; its unconfirmed reply stores only the `empty` cookie.
+        let planned = plan();
+        let sent = results(&planned);
+        let lines = serve_completed(&channel, planned, sent, false);
+        assert!(matches!(
+            lines.as_slice(),
+            [
+                HookReply::Plan(_),
+                HookReply::Channel(ChannelResponse::Inject { stdout, .. })
+            ] if stdout.contains("brief")
+        ));
+        assert_eq!(sink.drains.load(Ordering::SeqCst), 1);
+        assert_eq!(stored(), [false, true]);
     }
 }

@@ -60,7 +60,7 @@ use sha2::{Digest, Sha256};
 
 use crate::os;
 use crate::registry::{
-    ActorRole, CallerChannel, CorrelationError, HookPayload, PresentedMeta, Registry,
+    ActorRole, CallerChannel, CorrelationError, HookAdmission, HookPayload, PresentedMeta, Registry,
 };
 
 /// Largest request line accepted on the channel, in bytes.
@@ -980,10 +980,10 @@ fn accept_loop(listener: UnixListener, state: Arc<ChannelState>) {
         let mut progressed = false;
         // Only this thread raises `active`, so a free slot seen here stays free.
         while state.active.load(Ordering::SeqCst) < state.limits.max_connections
-            && let Some((_, stream)) = waiting.pop_front()
+            && let Some((accepted, stream)) = waiting.pop_front()
         {
             state.pending.fetch_sub(1, Ordering::SeqCst);
-            spawn_connection(stream, &state);
+            spawn_connection(stream, accepted, &state);
             progressed = true;
         }
         while waiting
@@ -1026,9 +1026,10 @@ fn accept_loop(listener: UnixListener, state: Arc<ChannelState>) {
     refusals.flush(&state);
 }
 
-/// Serves `stream` on a bounded thread; when no thread can be created the
-/// connection is refused with the typed busy reply instead of being dropped.
-fn spawn_connection(stream: UnixStream, state: &Arc<ChannelState>) {
+/// Serves `stream`, accepted at `accepted`, on a bounded thread; when no
+/// thread can be created the connection is refused with the typed busy reply
+/// instead of being dropped.
+fn spawn_connection(stream: UnixStream, accepted: Instant, state: &Arc<ChannelState>) {
     let Ok(spare) = stream.try_clone() else {
         refuse_busy(stream, state);
         return;
@@ -1038,7 +1039,7 @@ fn spawn_connection(stream: UnixStream, state: &Arc<ChannelState>) {
     let spawned = std::thread::Builder::new()
         .name("bridge-adapter-conn".into())
         .spawn(move || {
-            serve(stream, &connection_state);
+            serve(stream, accepted, &connection_state);
             connection_state.active.fetch_sub(1, Ordering::SeqCst);
         });
     if spawned.is_err() {
@@ -1194,9 +1195,10 @@ fn write_response(stream: &mut UnixStream, response: &ChannelResponse) -> std::i
     stream.flush()
 }
 
-/// Serves one protected connection. Native observation reads bypass executable
+/// Serves one protected connection, accepted at `accepted` (a pull plan's
+/// budget counts from there). Native observation reads bypass executable
 /// digest refresh so authorization precedes registry access and reads stay pure.
-fn serve(stream: UnixStream, state: &ChannelState) {
+fn serve(stream: UnixStream, accepted: Instant, state: &ChannelState) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     // A failure here is the server's own (or the peer already left): the typed
@@ -1282,7 +1284,9 @@ fn serve(stream: UnixStream, state: &ChannelState) {
             let _ = write_response(&mut writer, &response);
         }
         ChannelRequest::Hook { harness, payload } => {
-            let ask = parsed.as_ref().and_then(pull::ask_of);
+            let ask = parsed
+                .as_ref()
+                .and_then(|request| pull::ask_of(request, accepted));
             serve_hook(peer, harness, payload, ask, state, &mut reader, &mut writer);
         }
         ChannelRequest::PullComplete { .. } => {
@@ -1371,12 +1375,30 @@ fn serve_hook(
         let _ = write_response(writer, &ChannelResponse::CallToken { token });
         return;
     }
-    let pulled = match pull::serve(state, harness, &admission, &payload, ask, reader, writer) {
+    let step = pull::serve(state, harness, &admission, &payload, ask, reader, writer);
+    reply_hook(state, peer, harness, &admission, step, reader, writer);
+}
+
+/// Replies to an admitted hook after its pull step: pulled items, then the
+/// push frames drained at a context point with inject granted, in one reply
+/// whose matching flush confirmation decides every frame's outcome and the
+/// pulled cookies. An abandoned plan reserves nothing.
+fn reply_hook(
+    state: &ChannelState,
+    peer: os::PeerIdentity,
+    harness: Harness,
+    admission: &HookAdmission,
+    step: pull::Step,
+    reader: &mut BufReader<UnixStream>,
+    writer: &mut UnixStream,
+) {
+    let pulled = match step {
         pull::Step::Plain => None,
         pull::Step::Pulled(pulled) => Some(pulled),
         pull::Step::Abandoned => {
-            // No complete pull answer: nothing is printed and no push frame
-            // is reserved, so queued frames wait for the next hook.
+            // No pull answer in time, or the hook left: nothing is printed and
+            // no push frame is reserved, so queued frames wait for the next
+            // hook.
             let _ = write_response(writer, &ChannelResponse::Ok);
             return;
         }
@@ -1505,7 +1527,7 @@ fn serve_hook(
     // Pull cookies follow only the verified flush of the reply that carried
     // all their items.
     if confirmed && let Some(pulled) = pulled {
-        pull::commit_flushed(state, &admission, pulled);
+        pull::commit_flushed(state, admission, pulled);
     }
 }
 
