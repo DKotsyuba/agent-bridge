@@ -8,6 +8,10 @@ operator APIs are separate and unchanged. For the end-to-end onboarding sequence
 [Producer integration](../../docs/producer-integration.md); the wire format is in the
 [wire v1 contract](../bridge-protocol/docs/wire-v1.md).
 
+`bridge_sdk::pull` re-exports the opt-in stdin/stdout context exchange from
+`bridge_protocol::pull` (one request, one reply per hook event, std I/O only); see the
+[Pull v1 contract](../bridge-protocol/docs/pull-v1.md).
+
 ## Add the dependency
 
 The crates are not published to crates.io. Depend on a Git tag (or an exact `rev`) of
