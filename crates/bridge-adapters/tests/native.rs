@@ -8054,3 +8054,235 @@ argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--tra
     harness.stop();
     println!("BRIDGE_RUN_CONTEXT_PASS");
 }
+
+/// Run-owned opt-in cross-binary bind acceptance: a failed/uncertain receipt
+/// naming a different unbound agent only in `tool_input` does not bind or
+/// confirm, while an exact `mcp__agent-run__start` `structuredContent`
+/// `{agent_id,sequence}` receipt binds the expected unbound agent through
+/// PostToolUse without echoing raw task input or unrelated values.
+#[test]
+#[ignore = "requires Run-owned BRIDGE_TEST_RUN synthetic unbound-agent fixture"]
+fn real_run_bind_via_pull() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const IDENTITY: [&str; 12] = [
+        "AGENT_RUN_HOME",
+        "AGENT_RUN_CONTEXT_TEST_BINARY",
+        "AGENT_RUN_LAUNCH_ID",
+        "AGENT_RUN_AGENT_ID",
+        "AGENT_RUN_EXECUTION_ID",
+        "AGENT_RUN_WORKER_TOKEN",
+        "AGENT_RUN_SYSTEM_WRITER_SOCKET",
+        "AGENT_RUN_SYSTEM_OPERATOR_SOCKET",
+        "AGENT_BRIDGE_SESSION_ID",
+        "BRIDGE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+    ];
+    const ORIGINAL_TASK: &str = "SYNTHETIC_ORIGINAL_TASK_INPUT_SENTINEL_71";
+    const UNRELATED: &str = "SYNTHETIC_UNRELATED_TOOL_RESPONSE_SENTINEL_72";
+
+    let absolute_path = |name: &str| -> std::path::PathBuf {
+        let value = std::env::var_os(name)
+            .unwrap_or_else(|| panic!("{name} absolute path required for ignored test"));
+        let path = std::path::PathBuf::from(value);
+        assert!(path.is_absolute(), "{name} must be absolute");
+        path.canonicalize()
+            .unwrap_or_else(|_| panic!("{name} exists"))
+    };
+    let text = |name: &str| -> String {
+        let value = std::env::var(name).unwrap_or_else(|_| panic!("{name} required"));
+        assert!(!value.trim().is_empty(), "{name} must be nonempty");
+        value
+    };
+    let run = absolute_path("BRIDGE_TEST_RUN");
+    let run_home = absolute_path("BRIDGE_TEST_RUN_HOME");
+    assert!(
+        run_home.is_dir(),
+        "BRIDGE_TEST_RUN_HOME must be a directory"
+    );
+    let session = text("BRIDGE_TEST_RUN_SESSION");
+    let agent = text("BRIDGE_TEST_RUN_AGENT");
+    let uncertain_agent = text("BRIDGE_TEST_RUN_UNCERTAIN_AGENT");
+    assert_ne!(
+        agent, uncertain_agent,
+        "uncertain and expected agents must differ"
+    );
+    let harness_name = text("BRIDGE_TEST_RUN_HARNESS");
+    let (harness_kind, transport) = match harness_name.as_str() {
+        "claude-code" => (Harness::CLAUDE_CODE, "claude_uds"),
+        "codex" => (Harness::CODEX, "codex_queue"),
+        other => panic!("BRIDGE_TEST_RUN_HARNESS must be claude-code or codex, got {other}"),
+    };
+    let sequence: u64 = text("BRIDGE_TEST_RUN_SEQUENCE")
+        .parse()
+        .expect("BRIDGE_TEST_RUN_SEQUENCE must be decimal");
+    assert!(sequence > 0, "BRIDGE_TEST_RUN_SEQUENCE must be positive");
+
+    let dir = TempDir::new("rb");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let private = |name: &str| {
+        let path = dir.0.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        path
+    };
+    let synthetic_home = private("home");
+    let run_state = private("run-state");
+    let store = private("store");
+    let harness_key = harness_kind.as_str();
+    let pull_text = format!(
+        r#"version = 1
+deliver_generations = [12]
+budget_bytes = 16384
+[harness.{harness_key}]
+events = ["PostToolUse"]
+host_timeout_ms = {{ PostToolUse = 6500 }}
+[[producer]]
+name = "run-bind"
+order = 10
+events = ["PostToolUse"]
+roles = ["root"]
+tool_projection = "run_bind_v1"
+tools.{harness_key} = ["mcp__agent-run__start"]
+fields = ["session_id", "hook_event_name", "tool_name", "tool_use_id", "turn_id"]
+deadline_ms = 2500
+max_bytes = 16384
+argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--transport", "{transport}"]
+"#,
+        run = run.display(),
+        home = run_home.display(),
+    );
+    let (mut daemon, channel, daemon_log) = start_real_pull_daemon(&dir, harness_kind, &pull_text);
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    let hook_pull = write_pull_hook_wrapper(&dir.0, &synthetic_home, &run_state, &IDENTITY);
+    let mut harness = Harnessed::start(harness_kind, &store);
+    let bound = harness.hook(
+        &channel,
+        harness_kind,
+        hook("SessionStart", session.as_str()),
+    );
+    assert_eq!(bound["status"], 0, "{bound}");
+    assert_eq!(bound["stdout"], "", "{bound}");
+
+    let no_leaks = |label: &str, reply: &serde_json::Value| {
+        let stdout = reply["stdout"].as_str().unwrap_or_default();
+        let stderr = reply["stderr"].as_str().unwrap_or_default();
+        for value in [ORIGINAL_TASK, UNRELATED, uncertain_agent.as_str()] {
+            assert!(
+                !stdout.contains(value),
+                "{label} stdout leaked {value}: {reply}"
+            );
+            assert!(
+                !stderr.contains(value),
+                "{label} stderr leaked {value}: {reply}"
+            );
+        }
+    };
+
+    let uncertain_payload = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": session,
+        "turn_id": "turn-bind-uncertain",
+        "tool_use_id": "call-bind-uncertain",
+        "tool_name": "mcp__agent-run__start",
+        "tool_input": {
+            "task": ORIGINAL_TASK,
+            "agent_id": uncertain_agent,
+            "sequence": 1,
+            "unrelated": UNRELATED
+        },
+        "tool_response": {
+            "content": [{"type": "text", "text": UNRELATED}],
+            "isError": true
+        }
+    });
+    let uncertain = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        uncertain_payload,
+    );
+    assert_eq!(uncertain["status"], 0, "{uncertain}");
+    no_leaks("uncertain", &uncertain);
+    let uncertain_stdout = uncertain["stdout"].as_str().unwrap_or_default().trim_end();
+    assert!(
+        !uncertain_stdout.contains("is bound"),
+        "uncertain receipt must not confirm: {uncertain}"
+    );
+    if !uncertain_stdout.is_empty() {
+        let envelope: serde_json::Value =
+            serde_json::from_str(uncertain_stdout).expect("uncertain bind output envelope");
+        assert_eq!(envelope.as_object().unwrap().len(), 1, "{envelope}");
+        assert_eq!(
+            envelope["hookSpecificOutput"]["hookEventName"], "PostToolUse",
+            "{envelope}"
+        );
+        let text = envelope["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("value-free bind_error text");
+        assert!(!text.is_empty(), "{envelope}");
+        assert!(!text.contains("is bound"), "{text}");
+    }
+
+    let valid_payload = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": session,
+        "turn_id": "turn-bind-valid",
+        "tool_use_id": "call-bind-valid",
+        "tool_name": "mcp__agent-run__start",
+        "tool_input": {
+            "task": ORIGINAL_TASK,
+            "unrelated": UNRELATED
+        },
+        "tool_response": {
+            "content": [{"type": "text", "text": UNRELATED}],
+            "structuredContent": {"agent_id": agent, "sequence": sequence},
+            "isError": false
+        }
+    });
+    let valid = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        valid_payload,
+    );
+    assert_eq!(valid["status"], 0, "{valid}");
+    no_leaks("valid", &valid);
+    let valid_stdout = valid["stdout"].as_str().unwrap_or_default().trim_end();
+    assert!(
+        !valid_stdout.is_empty(),
+        "valid binding must be delivered via PostToolUse: {valid}"
+    );
+    assert!(!valid_stdout.contains('\n'), "one envelope: {valid_stdout}");
+    let envelope: serde_json::Value =
+        serde_json::from_str(valid_stdout).expect("PostToolUse binding envelope");
+    assert_eq!(envelope.as_object().unwrap().len(), 1, "{envelope}");
+    assert_eq!(
+        envelope["hookSpecificOutput"]["hookEventName"], "PostToolUse",
+        "{envelope}"
+    );
+    let context = envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("binding confirmation text");
+    assert!(!context.is_empty(), "{envelope}");
+    assert!(
+        context.contains("agent-run:") && context.contains("is bound"),
+        "valid binding must confirm: {context}"
+    );
+
+    let daemon_text = log();
+    for value in [ORIGINAL_TASK, UNRELATED, uncertain_agent.as_str()] {
+        assert!(
+            !daemon_text.contains(value),
+            "daemon log leaked {value}: {daemon_text}"
+        );
+    }
+    daemon.kill_and_wait();
+    harness.stop();
+    println!("BRIDGE_RUN_BIND_PASS");
+}
