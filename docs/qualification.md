@@ -218,3 +218,39 @@ fresh owned Bridge state, a new session and a daemon grant naming only it, write
 credentials, and confines its processes with a paired network-denial control where
 no network is intended. Keep the resulting logs and session identifiers private; publish
 only the build identity, the scope and the pass or fail result, as this page does.
+
+## Linux two-account system shadow lab
+
+Run this opt-in acceptance fixture in a fresh, disposable Linux VM with its
+network disconnected and no host directories mounted. The guest needs systemd
+as PID 1 on unified cgroup v2, normal procfs access between same-UID processes,
+systemd's `systemctl`, `systemd-run` and `systemd-detect-virt`, glibc's
+`getent`, util-linux's `setpriv`, Python 3.10+ at `/usr/bin/python3`, and
+`/bin/sh`. Copy the candidate's Linux `bridge-native-daemon`,
+`bridge-root-relay`, `bridge-hook`, and `bridge-fixture` into the guest.
+Their architecture, ELF interpreter and runtime libraries must match the guest.
+
+Start with these user names, UIDs, GIDs and paths unused. Leave
+`agent-bridge.service` and `/run/agent-bridge` absent. As root in the guest,
+create two locked synthetic users with private groups and no existing homes.
+Place the empty lab root on an executable, root-owned tmpfs such as an exec
+`/run`, with protected ancestors and no inherited default ACL.
+
+```sh
+groupadd -g 31001 bridge-lab-a
+groupadd -g 31002 bridge-lab-b
+useradd -M -u 31001 -g 31001 -d /run/bridge-shadow/a -s /usr/sbin/nologin bridge-lab-a
+useradd -M -u 31002 -g 31002 -d /run/bridge-shadow/b -s /usr/sbin/nologin bridge-lab-b
+install -d -o root -g root -m 0700 /run/bridge-shadow
+BRIDGE_SYSTEM_SHADOW_LAB=1 /usr/bin/python3 scripts/test-system-shadow.py /path/to/bin-dir
+```
+
+The [fixture](../scripts/test-system-shadow.py) starts and stops its own transient
+`agent-bridge.service`. Systemd supplies the real cgroup, invocation identity
+and protected status directory. The script permits traversal of the lab root
+while keeping each account's state private. It uses distinct account-local
+generations, rejects foreign channel access and generation offers, checks
+validated shadow replies and ordinary Push output, and requires the worker's
+explicit deliver-configuration refusal on the second startup. Logs stay in the
+lab root. Discard the VM after collecting the result. The harness is the
+repository's synthetic Claude stand-in.
