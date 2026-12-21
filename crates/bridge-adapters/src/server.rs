@@ -1384,7 +1384,9 @@ fn serve_hook(
 /// whose matching flush confirmation decides every frame's outcome and the
 /// pulled cookies. An abandoned plan reserves nothing. Frames past their
 /// deadline, or whose hook left before any reply byte was written, are
-/// recorded known unsent and stay queued.
+/// recorded known unsent and stay queued. So are the frames of a pulled reply
+/// that would start after its plan's safe reply time: that hook gets `ok`,
+/// and its pulled items are skipped without a cookie write.
 fn reply_hook(
     state: &ChannelState,
     peer: os::PeerIdentity,
@@ -1452,6 +1454,21 @@ fn reply_hook(
     if client_gone(reader) {
         let evidence = "hook left before the reply was written";
         defer_unsent(state, frames, evidence, current_unix_millis());
+        return;
+    }
+    // A slow reservation can push a pulled reply past its plan's safe reply
+    // time, where the host could end the hook before it prints and confirms.
+    // No reply byte has left yet, so the frames stay queued and the pulled
+    // items go unacknowledged.
+    if pulled.as_ref().is_some_and(pull::Pulled::reply_late) {
+        log_event(
+            "warn",
+            "pull_abandoned",
+            &[("event", admission.kind.as_str()), ("code", "reply_late")],
+        );
+        let evidence = "hook reply time ran out before the reply was written";
+        defer_unsent(state, frames, evidence, current_unix_millis());
+        let _ = write_response(writer, &ChannelResponse::Ok);
         return;
     }
     let mut context = pull_text.to_owned();
