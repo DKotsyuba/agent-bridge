@@ -300,8 +300,12 @@ group with stderr discarded. `argv[0]` must again pass the daemon's trust check
 (absolute, canonical, owned by the user or root, not group- or world-writable,
 neither setuid nor setgid) immediately before it starts. Each producer gets one
 request line and end of input and must write one reply line and exit
-successfully within its request deadline, capped by the plan deadline counted
-from the plan's receipt. A run whose reply is not complete and whose producer has
+successfully within its request deadline; the hook counts the plan deadline
+from the unreported start of its offer—the first attempt's start, or the end of
+a retried offer's reported `spent_ms`—cuts each request deadline to the whole
+milliseconds left, and with less than 100 ms left starts no producer and
+reports every producer timed out at once with zero elapsed. A run whose reply is
+not complete and whose producer has
 not exited by then, or whose output is oversized, is killed with its whole process
 group and reaped; only a reply valid for its own request from a successful exit is
 reported, every other run as a closed failure class. The hook then sends one `pull_complete` with one result per planned

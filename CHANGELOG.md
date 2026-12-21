@@ -27,9 +27,11 @@ source, and the crates are not published to crates.io.
   malformed values run the plain hook. Producers answer one bounded stdin/stdout
   request per event and must write one LF-terminated reply and exit 0 within
   their deadline (`serve_stdio` exits `124` when it passes). Bridge delivers
-  their items ahead of push frames in the same hook reply and commits reply
-  cookies only after the hook's verified `flushed` confirmation (immediate for
-  `empty`); configuring Pull neither installs nor activates hooks. `bridge-protocol`
+  their items ahead of push frames in the same hook reply and commits `ok`
+  reply cookies only after the hook's verified `flushed` confirmation; `empty`
+  reply cookies commit at assembly while binding, context and cookie version
+  are unchanged and remain if the later reply is unconfirmed; configuring Pull
+  neither installs nor activates hooks. `bridge-protocol`
   supplies the DTOs, strict codec and std-only helpers, re-exported by
   `bridge-sdk`. See the [Pull v1 contract](crates/bridge-protocol/docs/pull-v1.md)
   and [configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
@@ -39,14 +41,27 @@ source, and the crates are not published to crates.io.
   tools, daemon-added reserved tool selectors for the current tool only, and
   reserved selectors refused in configured `fields`. The hook projects only a
   nonblank `command`, or `pattern` with optional `path`, up to 4096 UTF-8 bytes
-  each and all-or-nothing; older hooks omit `tool_input`. The initial hook frame
-  still carries the parsed native payload for admission, while plans and
-  `pull_complete` extra fields carry no projected values. No live native-host
-  qualification has been run; checks are synthetic. See
+  each and all-or-nothing; older hooks omit `tool_input`. The initial hook
+  frame carries only registry selectors, while plans and `pull_complete` extra
+  fields carry no projected values and the daemon never stores or logs item
+  text. No live native-host qualification has been run; checks are synthetic.
+  See
   [opt-in search_v1 tool projection](docs/configuration.md#opt-in-search_v1-tool-projection).
 
 ### Fixed
 
+- Hook admission frames send only registry selectors: `hook_event_name`,
+  `session_id`, `agent_id`, `tool_use_id`, `tool_name`, `notification_type`,
+  `transcript_path` and `source` with their original JSON values (a malformed
+  known value still fails admission), plus `agent_transcript_path: true` for a
+  present non-null native value. Prompts, `cwd`, `turn_id`, `agent_type`,
+  `tool_input`, `tool_response` and the agent transcript path stay local; new
+  plain hooks, plain fallbacks, Pull offers and plain retries send this
+  reduced payload, while Pull retries also add `spent_ms`. Earlier hook clients
+  may still send the full native payload; the daemon parses only its bounded
+  `HookPayload` fields and never retains or logs other native values, and a
+  hook-token reply builds `updatedInput` from the hook's local `tool_input`
+  without sending it to the daemon.
 - Explicit-address producer v1 publications are now bounded by the grant's
   nonempty `native_scopes` prefix allowlist; omitted and empty lists keep the
   prior behavior. Audit grants that combine `direct_address = true` with
@@ -55,7 +70,7 @@ source, and the crates are not published to crates.io.
 - A hook retried after a typed busy refusal carries optional `spent_ms`
   (milliseconds on its monotonic clock since the first attempt) in its Pull
   offer, and the daemon deducts it from the event ceiling without changing first
-  offers, older hooks or legacy plain Push. A reserved push frame past its
+  offers, earlier hook clients or plain hooks. A reserved push frame past its
   handoff deadline, or left by a disconnecting hook before any reply byte, is
   deferred known_unsent through core's normal retry and expiry rules; expiry
   never permits redelivery. A Pull reply delayed past its safe reply time after
@@ -66,9 +81,10 @@ source, and the crates are not published to crates.io.
   charging `spent_ms` twice, while re-charging accept-to-plan time
   conservatively), cuts each producer child's budget to whole milliseconds
   left, and starts none below 100 ms. Reply writes count accepted bytes: zero
-  progress defers reserved push frames as known_unsent, while any partial or
-  ambiguous write stays unknown; in-memory cookie limits are LRU 1024 addresses,
-  64 oldest-evicted cookies per address, and 4096 remembered tool calls. See
+  progress defers reserved push frames as known_unsent and skips `ok` pull
+  cookies, while any partial or ambiguous write stays unknown; in-memory cookie
+  limits are LRU 1024 addresses, 64 oldest-evicted cookies per address, and
+  4096 remembered tool calls. See
   [Pull configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
 
 ## [0.10.3] - 2026-12-06
