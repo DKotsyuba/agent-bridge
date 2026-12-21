@@ -777,7 +777,7 @@ impl ChannelServer {
             timing,
             delivery,
             Limits::DEFAULT,
-            pull,
+            pull.map(|config| Arc::new(pull::PullState::new(config))),
         )
     }
 
@@ -801,6 +801,27 @@ impl ChannelServer {
             delivery,
             Limits::DEFAULT,
             None,
+        )
+    }
+
+    /// Starts the account channel with remote delivery and validated shadow state.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_system_shadow(
+        socket: &Path,
+        registry: Arc<Mutex<Registry>>,
+        custody: Arc<dyn Custody>,
+        timing: DispatchTiming,
+        delivery: Arc<dyn DeliverySink>,
+        pull: Arc<pull::PullState>,
+    ) -> std::io::Result<ChannelServer> {
+        Self::start_limited(
+            socket,
+            registry,
+            custody,
+            timing,
+            delivery,
+            Limits::DEFAULT,
+            Some(pull),
         )
     }
 
@@ -842,7 +863,7 @@ impl ChannelServer {
         timing: DispatchTiming,
         delivery: Arc<dyn DeliverySink>,
         limits: Limits,
-        pull: Option<pull::PullConfig>,
+        pull: Option<Arc<pull::PullState>>,
     ) -> std::io::Result<ChannelServer> {
         let directory = socket
             .parent()
@@ -876,7 +897,7 @@ impl ChannelServer {
             custody,
             delivery,
             timing,
-            pull: pull.map(|config| Arc::new(pull::PullState::new(config))),
+            pull,
             running: AtomicBool::new(true),
             active: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
@@ -1361,6 +1382,13 @@ fn serve_hook(
     }
     let now = current_unix_millis();
     let admitted = registry.admit_proven_hook(harness, &payload, now, evidence);
+    let pull_offer = ask.filter(|_| state.pull.is_some()).map(|ask| {
+        let epoch = admitted
+            .as_ref()
+            .ok()
+            .and_then(|admission| registry.inject_epoch(&admission.address));
+        (ask, epoch)
+    });
     drop(registry);
     let admission = match admitted {
         Ok(admission) => admission,
@@ -1395,14 +1423,17 @@ fn serve_hook(
         let _ = write_response(writer, &ChannelResponse::CallToken { token });
         return;
     }
-    let step = pull::serve(state, harness, &admission, &payload, ask, reader, writer);
+    let step = pull::serve(
+        state, harness, &admission, &payload, pull_offer, reader, writer,
+    );
     reply_hook(state, peer, harness, &admission, step, reader, writer);
 }
 
 /// Replies to an admitted hook after its pull step: pulled items, then the
 /// push frames drained at a context point with inject granted, in one reply
 /// whose matching flush confirmation decides every frame's outcome and the
-/// pulled cookies. An abandoned plan reserves nothing. Frames past their
+/// pulled cookies. An abandoned deliver plan reserves nothing. Shadow can drain
+/// ordinary Push while the peer and host window still allow it. Frames past their
 /// deadline, or whose hook left before any reply byte was written, are
 /// recorded known unsent and stay queued. So are the frames of a pulled reply
 /// that would start after its plan's safe reply time: that hook gets `ok`,
@@ -1419,9 +1450,19 @@ fn reply_hook(
     reader: &mut BufReader<UnixStream>,
     writer: &mut impl Write,
 ) {
-    let pulled = match step {
-        pull::Step::Plain => None,
-        pull::Step::Pulled(pulled) => Some(pulled),
+    let (pulled, shadow) = match step {
+        pull::Step::Plain => (None, None),
+        pull::Step::Pulled(pulled) => (Some(pulled), None),
+        pull::Step::Shadow(window) => {
+            if client_gone(reader) {
+                return;
+            }
+            if !window.can_drain() {
+                let _ = write_response(writer, &ChannelResponse::Ok);
+                return;
+            }
+            (None, Some(window))
+        }
         pull::Step::Abandoned => {
             // No pull answer in time, or the hook left: nothing is printed and
             // no push frame is reserved, so queued frames wait for the next
@@ -1506,7 +1547,9 @@ fn reply_hook(
     // time, where the host could end the hook before it prints and confirms.
     // No reply byte has left yet, so the frames stay queued and the pulled
     // items go unacknowledged.
-    if pulled.as_ref().is_some_and(pull::Pulled::reply_late) {
+    if pulled.as_ref().is_some_and(pull::Pulled::reply_late)
+        || shadow.is_some_and(pull::ShadowWindow::reply_late)
+    {
         log_event(
             "warn",
             "pull_abandoned",

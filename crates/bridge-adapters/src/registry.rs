@@ -4243,13 +4243,28 @@ impl Registry {
     }
 
     /// The binding epoch of `address` while its binding grants inject and is
-    /// not retired: the fence under which opt-in pull items may reach the hooks
-    /// of this address's own actors (see [`crate::server::pull`]).
+    /// observable: the fence under which this address's own actors may pull.
+    /// Capture it with successful hook admission and recheck before planning.
     pub(crate) fn inject_epoch(&self, address: &NativeAddress) -> Option<u64> {
         self.bindings
             .get(&address.to_canonical_string())
-            .filter(|binding| binding.capabilities.inject && !binding.retired)
+            .filter(|binding| {
+                binding.capabilities.inject
+                    && !binding.retired
+                    && !binding.pending
+                    && matches!(binding.lifecycle, Lifecycle::Active | Lifecycle::Inactive)
+            })
             .map(|binding| binding.epoch)
+    }
+
+    /// Returns only the inject epoch captured during this hook's admission,
+    /// while that exact binding still qualifies.
+    pub(crate) fn current_inject_epoch(
+        &self,
+        address: &NativeAddress,
+        admitted_epoch: Option<u64>,
+    ) -> Option<u64> {
+        admitted_epoch.filter(|epoch| self.inject_epoch(address) == Some(*epoch))
     }
 
     /// Stores one call record, evicting the oldest beyond the bound.
@@ -6472,6 +6487,64 @@ mod tests {
             pending: false,
             role: None,
         }
+    }
+
+    /// An admitted Pull fence rejects a newer epoch and same-epoch holds.
+    #[test]
+    fn pull_fence_refuses_waiting_and_revoked_routes() {
+        let mut registry = claude_registry();
+        let address = NativeAddress::new("h", Harness::CLAUDE_CODE, "ns", "pull").unwrap();
+        let mut binding = Binding {
+            managed_incarnation: None,
+            address: address.clone(),
+            harness: (42, 7),
+            epoch: 5,
+            capabilities: Capabilities {
+                inject: true,
+                message: false,
+            },
+            qualified: Capabilities {
+                inject: true,
+                message: false,
+            },
+            version: POLICY_LABEL.into(),
+            lifecycle: Lifecycle::Active,
+            transcript: None,
+            store: PathBuf::new(),
+            executable: PathBuf::new(),
+            birth: None,
+            discovered: None,
+            retired: false,
+            desktop_idle_message: false,
+            desktop_idle_transcript: None,
+            wake: None,
+            pending: false,
+            role: None,
+        };
+        let key = address.to_canonical_string();
+        registry.bindings.insert(key.clone(), binding.clone());
+        let admitted = registry.inject_epoch(&address);
+        assert_eq!(admitted, Some(5));
+        assert_eq!(registry.current_inject_epoch(&address, admitted), admitted);
+        assert_eq!(registry.current_inject_epoch(&address, None), None);
+        for lifecycle in [Lifecycle::AwaitingInput, Lifecycle::Unknown] {
+            binding.lifecycle = lifecycle;
+            registry.bindings.insert(key.clone(), binding.clone());
+            assert_eq!(registry.current_inject_epoch(&address, admitted), None);
+        }
+        binding.lifecycle = Lifecycle::Inactive;
+        binding.capabilities.inject = false;
+        registry.bindings.insert(key.clone(), binding.clone());
+        assert_eq!(registry.current_inject_epoch(&address, admitted), None);
+        binding.capabilities.inject = true;
+        binding.retired = true;
+        registry.bindings.insert(key.clone(), binding.clone());
+        assert_eq!(registry.current_inject_epoch(&address, admitted), None);
+        binding.retired = false;
+        binding.epoch += 1;
+        registry.bindings.insert(key, binding);
+        assert_eq!(registry.inject_epoch(&address), Some(6));
+        assert_eq!(registry.current_inject_epoch(&address, admitted), None);
     }
 
     /// Observation reads preserve the whole registry and journal, and a final

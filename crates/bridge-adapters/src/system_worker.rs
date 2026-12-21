@@ -26,6 +26,7 @@ use crate::codex::{CodexQueueCarrier, DEFAULT_HELPER_TIMEOUT};
 use crate::native_config::NativeConfig;
 use crate::owner_only::OwnerOnlyCarrier;
 use crate::registry::{Registry, refresh_executables, stop_executable_refresh};
+use crate::server::pull::{PullConfig, PullState};
 use crate::server::{
     ChannelServer, Custody, DeliveryRef, DeliverySink, HookSelection, private_directory,
 };
@@ -45,6 +46,13 @@ const READY: u8 = 2;
 const ACTIVE: u8 = 3;
 /// No further operations may start.
 const STOPPING: u8 = 4;
+/// Full worker RPC window, including the coordinator's 2.4 s drain window.
+const HOOK_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Only a live coordinator link and activated custody admit new shadow plans.
+fn shadow_active(phase: &AtomicU8, link: &Link) -> bool {
+    phase.load(Ordering::SeqCst) == ACTIVE && !link.is_closed()
+}
 
 /// Maps only known static attestation failures to safe, coarse diagnostics.
 fn attestation_hold_reason(reason: &str) -> &'static str {
@@ -260,7 +268,7 @@ impl DeliverySink for RemoteDelivery {
                 binding: facts(attestation, self.recipient_note.as_ref()),
                 tool_boundary,
             },
-            Duration::from_secs(3),
+            HOOK_DRAIN_TIMEOUT,
         ) {
             Ok(Response::HookFrames { source_uid, frames })
                 if frames.iter().all(|frame| {
@@ -408,7 +416,9 @@ struct Worker {
     /// Serializes creation and destruction of native endpoints.
     lifecycle: Mutex<Lifecycle>,
     /// Current admission and startup phase.
-    phase: AtomicU8,
+    phase: Arc<AtomicU8>,
+    /// Account-local shadow planning state, when configured.
+    pull: Option<Arc<PullState>>,
     /// Whether the parent completed preparation.
     prepared: AtomicBool,
     /// Bounded number of request handlers currently running.
@@ -440,13 +450,24 @@ impl Worker {
             .map_err(|_| "registry unavailable")?
             .set_epoch_floor(epoch)
             .map_err(|_| "epoch floor refused")?;
-        let channel = ChannelServer::start_with_delivery(
-            &self.channel_path,
-            Arc::clone(&self.registry),
-            Arc::clone(&self.running) as Arc<dyn Custody>,
-            DispatchTiming::default(),
-            Arc::clone(&self.delivery),
-        )
+        let custody = Arc::clone(&self.running) as Arc<dyn Custody>;
+        let channel = match &self.pull {
+            None => ChannelServer::start_with_delivery(
+                &self.channel_path,
+                Arc::clone(&self.registry),
+                custody,
+                DispatchTiming::default(),
+                Arc::clone(&self.delivery),
+            ),
+            Some(pull) => ChannelServer::start_system_shadow(
+                &self.channel_path,
+                Arc::clone(&self.registry),
+                custody,
+                DispatchTiming::default(),
+                Arc::clone(&self.delivery),
+                Arc::clone(pull),
+            ),
+        }
         .map_err(|_| "native channel unavailable")?;
         if self.link.is_closed() || self.phase.load(Ordering::SeqCst) == STOPPING {
             return Err("IPC link closed");
@@ -614,8 +635,8 @@ impl Worker {
                     return Response::Failed {};
                 };
                 if matches!(self.phase.load(Ordering::SeqCst), READY | ACTIVE) {
-                    self.running.fence_ingress();
                     self.phase.store(READY, Ordering::SeqCst);
+                    self.running.fence_ingress();
                     Response::Ok {}
                 } else {
                     Response::Failed {}
@@ -965,10 +986,15 @@ pub(crate) fn run(
     if !config.producer_ingress.is_empty() {
         return Err("producer ingress is not supported by the system service".into());
     }
-    // Pull is a standalone-daemon opt-in; system-mode support is separate work.
-    if config.pull.is_some() {
-        return Err("pull is not supported by the system service".into());
-    }
+    let pull_config = config
+        .pull
+        .as_ref()
+        .map(|settings| {
+            let config = PullConfig::load(&settings.config, uid)?;
+            config.require_shadow_only()?;
+            Ok::<_, &'static str>(config)
+        })
+        .transpose()?;
     let recipient_note = config.core.recipient_note.clone();
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("worker home unavailable")?);
     if let Some(path) = new_database {
@@ -1034,6 +1060,17 @@ pub(crate) fn run(
         link: link.clone(),
         recipient_note: recipient_note.clone(),
     });
+    let phase = Arc::new(AtomicU8::new(PREPARED));
+    let pull = pull_config
+        .map(|config| {
+            let phase = Arc::clone(&phase);
+            let link = link.clone();
+            PullState::system_shadow(config, HOOK_DRAIN_TIMEOUT, move || {
+                shadow_active(&phase, &link)
+            })
+            .map(Arc::new)
+        })
+        .transpose()?;
     let claude = ClaudeLaterCarrier::new_with_delivery(
         Arc::clone(&registry),
         Arc::clone(&delivery),
@@ -1077,7 +1114,8 @@ pub(crate) fn run(
             channel: None,
             relay: None,
         }),
-        phase: AtomicU8::new(PREPARED),
+        phase,
+        pull,
         prepared: AtomicBool::new(false),
         active_handlers: AtomicUsize::new(0),
         native_job: Mutex::new(()),
@@ -1447,6 +1485,22 @@ mod tests {
         let _ = fs::remove_file(socket);
         let _ = fs::remove_file(other_socket);
         assert!(matches!(result, Err("relay identity mismatch")));
+    }
+
+    /// Plans may start only in ACTIVE while the coordinator link is live.
+    #[test]
+    fn shadow_admission_tracks_worker_phase_and_link() {
+        let (local, _peer) = UnixStream::pair().unwrap();
+        let (tx, _rx) = mpsc::sync_channel(2);
+        let link = Link::new(local, 1, 0, tx).unwrap();
+        let phase = AtomicU8::new(PREPARED);
+        for value in [PREPARED, STARTING, READY, ACTIVE, READY, STOPPING] {
+            phase.store(value, Ordering::SeqCst);
+            assert_eq!(shadow_active(&phase, &link), value == ACTIVE);
+        }
+        phase.store(ACTIVE, Ordering::SeqCst);
+        link.close();
+        assert!(!shadow_active(&phase, &link));
     }
 
     /// A corrupted or unbounded manifest cannot reach a hook or message carrier.

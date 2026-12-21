@@ -2,9 +2,9 @@
 //! checks what the hook reports back and assembles the delivered items ahead of
 //! the push frames in that hook's single reply.
 //!
-//! Pull is off unless the standalone daemon configuration names a trusted pull
-//! configuration ([`PullConfig::load`]) and the hook offers pull with a
-//! configured generation. Every other hook is served exactly as without pull.
+//! Pull requires a trusted configuration ([`PullConfig::load`]) and a hook
+//! offer with a configured generation. A system account worker accepts only
+//! shadow generations and plans only while active with a live coordinator link.
 //!
 //! Exchange on the hook's own channel connection, one JSON line each:
 //!
@@ -22,10 +22,9 @@
 //! so a plan gets only what admission left of its event's ceiling. A hook that
 //! retries after a typed busy refusal reports the time its refused attempts
 //! took (`spent_ms`, retries only), and that is not planned again. A completion
-//! that is late (even within the grace period the daemon still reads it), or
-//! whose hook has already left, gets `ok`: no item is delivered, no cookie is
-//! written and no push frame is reserved, so queued push waits for a later hook
-//! instead of becoming an unconfirmed hand-off.
+//! that is late or abandoned delivers no item and writes no cookie. A deliver
+//! plan then leaves Push queued. Shadow preserves the ordinary Push drain if
+//! the peer is still present and there is time for the complete drain and reply.
 //!
 //! The daemon never starts a producer: the hook runs the plan's argv as its own
 //! user, and that argv comes only from the trusted configuration. The daemon
@@ -102,6 +101,9 @@ const MAX_BUDGET_BYTES: u32 = 24 * 1024;
 /// Host hook time kept back beyond an event's ceiling: the hook's start before
 /// accept, the report margin, assembly, printing and confirmation.
 const HOST_MARGIN_MS: u32 = 1500;
+
+/// Time outside the shadow reply window for hook startup and final output.
+const SHADOW_REPLY_MARGIN_MS: u32 = 250;
 
 /// Shortest plan deadline worth starting; a hook with less of its plan's time
 /// left starts no producer.
@@ -634,7 +636,7 @@ impl Producer {
     }
 }
 
-/// Validated opt-in pull configuration of the standalone daemon.
+/// Validated opt-in Pull configuration for a native channel.
 #[derive(Debug, Clone)]
 pub struct PullConfig {
     /// Offer generations that receive deliver plans.
@@ -643,7 +645,7 @@ pub struct PullConfig {
     shadow: BTreeSet<u64>,
     /// Total item text of one event.
     budget: u32,
-    /// Pull events and their plan deadline ceilings by harness.
+    /// Pull events and their host time minus the host margin, by harness.
     events: BTreeMap<String, Vec<(HookKind, u32)>>,
     /// Enabled producers in delivery order.
     producers: Vec<Producer>,
@@ -668,6 +670,16 @@ impl PullConfig {
             return Err("pull configuration is too large");
         }
         Self::parse(&text, uid)
+    }
+
+    /// Refuses configurations that could deliver Pull items on a system account.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_shadow_only(&self) -> Result<(), &'static str> {
+        if self.deliver.is_empty() {
+            Ok(())
+        } else {
+            Err("system pull requires shadow-only generations")
+        }
     }
 
     /// Parses and validates pull configuration text for a daemon running as
@@ -716,7 +728,7 @@ impl PullConfig {
                     .checked_sub(HOST_MARGIN_MS)
                     .filter(|ceiling| *ceiling >= MIN_PLAN_MS && host <= MAX_HOST_TIMEOUT_MS)
                     .ok_or("pull host_timeout_ms must be 1600..=600000")?;
-                kinds.push((kind, ceiling.min(MAX_PULL_DEADLINE_MS)));
+                kinds.push((kind, ceiling));
             }
             events.insert(harness.clone(), kinds);
         }
@@ -1121,8 +1133,20 @@ pub(crate) struct Commit {
 pub(crate) struct PullState {
     /// The validated configuration.
     config: PullConfig,
-    /// Bookkeeping behind one short lock, never held across I/O.
+    /// Deliver bookkeeping behind one short lock, never held across I/O.
     memory: Mutex<Memory>,
+    /// Independent planning and context history for observational requests.
+    shadow: Mutex<Memory>,
+    /// System worker admission gate and full RPC window, when coordinator-routed.
+    system: Option<SystemShadow>,
+}
+
+/// Live system-worker admission and the full time required to start a drain RPC.
+struct SystemShadow {
+    /// True only when the worker and its coordinator link admit new plans.
+    active: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The fixed worker RPC timeout, including coordinator processing.
+    drain_budget: Duration,
 }
 
 impl PullState {
@@ -1131,7 +1155,74 @@ impl PullState {
         PullState {
             config,
             memory: Mutex::new(Memory::default()),
+            shadow: Mutex::new(Memory::default()),
+            system: None,
         }
+    }
+
+    /// Creates system state only for a shadow-only configuration.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn system_shadow(
+        config: PullConfig,
+        drain_budget: Duration,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, &'static str> {
+        config.require_shadow_only()?;
+        let mut state = Self::new(config);
+        state.system = Some(SystemShadow {
+            active: Box::new(active),
+            drain_budget,
+        });
+        Ok(state)
+    }
+
+    /// The memory for one mode, isolated from the other mode's slots and cookies.
+    fn mode_memory(&self, mode: PullMode) -> MutexGuard<'_, Memory> {
+        match mode {
+            PullMode::Deliver => self.memory(),
+            PullMode::Shadow => self.shadow.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// The host time less its margin, before the protocol or RPC caps.
+    fn event_ceiling(&self, harness: Harness, kind: HookKind) -> Option<u32> {
+        self.config
+            .events
+            .get(harness.as_str())?
+            .iter()
+            .find_map(|(event, ceiling)| (*event == kind).then_some(*ceiling))
+    }
+
+    /// Whether this channel can start another plan.
+    fn active(&self) -> bool {
+        self.system.as_ref().is_none_or(|system| (system.active)())
+    }
+
+    /// The native host deadline for a shadow generation, accounting for time
+    /// spent on this connection and earlier busy retries. Reserve a margin for
+    /// writing the response and for time before the initial connection.
+    fn shadow_window(
+        &self,
+        harness: Harness,
+        kind: HookKind,
+        ask: PullAsk,
+    ) -> Option<ShadowWindow> {
+        if !self.config.shadow.contains(&ask.offer.generation) {
+            return None;
+        }
+        let ceiling = self.event_ceiling(harness, kind)?;
+        let extra = u64::from(HOST_MARGIN_MS - SHADOW_REPLY_MARGIN_MS);
+        let reply_by = ask.accepted
+            + Duration::from_millis(u64::from(ceiling) + extra)
+                .saturating_sub(Duration::from_millis(ask.offer.spent_ms.unwrap_or(0)));
+        let drain_budget = self
+            .system
+            .as_ref()
+            .map_or(Duration::ZERO, |system| system.drain_budget);
+        Some(ShadowWindow {
+            reply_by,
+            drain_budget,
+        })
     }
 
     /// The memory; a poisoned lock still guards consistent bounded data.
@@ -1143,11 +1234,12 @@ impl PullState {
     /// earlier cookie of its address reports the same context again.
     pub(crate) fn observe(&self, admission: &HookAdmission) {
         if admission.kind == HookKind::SessionStart && admission.role == ActorRole::Root {
-            let mut memory = self.memory();
-            let generation = memory.tick();
-            memory
-                .address(&admission.address.to_canonical_string())
-                .generation = generation;
+            let address = admission.address.to_canonical_string();
+            for mode in [PullMode::Deliver, PullMode::Shadow] {
+                let mut memory = self.mode_memory(mode);
+                let generation = memory.tick();
+                memory.address(&address).generation = generation;
+            }
         }
     }
 
@@ -1183,14 +1275,19 @@ impl PullState {
             log_event("warn", "pull_skipped", &[("code", "generation_mismatch")]);
             return None;
         };
+        if !self.active() {
+            return None;
+        }
         let harness_name = harness.as_str();
-        let ceiling = self
-            .config
-            .events
-            .get(harness_name)?
-            .iter()
-            .find(|(kind, _)| *kind == admission.kind)?
-            .1;
+        let ceiling = self.event_ceiling(harness, admission.kind)?;
+        let drain_ms = if mode == PullMode::Shadow && admission.drain.is_some() {
+            self.system.as_ref().map_or(0, |system| {
+                u32::try_from(system.drain_budget.as_millis()).unwrap_or(u32::MAX)
+            })
+        } else {
+            0
+        };
+        let ceiling = ceiling.saturating_sub(drain_ms).min(MAX_PULL_DEADLINE_MS);
         let root = admission.role == ActorRole::Root;
         let selected: Vec<&Producer> = self
             .config
@@ -1238,10 +1335,13 @@ impl PullState {
         let event_key = format!("ev-{}", hex(&crate::os::random_bytes().ok()?[..8]));
         let address = admission.address.to_canonical_string();
         let event = admission.kind.as_str();
-        let slot = self.take_slot((address.clone(), admission.native_id.clone(), event, call))?;
+        let slot = self.take_slot(
+            mode,
+            (address.clone(), admission.native_id.clone(), event, call),
+        )?;
         let mut pulls = Vec::new();
         let mut versions = Vec::new();
-        let mut memory = self.memory();
+        let mut memory = self.mode_memory(mode);
         let entry = memory.address(&address);
         let generation = entry.generation;
         for producer in selected {
@@ -1305,8 +1405,8 @@ impl PullState {
     /// Takes a plan slot for one actor event, or refuses (logged, value-free):
     /// at capacity, while the same actor event already waits for its hook, or
     /// for a tool call planned before.
-    fn take_slot(&self, key: ActorEvent) -> Option<Slot<'_>> {
-        let mut memory = self.memory();
+    fn take_slot(&self, mode: PullMode, key: ActorEvent) -> Option<Slot<'_>> {
+        let mut memory = self.mode_memory(mode);
         let refusal = if memory.active >= MAX_ACTIVE_PLANS {
             Some("pull_capacity")
         } else if memory.busy.contains(&key) || memory.seen.contains(&key) {
@@ -1326,6 +1426,7 @@ impl PullState {
         memory.active += 1;
         Some(Slot {
             state: self,
+            mode,
             key: Some(key),
         })
     }
@@ -1361,6 +1462,8 @@ impl PullState {
 struct Slot<'a> {
     /// The owning state.
     state: &'a PullState,
+    /// The bookkeeping mode for this event.
+    mode: PullMode,
     /// The guarded actor event.
     key: Option<ActorEvent>,
 }
@@ -1368,7 +1471,7 @@ struct Slot<'a> {
 impl Drop for Slot<'_> {
     /// Releases the slot however the exchange ended.
     fn drop(&mut self) {
-        let mut memory = self.state.memory();
+        let mut memory = self.state.mode_memory(self.mode);
         memory.active = memory.active.saturating_sub(1);
         if let Some(key) = self.key.take() {
             memory.busy.remove(&key);
@@ -1485,6 +1588,22 @@ impl Planned<'_> {
             return self.abandon("budget_spent");
         }
         Some(self.assemble(results, epoch))
+    }
+
+    /// Runs the exchange and selects the reply path. Shadow keeps its original
+    /// host window even if the producer completion could not be accepted.
+    fn exchange_step(
+        self,
+        reader: &mut BufReader<UnixStream>,
+        writer: &mut UnixStream,
+        current_epoch: impl FnOnce() -> Option<u64>,
+        shadow: Option<ShadowWindow>,
+    ) -> Step {
+        let result = self.exchange(reader, writer, current_epoch);
+        match shadow {
+            Some(window) => Step::Shadow(window),
+            None => result.map_or(Step::Abandoned, Step::Pulled),
+        }
     }
 
     /// Logs, value-free, why the plan delivers nothing; dropping the plan then
@@ -1648,6 +1767,27 @@ impl Pulled {
     }
 }
 
+/// Time left to perform ordinary Push after observing a shadow offer.
+#[derive(Clone, Copy)]
+pub(super) struct ShadowWindow {
+    /// Latest safe start of the reply on the native hook connection.
+    reply_by: Instant,
+    /// Full time needed for the drain, including its unchanged RPC timeout.
+    drain_budget: Duration,
+}
+
+impl ShadowWindow {
+    /// Whether Push can still start while preserving its full drain budget.
+    pub(super) fn can_drain(self) -> bool {
+        Instant::now() + self.drain_budget < self.reply_by
+    }
+
+    /// Whether a reserved reply would now outlive the native hook's safe window.
+    pub(super) fn reply_late(self) -> bool {
+        Instant::now() >= self.reply_by
+    }
+}
+
 /// What the pull part of one hook decided.
 pub(super) enum Step {
     /// No plan: serve the hook exactly as without pull.
@@ -1655,6 +1795,8 @@ pub(super) enum Step {
     /// The plan completed; deliver its items ahead of push if the reply still
     /// starts by the plan's safe reply time.
     Pulled(Pulled),
+    /// Shadow never contributes reply items or cookies. Push may still drain.
+    Shadow(ShadowWindow),
     /// The hook did not complete its plan in time, or left: reply `ok`, reserve
     /// no push frame and write no cookie.
     Abandoned,
@@ -1669,7 +1811,7 @@ pub(super) fn serve(
     harness: Harness,
     admission: &HookAdmission,
     payload: &HookPayload,
-    ask: Option<PullAsk>,
+    offer: Option<(PullAsk, Option<u64>)>,
     reader: &mut BufReader<UnixStream>,
     writer: &mut UnixStream,
 ) -> Step {
@@ -1677,20 +1819,35 @@ pub(super) fn serve(
         return Step::Plain;
     };
     pull.observe(admission);
-    let Some(ask) = ask else {
+    let Some((ask, admitted_epoch)) = offer else {
         return Step::Plain;
     };
-    let epoch = lock_registry(&state.registry).inject_epoch(&admission.address);
-    let Some(planned) = epoch.and_then(|epoch| pull.plan(harness, admission, payload, ask, epoch))
+    let shadow = pull.shadow_window(harness, admission.kind, ask);
+    let fallback = || shadow.map_or(Step::Plain, Step::Shadow);
+    let registry = lock_registry(&state.registry);
+    let Some(planned) = registry
+        .current_inject_epoch(&admission.address, admitted_epoch)
+        .and_then(|epoch| pull.plan(harness, admission, payload, ask, epoch))
     else {
-        return Step::Plain;
+        return fallback();
     };
-    match planned.exchange(reader, writer, || {
-        lock_registry(&state.registry).inject_epoch(&admission.address)
-    }) {
-        Some(pulled) => Step::Pulled(pulled),
-        None => Step::Abandoned,
+    drop(registry);
+    if client_gone(reader) {
+        return shadow.map_or(Step::Abandoned, Step::Shadow);
     }
+    if lock_registry(&state.registry)
+        .current_inject_epoch(&admission.address, admitted_epoch)
+        .is_none()
+        || !pull.active()
+    {
+        return fallback();
+    }
+    planned.exchange_step(
+        reader,
+        writer,
+        || lock_registry(&state.registry).current_inject_epoch(&admission.address, admitted_epoch),
+        shadow,
+    )
 }
 
 /// Commits the cookies of a reply whose matching `flushed` was verified.
@@ -3003,6 +3160,8 @@ argv.claude-code = ["{exe}", "memory"]
         drains: AtomicUsize,
         /// `record_outcome` calls.
         outcomes: AtomicUsize,
+        /// Drains that reserved reply space for Pull items.
+        reserving: AtomicUsize,
     }
 
     impl DeliverySink for Sink {
@@ -3032,6 +3191,7 @@ argv.claude-code = ["{exe}", "memory"]
             _: bool,
             _: usize,
         ) -> Result<HookSelection, String> {
+            self.reserving.fetch_add(1, Ordering::SeqCst);
             self.drains.fetch_add(1, Ordering::SeqCst);
             Ok(HookSelection::Idle)
         }
@@ -3152,6 +3312,189 @@ argv.claude-code = ["{exe}", "memory"]
         );
         drop((reader, daemon_out));
         hook.join().unwrap()
+    }
+
+    /// Shadow completion status cannot suppress a permitted ordinary drain or
+    /// start one when the peer has left or the full RPC no longer fits.
+    #[test]
+    fn shadow_completion_preserves_the_push_window() {
+        let sink = Arc::new(Sink::default());
+        let channel = channel(Arc::clone(&sink));
+        let state = channel.pull.as_deref().unwrap();
+        let root = draining();
+        let harness = Harness::CLAUDE_CODE;
+        for (case, expected_drains) in [
+            ("valid", 1),
+            ("late", 2),
+            ("malformed", 3),
+            ("departed", 3),
+            ("spent", 3),
+        ] {
+            let ask = PullAsk {
+                offer: PullOffer {
+                    generation: 11,
+                    ..OFFER
+                },
+                ..deliver()
+            };
+            let mut planned = state
+                .plan(harness, &root, &payload(root.kind, None), ask, 3)
+                .unwrap();
+            let mut window = state.shadow_window(harness, root.kind, ask).unwrap();
+            window.drain_budget = Duration::from_secs(3);
+            if case == "late" {
+                planned.budget_end = Instant::now()
+                    .checked_sub(Duration::from_millis(REPORT_MARGIN_MS + 1))
+                    .unwrap();
+            }
+            if case == "spent" {
+                window.reply_by = Instant::now() + window.drain_budget;
+            }
+            let (daemon_in, mut hook_out) = UnixStream::pair().unwrap();
+            let (mut daemon_out, hook_in) = UnixStream::pair().unwrap();
+            if case == "malformed" {
+                hook_out.write_all(b"{\n").unwrap();
+            } else {
+                let producer = &planned.plan().pulls[0];
+                complete(
+                    &mut hook_out,
+                    planned.plan(),
+                    vec![reply(
+                        producer,
+                        PullStatus::Ok,
+                        &["shadow item"],
+                        cookie("shadow cookie"),
+                    )],
+                );
+            }
+            let peer_socket = (case != "departed").then_some(hook_out);
+            let mut reader = BufReader::new(daemon_in);
+            let step =
+                planned.exchange_step(&mut reader, &mut daemon_out, || Some(3), Some(window));
+            reply_hook(
+                &channel,
+                crate::os::PeerIdentity {
+                    pid: std::process::id(),
+                    uid: 0,
+                },
+                harness,
+                &root,
+                step,
+                &mut reader,
+                &mut daemon_out,
+            );
+            drop(daemon_out);
+            let mut lines = String::new();
+            BufReader::new(hook_in).read_to_string(&mut lines).unwrap();
+            let replies = lines
+                .lines()
+                .map(|line| decode_hook_reply(line).unwrap())
+                .collect::<Vec<_>>();
+            if case == "departed" {
+                assert!(matches!(replies.as_slice(), [HookReply::Plan(_)]));
+            } else {
+                assert!(matches!(
+                    replies.as_slice(),
+                    [HookReply::Plan(_), HookReply::Channel(ChannelResponse::Ok)]
+                ));
+            }
+            drop(peer_socket);
+            assert_eq!(
+                sink.drains.load(Ordering::SeqCst),
+                expected_drains,
+                "{case}"
+            );
+            assert_eq!(sink.outcomes.load(Ordering::SeqCst), 0);
+            assert_eq!(sink.reserving.load(Ordering::SeqCst), 0);
+            let shadow = state.mode_memory(PullMode::Shadow);
+            assert_eq!(shadow.active, 0);
+            assert!(
+                shadow
+                    .addresses
+                    .values()
+                    .all(|address| address.cookies.is_empty())
+            );
+            assert!(state.memory().addresses.is_empty());
+        }
+    }
+
+    /// Either mode can plan the same tool call once, independently.
+    #[test]
+    fn shadow_and_deliver_deduplicate_independently() {
+        let state = PullState::new(config());
+        let admission = admission(HookKind::PreToolUse, "s1");
+        let payload = payload(admission.kind, Some("Grep"));
+        let plan = |generation| {
+            state.plan(
+                Harness::CLAUDE_CODE,
+                &admission,
+                &payload,
+                PullAsk {
+                    offer: PullOffer {
+                        generation,
+                        ..OFFER
+                    },
+                    ..deliver()
+                },
+                3,
+            )
+        };
+        let shadow = plan(11).unwrap();
+        let deliver = plan(12).unwrap();
+        drop((shadow, deliver));
+        assert!(plan(11).is_none());
+        assert!(plan(12).is_none());
+    }
+
+    /// System shadow preserves the entire drain RPC across busy retries, and
+    /// rejects deliver-enabled configuration and inactive planning.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_shadow_preserves_rpc_budget_after_busy_retry() {
+        let rpc = Duration::from_secs(3);
+        assert!(PullState::system_shadow(config(), rpc, || true).is_err());
+        let mut config = config();
+        config.deliver.clear();
+        let root = draining();
+        let payload = payload(root.kind, None);
+        let harness = Harness::CLAUDE_CODE;
+        let ask = PullAsk {
+            offer: PullOffer {
+                generation: 11,
+                spent_ms: Some(2000),
+                ..OFFER
+            },
+            ..deliver()
+        };
+        let inactive = PullState::system_shadow(config.clone(), rpc, || false).unwrap();
+        assert!(inactive.plan(harness, &root, &payload, ask, 3).is_none());
+        let state = PullState::system_shadow(config, rpc, || true).unwrap();
+        let planned = state.plan(harness, &root, &payload, ask, 3).unwrap();
+        assert_eq!(
+            planned.budget_end,
+            ask.accepted + Duration::from_millis(1500)
+        );
+        assert!(planned.plan().deadline_ms <= 1500);
+        assert_eq!(
+            state
+                .shadow_window(harness, root.kind, ask)
+                .unwrap()
+                .reply_by,
+            ask.accepted + Duration::from_millis(5750)
+        );
+        let mut nearly_spent = ask;
+        nearly_spent.offer.spent_ms = Some(5000);
+        assert!(
+            state
+                .plan(harness, &root, &payload, nearly_spent, 3)
+                .is_none()
+        );
+        assert!(
+            !state
+                .shadow_window(harness, root.kind, nearly_spent)
+                .unwrap()
+                .can_drain()
+        );
     }
 
     /// A client that leaves right after `pull_complete`, and a completion that
