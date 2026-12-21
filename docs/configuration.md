@@ -629,7 +629,7 @@ argv.claude-code = ["/usr/local/bin/example-producer", "pull"]
 | `version` | Exactly 1. Unknown keys are refused in every table. |
 | `deliver_generations`, `shadow_generations` | Distinct, disjoint sets of at most 16 hook-set generations. Deliver plans deliver items; shadow plans only validate and log replies, deliver nothing and store nothing. |
 | `budget_bytes` | Total item text of one event, 1–24576 (default 24576). Push frames keep the rest of the bounded hook reply. |
-| `[harness.<name>]` | `claude-code` or `codex`; OpenCode has no Pull. `events` lists pull events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`); `host_timeout_ms` gives each listed event's native hook timeout, 1600–600000. A plan deadline is at most that timeout minus 1500 ms, and at most 60000 ms. |
+| `[harness.<name>]` | `claude-code` or `codex`; OpenCode has no Pull. `events` lists pull events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`); `host_timeout_ms` gives each listed event's native hook timeout, 1600–600000. The host timeout starts before the daemon accepts the connection: the event ceiling is that timeout minus 1500 ms and at most 60000 ms, and a plan gets only what remains after admission and planning (less than 100 ms left yields no plan). |
 | `[[producer]]` | `name` (`[a-z][a-z0-9-]{0,63}`, unique); `order` (delivery order, ties by name); `events`; `roles` (default `["root"]`; `"child"` is an explicit opt-in); `fields`; `deadline_ms` (1–60000); `max_bytes` (1–`budget_bytes`); `enabled` (default `true`); `argv.<harness>` (1–32 entries of at most 1024 bytes, run directly by the hook as the hook's own user, never through a shell); `tools.<harness>` (required for tool events, refused otherwise: exact native tool names or `"*"`). |
 
 For each harness and event at most five enabled producers may be configured, and their `max_bytes` may sum to at most `budget_bytes`. At most 16 producers are allowed in total, and at most 64 plans may wait at once (beyond that, hooks are served without Pull).
@@ -642,4 +642,38 @@ Semantics:
 - Items follow producer order, then push frames follow. A producer's items are delivered whole or not at all.
 - Cookies are kept in memory per address, actor and producer (at most 1024 addresses, 64 cookies per address, and 4096 remembered tool calls). `same_context` is true only while the stored cookie's binding epoch and context generation are current; a root `SessionStart` of any source starts a new generation. An `ok` reply's cookie is stored only after the hook confirms the flush of the reply that carried all its items, with the reply's digest checked on the authenticated channel; `Flushed` is only hook submission and never establishes host context observation or processing. An `empty` reply's cookie is stored at once while the binding is unchanged; failures, shadow plans and unconfirmed replies store nothing. A restart forgets every cookie, so producers deliver again.
 - Each producer gets one request line and end of input, must write exactly one LF-terminated reply line (no trailing bytes) and exit 0 within its deadline, and has stderr discarded. `serve_stdio` enforces the deadline by exiting with status `124` when it passes.
-- A hook that does not complete its plan within the plan deadline plus one second gets an empty reply, and no push frame is reserved for it. Producer failures never hold back push frames.
+- The plan counts from the connection's accept time, so a producer's budget is its configured `deadline_ms` capped by what remains of the event ceiling after admission and planning. `pull_complete` is due 250 ms after the plan's run deadline (or the accept time plus the event ceiling, whichever comes first). A completion that arrives later is stale: the daemon may still read it within a further 1000 ms grace period, but it delivers nothing, writes no cookie and gets an ordinary empty `ok` reply. A missing, malformed or foreign completion, or a hook that has already closed its connection, is abandoned the same way. In every late or abandoned case no push frame is reserved, so queued push frames wait for a later hook; producer failures never hold back push frames.
+
+### Proposed search_v1 tool projection
+
+This subsection describes a proposed opt-in daemon patch that is **not yet merged** into this source. It has no live native-host qualification (only synthetic checks) and no rollout or activation; it is documented here as the intended configuration contract and does not change any existing Pull behavior unless explicitly configured.
+
+A producer opts in with `tool_projection = "search_v1"` and must satisfy all of these constraints together:
+
+- `tools.claude-code` is a nonempty, distinct subset of `["Bash", "Grep"]`; `tools` for any other harness, including `"*"`, is refused.
+- `argv.claude-code` only; no `argv` for another harness.
+- `roles = ["root"]` and `events = ["PreToolUse"]` exactly.
+- `fields` is exactly `["session_id", "hook_event_name", "cwd", "tool_name", "agent_id", "agent_transcript_path"]`. Reserved tool selectors (`tool_match:*`, `tool_input.*`, `tool_response.*`, bare `tool_input` or `tool_response`) must never appear in `fields`.
+- For each matching tool at most one enabled projection producer may cover it; a second enabled projection producer whose `tools.claude-code` includes the same tool is refused. Disabled producers are dropped as usual.
+
+```toml
+[[producer]]
+name = "search-context"
+order = 10
+events = ["PreToolUse"]
+roles = ["root"]
+tool_projection = "search_v1"
+tools.claude-code = ["Bash", "Grep"]
+fields = ["session_id", "hook_event_name", "cwd", "tool_name", "agent_id", "agent_transcript_path"]
+deadline_ms = 1500
+max_bytes = 4096
+argv.claude-code = ["/usr/local/bin/example-search-producer"]
+```
+
+`tool_projection` is explicitly opt-in. When it is absent, the producer keeps the existing generic path above unchanged. When it is present, only the exact value `"search_v1"` with the constraints above is valid; any other value or invalid combination refuses the pull configuration (`pull_config_invalid`) and never falls back to the generic path.
+
+At plan time the daemon adds the reserved selectors for the payload's current tool only: `tool_match:Bash` and `tool_input.command` for Bash, or `tool_match:Grep`, `tool_input.pattern` and `tool_input.path` for Grep. They are daemon-generated and never come from producer configuration. A projection plan is made only for a Claude Code root `PreToolUse` with no child marker (non-null `agent_id` or `agent_transcript_path`), a nonblank string `tool_use_id` and a matching `tool_name`; child roles, child-marked payloads, missing/blank call ids and other tools get no plan. One producer cookie covers both Bash and Grep (cookies remain keyed by address, actor and producer, not by tool).
+
+The hook implements projection as follows. It accepts only the exact selector set for the matched tool, requires `tool_name` in `fields`, and projects `tool_input` from its own payload without sending it to the daemon or logging it. Bash projects only a nonblank string `command`; Grep projects a nonblank string `pattern` and, when present, a nonblank string `path`. Each projected value is at most 4096 UTF-8 bytes; the bound is inclusive. Projection is all-or-nothing: a missing, blank, non-string or oversized required value, or any present but invalid `path` for Grep, omits the whole `tool_input` object while the producer still runs with its ordinary selectors, and `pattern` is never projected without a valid `path` when one was given. No other `tool_input` key, whole `tool_input`, `tool_response` or `prompt` is ever projected. A hook older than projection support simply ignores the reserved selectors and omits `tool_input`; the producer must tolerate its absence.
+
+## Environment
