@@ -11,8 +11,8 @@ use std::fmt;
 
 use rusqlite::params;
 
-use crate::storage::{Storage, bump_counter, count, from_sql, to_sql};
-use crate::types::CoreError;
+use crate::storage::{Storage, bump_counter, count, to_sql};
+use crate::types::{CoreError, NativeAddress};
 
 /// Most cookie rows, tombstones included, kept for one address.
 pub const MAX_PULL_COOKIES_PER_ADDRESS: usize = 64;
@@ -105,6 +105,11 @@ impl Storage {
 
     /// The rows of one address and actor, tombstones included, from one
     /// statement without a transaction.
+    ///
+    /// A row whose epoch, generation or version is not a non-negative integer
+    /// is left out, so only its producer is affected; that producer's next
+    /// write that read nothing replaces it. A cookie that is not text reads as
+    /// none and keeps its version.
     pub fn pull_cookies(
         &self,
         address: &str,
@@ -114,36 +119,41 @@ impl Storage {
             "SELECT producer, cookie, endpoint_epoch, generation, version
              FROM pull_cookies WHERE address = ?1 AND actor = ?2",
         )?;
-        let rows = statement.query_map(params![address, actor], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (producer, cookie, epoch, generation, version) = row?;
-            Ok(StoredPullCookie {
+        let mut rows = statement.query(params![address, actor])?;
+        let mut stored = Vec::new();
+        while let Some(row) = rows.next()? {
+            let number = |index| {
+                row.get::<_, i64>(index)
+                    .ok()
+                    .and_then(|value| u64::try_from(value).ok())
+            };
+            let (Ok(producer), Some(epoch), Some(generation), Some(version)) =
+                (row.get::<_, String>(0), number(2), number(3), number(4))
+            else {
+                continue;
+            };
+            stored.push(StoredPullCookie {
                 producer,
-                cookie,
-                epoch: from_sql(epoch)?,
-                generation: from_sql(generation)?,
-                version: from_sql(version)?,
-            })
-        })
-        .collect()
+                cookie: row.get::<_, Option<String>>(1).unwrap_or_default(),
+                epoch,
+                generation,
+                version,
+            });
+        }
+        Ok(stored)
     }
 
     /// Applies `writes` to one address in one immediate transaction, each by
     /// compare-and-set, and returns how many conflicted.
     ///
-    /// A write with `read = None` only inserts, and one with `Some(v)` only
-    /// updates the row still at version `v`, so it never recreates an evicted
-    /// row. A conflict leaves that row alone and the others still commit.
-    /// Beyond the per-address and overall bounds the lowest versions are
-    /// evicted, never a row written by this call.
+    /// A write with `read = None` only inserts (or replaces a row that
+    /// [`Storage::pull_cookies`] leaves out as undecodable), and one with
+    /// `Some(v)` only updates the row still at version `v`, so it never
+    /// recreates an evicted row. A conflict leaves that row alone and the
+    /// others still commit. Beyond the per-address bound the lowest versions of
+    /// child actors are evicted before any of the address's root actor; beyond
+    /// the overall bound the lowest versions are. A row written by this call is
+    /// never evicted.
     pub fn commit_pull_cookies(
         &mut self,
         address: &str,
@@ -161,7 +171,12 @@ impl Storage {
                     "INSERT INTO pull_cookies
                          (address, actor, producer, cookie, endpoint_epoch, generation, version)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT (address, actor, producer) DO NOTHING",
+                     ON CONFLICT (address, actor, producer) DO UPDATE SET
+                         cookie = excluded.cookie, endpoint_epoch = excluded.endpoint_epoch,
+                         generation = excluded.generation, version = excluded.version
+                     WHERE NOT (typeof(endpoint_epoch) = 'integer' AND endpoint_epoch >= 0
+                         AND typeof(generation) = 'integer' AND generation >= 0
+                         AND typeof(version) = 'integer' AND version >= 0)",
                     params![
                         address,
                         write.actor,
@@ -195,19 +210,31 @@ impl Storage {
             }
         }
         if !written.is_empty() {
-            evict(&tx, Some(address), MAX_PULL_COOKIES_PER_ADDRESS, &written)?;
-            evict(&tx, None, MAX_PULL_COOKIE_ROWS, &written)?;
+            // The root actor of an address is its own native session.
+            let root = NativeAddress::parse(address)
+                .ok()
+                .map(|parsed| parsed.native_session_id);
+            evict(
+                &tx,
+                Some(address),
+                root.as_deref(),
+                MAX_PULL_COOKIES_PER_ADDRESS,
+                &written,
+            )?;
+            evict(&tx, None, None, MAX_PULL_COOKIE_ROWS, &written)?;
         }
         tx.commit()?;
         Ok(conflicts)
     }
 }
 
-/// Deletes the lowest versions of `address` (or of every address) beyond
-/// `bound`, keeping every version in `keep`.
+/// Deletes rows of `address` (or of every address) beyond `bound`: those of
+/// actors other than `root` first, then the lowest versions, keeping every
+/// version in `keep`.
 fn evict(
     connection: &rusqlite::Connection,
     address: Option<&str>,
+    root: Option<&str>,
     bound: usize,
     keep: &[i64],
 ) -> Result<(), CoreError> {
@@ -216,26 +243,22 @@ fn evict(
         "SELECT COUNT(*) FROM pull_cookies WHERE ?1 IS NULL OR address = ?1",
         params![address],
     )?;
-    let mut excess = rows.saturating_sub(bound as u64);
+    let excess = rows.saturating_sub(bound as u64);
     if excess == 0 {
         return Ok(());
     }
-    let oldest: Vec<i64> = connection
-        .prepare(
-            "SELECT version FROM pull_cookies WHERE ?1 IS NULL OR address = ?1
-             ORDER BY version LIMIT ?2",
-        )?
-        .query_map(
-            params![address, to_sql(excess + keep.len() as u64)?],
-            |row| row.get(0),
-        )?
-        .collect::<Result<_, _>>()?;
-    for version in oldest.into_iter().filter(|version| !keep.contains(version)) {
-        if excess == 0 {
-            break;
-        }
-        connection.execute("DELETE FROM pull_cookies WHERE version = ?1", [version])?;
-        excess -= 1;
-    }
+    let keep = keep
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    connection.execute(
+        "DELETE FROM pull_cookies WHERE rowid IN (
+             SELECT rowid FROM pull_cookies
+             WHERE (?1 IS NULL OR address = ?1)
+               AND version NOT IN (SELECT value FROM json_each(?3))
+             ORDER BY actor IS ?2, version LIMIT ?4)",
+        params![address, root, format!("[{keep}]"), to_sql(excess)?],
+    )?;
     Ok(())
 }

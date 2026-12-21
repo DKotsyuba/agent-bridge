@@ -262,3 +262,69 @@ fn a_version_eleven_file_gains_the_table_and_keeps_its_version() {
         .unwrap();
     assert_eq!(version, "11");
 }
+
+#[test]
+fn an_undecodable_row_affects_only_its_producer_and_is_replaced_by_its_next_write() {
+    let dir = TempDir::new("pull-cookie-bad-row");
+    let path = dir.path("bridge.db");
+    let mut storage = Storage::open(&path, limits()).unwrap();
+    let producers = ["epoch", "generation", "good", "version"];
+    let batch: Vec<_> = producers
+        .iter()
+        .zip(1..)
+        .map(|(producer, version)| write(producer, None, Some("old"), version))
+        .collect();
+    storage.commit_pull_cookies(ADDRESS, &batch).unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "UPDATE pull_cookies SET endpoint_epoch = -1 WHERE producer = 'epoch';
+             UPDATE pull_cookies SET generation = 'x' WHERE producer = 'generation';
+             UPDATE pull_cookies SET version = -7 WHERE producer = 'version';",
+        )
+        .unwrap();
+    let readable = |storage: &Storage| -> Vec<String> {
+        rows(storage, ADDRESS)
+            .into_iter()
+            .map(|row| row.producer)
+            .collect()
+    };
+    assert_eq!(readable(&storage), ["good"]);
+    for (producer, version) in [("epoch", 10), ("generation", 11), ("version", 12)] {
+        let first = write(producer, None, Some("new"), version);
+        let stale = write(producer, None, Some("stale"), version + 10);
+        assert_eq!(storage.commit_pull_cookies(ADDRESS, &[first]).unwrap(), 0);
+        assert_eq!(storage.commit_pull_cookies(ADDRESS, &[stale]).unwrap(), 1);
+    }
+    assert_eq!(readable(&storage), producers);
+    let cookies: Vec<_> = rows(&storage, ADDRESS)
+        .into_iter()
+        .map(|row| row.cookie.unwrap())
+        .collect();
+    assert_eq!(cookies, ["new", "new", "old", "new"]);
+}
+
+#[test]
+fn child_cookies_never_evict_the_roots_cookie() {
+    let mut storage = memory();
+    storage
+        .commit_pull_cookies(ADDRESS, &[write("memory", None, Some("root"), 1)])
+        .unwrap();
+    for index in 0..MAX_PULL_COOKIES_PER_ADDRESS + 6 {
+        let mut child = write("memory", None, Some("child"), 10 + index as u64);
+        child.actor = format!("agent-{index}");
+        storage.commit_pull_cookies(ADDRESS, &[child]).unwrap();
+    }
+    assert_eq!(rows(&storage, ADDRESS)[0].cookie.as_deref(), Some("root"));
+    let children = (0..MAX_PULL_COOKIES_PER_ADDRESS + 6)
+        .filter(|index| {
+            !storage
+                .pull_cookies(ADDRESS, &format!("agent-{index}"))
+                .unwrap()
+                .is_empty()
+        })
+        .collect::<Vec<_>>();
+    // The root takes one place; the newest children keep the others.
+    assert_eq!(children.len(), MAX_PULL_COOKIES_PER_ADDRESS - 1);
+    assert_eq!(children[0], 7);
+}

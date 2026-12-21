@@ -140,7 +140,7 @@ const MAX_HOST_TIMEOUT_MS: u32 = 600_000;
 /// Most plans waiting for their hooks; beyond it hooks are served without pull.
 const MAX_ACTIVE_PLANS: usize = 64;
 
-/// Most addresses whose context generation and cookies are remembered.
+/// Most addresses whose context generation is remembered.
 const MAX_ADDRESSES: usize = 1024;
 
 /// Most tool calls remembered for one-shot deduplication.
@@ -1217,7 +1217,8 @@ impl PullState {
         }
     }
 
-    /// The memory for one mode, isolated from the other mode's slots and cookies.
+    /// The memory for one mode, isolated from the other mode's slots and
+    /// generations.
     fn mode_memory(&self, mode: PullMode) -> MutexGuard<'_, Memory> {
         match mode {
             PullMode::Deliver => self.memory(),
@@ -6126,7 +6127,7 @@ argv.codex = ["{exe}"]
         PullState::new(config(), Arc::clone(store) as Arc<dyn Custody>).unwrap()
     }
 
-    /// The stored rows of `actor` at the address of session `session`.
+    /// The stored rows of `actor` at its address.
     fn stored_rows(
         store: &Arc<Mutex<bridge_core::Storage>>,
         actor: &HookAdmission,
@@ -6583,5 +6584,155 @@ argv.codex = ["{exe}"]
         assert!(plan.is_none());
         assert!(state.memory().exhausted);
         assert_eq!(state.memory().active, 0);
+    }
+
+    /// Custody whose third call stalls: the run and the cookie load pass, the
+    /// commit is slow.
+    struct SlowCommit {
+        /// The store.
+        store: Arc<Mutex<bridge_core::Storage>>,
+        /// Calls made.
+        calls: AtomicUsize,
+    }
+
+    impl Custody for SlowCommit {
+        /// Stalls the third call past the plan's safe reply time.
+        fn run(&self, action: &mut dyn FnMut(&mut bridge_core::Storage)) -> bool {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 2 {
+                std::thread::sleep(Duration::from_millis(900));
+            }
+            self.store.run(action)
+        }
+    }
+
+    #[test]
+    fn a_late_empty_commit_starts_no_drain_and_leaves_push_queued() {
+        let (sink, mut channel) = bound_channel();
+        let custody = Arc::new(SlowCommit {
+            store: shared_store(),
+            calls: AtomicUsize::new(0),
+        });
+        let mut short = config();
+        short.events.insert(
+            Harness::CLAUDE_CODE.as_str().into(),
+            vec![(HookKind::UserPromptSubmit, 400)],
+        );
+        let state = PullState::new(short, Arc::clone(&custody) as Arc<dyn Custody>).unwrap();
+        channel.pull = Some(Arc::new(state));
+        let admitted = draining();
+        let (daemon, hook) = UnixStream::pair().unwrap();
+        let mut writer = daemon.try_clone().unwrap();
+        let mut reader = BufReader::new(daemon);
+        std::thread::scope(|scope| {
+            let client = scope.spawn(move || {
+                let mut hook_in = BufReader::new(hook.try_clone().unwrap());
+                let mut hook = hook;
+                let HookReply::Plan(plan) = received(&mut hook_in) else {
+                    panic!("expected a plan");
+                };
+                let results = vec![
+                    reply(&plan.pulls[0], PullStatus::Empty, &[], cookie("m1")),
+                    reply(&plan.pulls[1], PullStatus::Empty, &[], cookie("q1")),
+                ];
+                complete(&mut hook, &plan, results);
+                received(&mut hook_in)
+            });
+            let step = serve(
+                &channel,
+                Harness::CLAUDE_CODE,
+                &admitted,
+                &payload(admitted.kind, None),
+                Some((deliver(), Some(3))),
+                &mut reader,
+                &mut writer,
+            );
+            reply_hook(
+                &channel,
+                crate::os::PeerIdentity {
+                    pid: std::process::id(),
+                    uid: 0,
+                },
+                Harness::CLAUDE_CODE,
+                &admitted,
+                step,
+                &mut reader,
+                &mut writer,
+            );
+            assert!(matches!(
+                client.join().unwrap(),
+                HookReply::Channel(ChannelResponse::Ok)
+            ));
+        });
+        assert_eq!(sink.drains.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            sink.queued_state(),
+            (DeliveryState::Unhanded, "none".to_owned())
+        );
+    }
+
+    /// Set in the child process that runs the failing-write scenario.
+    const WRITE_CHILD: &str = "BRIDGE_TEST_PULL_WRITE_CHILD";
+
+    /// The scenario runs in a child process so its log can be read.
+    #[test]
+    fn a_failed_cookie_write_keeps_the_cookie_and_push_and_logs_no_value() {
+        if std::env::var_os(WRITE_CHILD).is_some() {
+            return fail_a_cookie_write();
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(WRITE_CHILD, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        let failures: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("pull_store_unavailable"))
+            .collect();
+        assert_eq!(failures.len(), 1, "{log}");
+        assert!(failures[0].contains(r#""code":"write""#), "{log}");
+        for value in ["old-cookie", "m1", "q1", "brief"] {
+            assert!(!log.contains(&format!("\"{value}\"")), "{value}: {log}");
+        }
+    }
+
+    /// Delivers one item and a push frame while the flush commit cannot write.
+    fn fail_a_cookie_write() {
+        let (sink, mut channel) = bound_channel();
+        let store = shared_store();
+        let custody = Arc::new(Flaky {
+            store: Arc::clone(&store),
+            down: AtomicBool::new(false),
+        });
+        let state = PullState::new(config(), Arc::clone(&custody) as Arc<dyn Custody>).unwrap();
+        let root = draining();
+        deliver_cookie(&state, &prompt_root(), None, 3, cookie("old-cookie"));
+        channel.pull = Some(Arc::new(state));
+        let planned = channel
+            .pull
+            .as_deref()
+            .unwrap()
+            .plan_now(
+                Harness::CLAUDE_CODE,
+                &root,
+                &payload(root.kind, None),
+                deliver(),
+                3,
+            )
+            .unwrap();
+        let down = Arc::clone(&custody);
+        confirm_after(&channel, planned, move |hook, _, digest| {
+            down.down.store(true, Ordering::SeqCst);
+            hook.write_all(&flushed_line(digest)).unwrap();
+        });
+        assert_eq!(
+            sink.queued_state(),
+            (DeliveryState::HookSubmitted, "hook_submitted".to_owned())
+        );
+        let rows = stored_rows(&store, &root);
+        assert_eq!(rows[0].producer, "memory");
+        assert_eq!(rows[0].cookie.as_deref(), Some("old-cookie"));
     }
 }

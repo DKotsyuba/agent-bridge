@@ -104,7 +104,8 @@ changed identity-content conflicts. Acceptance order is monotonic.
   identity.
 - **Pull cookies.** The additive `pull_cookies` table and `pull_run` counter
   hold opt-in Pull producer cookies (compare-and-set rows, cleared ones kept as
-  tombstones, bounded and evicting the oldest) and the daemon run number that
+  tombstones, bounded, evicting an address's child rows first and otherwise the
+  oldest; ended sessions' rows stay until evicted) and the daemon run number that
   makes every context generation new after a restart. They need no schema version
   step: an earlier schema 11 binary ignores them.
 - **Schema.** The database is versioned (current: 11). The additive 5-to-6 migration

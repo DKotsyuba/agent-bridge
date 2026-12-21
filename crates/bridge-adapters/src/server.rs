@@ -763,8 +763,9 @@ impl ChannelServer {
     ///
     /// # Errors
     ///
-    /// As [`ChannelServer::start`], and refuses a deliver-enabled
-    /// configuration whose new pull run cannot be recorded.
+    /// As [`ChannelServer::start`]. A deliver-enabled configuration whose new
+    /// pull run cannot be recorded is not an error: it is logged, and the
+    /// channel serves without Pull (deliver and shadow) for its lifetime.
     pub fn start_with_pull(
         socket: &Path,
         registry: Arc<Mutex<Registry>>,
@@ -773,10 +774,15 @@ impl ChannelServer {
         pull: Option<pull::PullConfig>,
     ) -> std::io::Result<ChannelServer> {
         let delivery = Arc::new(LocalDelivery::new(Arc::clone(&custody)));
-        let pull = pull
-            .map(|config| pull::PullState::new(config, Arc::clone(&custody)))
-            .transpose()
-            .map_err(|_| std::io::Error::other("pull run could not be recorded"))?;
+        // Pull is optional: a store that cannot record the run must not take
+        // Push down with it.
+        let pull = pull.and_then(|config| {
+            pull::PullState::new(config, Arc::clone(&custody))
+                .inspect_err(|_| {
+                    log_event("warn", "pull_store_unavailable", &[("code", "run")]);
+                })
+                .ok()
+        });
         Self::start_limited(
             socket,
             registry,
@@ -1491,6 +1497,15 @@ fn reply_hook(
                     return;
                 }
             }
+            // A reply that is already late (a slow `empty` commit, say) starts
+            // no reservation: nothing is taken, so the frames stay queued.
+            if pulled.as_ref().is_some_and(pull::Pulled::reply_late)
+                || shadow.is_some_and(pull::ShadowWindow::reply_late)
+            {
+                log_reply_late(admission);
+                let _ = write_response(writer, &ChannelResponse::Ok);
+                return;
+            }
             // Reserve + invoking + frozen manifest commit in one core
             // transaction, before any payload byte can leave. Pulled items
             // keep their share of the bounded hook reply.
@@ -1566,11 +1581,7 @@ fn reply_hook(
     if pulled.as_ref().is_some_and(pull::Pulled::reply_late)
         || shadow.is_some_and(pull::ShadowWindow::reply_late)
     {
-        log_event(
-            "warn",
-            "pull_abandoned",
-            &[("event", admission.kind.as_str()), ("code", "reply_late")],
-        );
+        log_reply_late(admission);
         let evidence = "hook reply time ran out before the reply was written";
         defer_unsent(state, frames, evidence, current_unix_millis());
         let _ = write_response(writer, &ChannelResponse::Ok);
@@ -1646,6 +1657,15 @@ fn reply_hook(
     if confirmed && let Some(pulled) = pulled {
         pull::commit_flushed(state, admission, pulled);
     }
+}
+
+/// Records, without values, a reply abandoned because its safe start passed.
+fn log_reply_late(admission: &HookAdmission) {
+    log_event(
+        "warn",
+        "pull_abandoned",
+        &[("event", admission.kind.as_str()), ("code", "reply_late")],
+    );
 }
 
 /// Records, without values, a reply carrying Pull items that got no matching

@@ -6355,6 +6355,19 @@ fn pull_raw_channel_peer() {
             }
         }
     }
+    // A daemon without Pull replies at once; confirm that push reply.
+    if first["result"] == "inject" && scenario["flush"].as_bool().unwrap_or(false) {
+        writeln!(
+            stream,
+            "{}",
+            json!({"op": "flushed", "digest": first["digest"]})
+        )
+        .and_then(|()| stream.flush())
+        .expect("flushed write");
+        flushed = true;
+        line.clear();
+        let _ = reader.read_line(&mut line);
+    }
     let result = json!({
         "first": first,
         "second": second,
@@ -9078,4 +9091,103 @@ fn the_database_stores_no_prompt_item_cwd_or_tool_input() {
     for content in [PROMPT, ITEM, CWD, INPUT] {
         assert!(!has(content), "{content} is stored");
     }
+}
+
+/// Custody that cannot run its first call: the pull run is not recorded.
+struct NoFirstRun {
+    /// The lab's store.
+    storage: Arc<Mutex<Storage>>,
+    /// Set once a call was refused.
+    refused: std::sync::atomic::AtomicBool,
+}
+
+impl Custody for NoFirstRun {
+    /// Refuses the first call and runs every later one on the store.
+    fn run(&self, action: &mut dyn FnMut(&mut Storage)) -> bool {
+        self.refused.swap(true, Ordering::SeqCst) && self.storage.run(action)
+    }
+}
+
+/// A pull run that cannot be recorded leaves the channel serving Push, with
+/// Pull off and one value-free log line. The scenario runs in a child process
+/// so that log can be read.
+#[test]
+fn an_unrecorded_pull_run_turns_pull_off_and_keeps_push() {
+    const CHILD: &str = "BRIDGE_TEST_PULL_NO_RUN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return serve_push_without_a_pull_run();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &exact_test("an_unrecorded_pull_run_turns_pull_off_and_keeps_push"),
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    let lines: Vec<serde_json::Value> = log
+        .lines()
+        .filter(|line| line.contains("\"event\":\"pull_"))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert_eq!(lines[0]["event"], "pull_store_unavailable");
+    assert_eq!(lines[0]["code"], "run");
+    let keys: Vec<&String> = lines[0].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["code", "event", "level", "ts_ms"]);
+}
+
+/// Starts a pull channel whose run cannot be recorded and delivers one push
+/// frame to a hook that offers a deliver generation, then offers shadow.
+fn serve_push_without_a_pull_run() {
+    let mut lab = Lab::new("pull-norun");
+    let custody = Arc::new(NoFirstRun {
+        storage: Arc::clone(&lab.storage),
+        refused: false.into(),
+    });
+    start_pull_channel_over(
+        &mut lab,
+        Some(&pull_peer_config("/usr/bin/env")),
+        custody as Arc<dyn Custody>,
+    );
+    let peer_hook = pull_peer_hook(&lab.dir.0);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    let session = "ses-no-run";
+    lab.publish(
+        "evt-no-run",
+        &lab.claude_address(session),
+        Mode::Inject,
+        "queued push payload",
+    );
+    let mut exchange = |generation: u64| {
+        pull_exchange(
+            &mut harness,
+            &lab,
+            &peer_hook,
+            json!({
+                "payload": {"hook_event_name": "UserPromptSubmit", "session_id": session},
+                "offer": generation,
+                "flush": true,
+            }),
+        )
+    };
+    let delivered = exchange(12);
+    assert_eq!(delivered["first"]["result"], "inject", "{delivered}");
+    assert!(
+        delivered["first"]["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("queued push payload"),
+        "{delivered}"
+    );
+    assert!(eventually(10_000, || lab
+        .attempt("evt-no-run")
+        .is_some_and(
+            |attempt| attempt.state == AttemptState::HookSubmitted
+        )));
+    let shadow = exchange(11);
+    assert_eq!(shadow["first"]["result"], "ok", "{shadow}");
 }

@@ -14,7 +14,8 @@ source, and the crates are not published to crates.io.
   `same_context: false` until a new commit and `context_gen` values are large
   run-prefixed integers. A root `SessionStart` whose binding fence is refused
   still starts a new context generation, and an unconfirmed reply with Pull
-  items is logged.
+  items is logged. A daemon that cannot record the new run keeps serving Push
+  with Pull off.
 
 ### Added
 
