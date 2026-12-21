@@ -7501,3 +7501,313 @@ executable_markers = ["bridge-fixture"]
     assert!(daemon.wait().unwrap().success(), "{}", log());
     harness.stop();
 }
+
+/// Opt-in cross-binary acceptance: the real agent-quota hook bridge-pull
+/// answers primary `UserPromptSubmit` through real Bridge Pull with an isolated
+/// synthetic quota socket, then proves flushed suppression, changed-quota
+/// delivery, one outage notice, and recovery.
+#[test]
+#[ignore = "requires explicit BRIDGE_TEST_QUOTA absolute candidate path"]
+fn real_quota_cli_prompt_submit_delivers_suppresses_outage_and_recovers() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+
+    const IDENTITY: [&str; 9] = [
+        "AGENT_RUN_LAUNCH_ID",
+        "AGENT_RUN_AGENT_ID",
+        "AGENT_RUN_EXECUTION_ID",
+        "AGENT_BRIDGE_SESSION_ID",
+        "BRIDGE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+        "AGENT_QUOTA_SOCKET",
+        "AGENT_QUOTA_HOME",
+    ];
+    const SESSION: &str = "ses-quota-pull";
+
+    let quota = std::env::var_os("BRIDGE_TEST_QUOTA")
+        .expect("BRIDGE_TEST_QUOTA absolute candidate path required for ignored test");
+    let quota = std::path::PathBuf::from(quota);
+    assert!(quota.is_absolute(), "BRIDGE_TEST_QUOTA must be absolute");
+    let quota = quota.canonicalize().expect("BRIDGE_TEST_QUOTA exists");
+
+    let dir = TempDir::new("pq");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let private = |name: &str| {
+        let path = dir.0.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        path
+    };
+    let synthetic_home = private("home");
+    let quota_state = private("quota-state");
+    let store = private("store");
+    let socket = dir.0.join("q.sock");
+    let pace_reply = |remaining: f64| {
+        let window = json!({
+            "window": "five_hour", "label": "5h", "scope": "shared",
+            "pace_state": "steady", "reason_code": "on_pace",
+            "remaining_percent": remaining, "effective_remaining_percent": remaining,
+            "reserve_adjusted": false, "last_remaining_percent": remaining,
+            "reset_at": 2000.0, "observed_at": 990.0, "valid_until": 1900.0,
+            "period_seconds": 18000.0, "period_basis": "standard", "time_share": 0.1,
+            "even_remaining_percent": 10.0, "pace_ratio": remaining / 10.0,
+            "surplus_pp": remaining - 10.0, "burn_percent_per_hour": null,
+            "projected_left_pp": null, "projection_status": "insufficient_history",
+            "decision_basis": "balance_only", "runout_at": null, "base_score": 1.0
+        });
+        json!({
+            "version": 1,
+            "result": {
+                "schema_version": 1, "pace_policy_version": 1,
+                "source_epoch": "e", "revision": 1, "config_revision": "c",
+                "priority_revision": 0, "evaluated_at": 1000.0, "reevaluate_at": 1300.0,
+                "coverage": {"state": "complete", "incomplete": false},
+                "providers": [{
+                    "provider": "codex", "score": 1.0, "pace_state": "steady",
+                    "eligibility": "eligible",
+                    "models": [{
+                        "model": "gpt", "native_model": "gpt", "pace_state": "steady",
+                        "eligibility": "eligible", "reason_code": "on_pace",
+                        "base_score": 1.0, "effective_multiplier": 1.0,
+                        "effective_score": 1.0, "binding_window": window.clone(),
+                        "valid_until": 1300.0, "reserve": null, "priority_expires_at": null,
+                        "evidence": "fresh", "newest_observed_at": 990.0,
+                        "windows": [window]
+                    }]
+                }]
+            }
+        })
+    };
+    let bind_quota = || {
+        let listener = UnixListener::bind(&socket).expect("synthetic quota bind");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        listener
+    };
+    let serve_quota = |listener: UnixListener, replies: Vec<serde_json::Value>| {
+        std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().expect("synthetic quota accept");
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().expect("quota stream clone"))
+                    .read_line(&mut line)
+                    .expect("synthetic quota request read");
+                let request: serde_json::Value =
+                    serde_json::from_str(&line).expect("synthetic quota request JSON");
+                assert_eq!(request["version"], 1, "{request}");
+                assert_eq!(request["method"], "pace_capacity", "{request}");
+                writeln!(stream, "{reply}").expect("synthetic quota reply write");
+                stream.flush().expect("synthetic quota reply flush");
+            }
+        })
+    };
+    let join_quota = |handle: std::thread::JoinHandle<()>| {
+        if let Err(panic) = handle.join() {
+            std::panic::resume_unwind(panic);
+        }
+    };
+    let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+
+    let pull_config = dir.0.join("pull.toml");
+    let pull_text = format!(
+        r#"version = 1
+deliver_generations = [12]
+budget_bytes = 8192
+[harness.claude-code]
+events = ["UserPromptSubmit"]
+host_timeout_ms = {{ UserPromptSubmit = 4000 }}
+[[producer]]
+name = "quota"
+order = 10
+events = ["UserPromptSubmit"]
+roles = ["root"]
+fields = ["session_id", "hook_event_name"]
+deadline_ms = 1000
+max_bytes = 4096
+argv.claude-code = ["{quota}", "hook", "bridge-pull", "--host", "claude", "--socket", "{socket}"]
+"#,
+        quota = quota.display(),
+        socket = socket.display(),
+    );
+    std::fs::write(&pull_config, pull_text).unwrap();
+    std::fs::set_permissions(&pull_config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let channel_dir = dir.0.join("ch");
+    bridge_adapters::server::private_directory(&channel_dir).unwrap();
+    let channel = channel_dir.join("c.sock");
+    let core = dir.0.join("core.sock");
+    let config_path = dir.0.join("bridge.toml");
+    let config = format!(
+        r#"database = "{db}"
+socket = "{core}"
+[limits]
+max_admitted_events = 10
+[pull]
+config = "{pull_config}"
+[adapters]
+channel = "{channel}"
+host_id = "{HOST}"
+[[adapters.harnesses]]
+harness = "ClaudeCode"
+namespace = "claude-lab"
+inject = true
+message = true
+executable_markers = ["bridge-fixture"]
+"#,
+        db = dir.0.join("b.db").display(),
+        core = core.display(),
+        channel = channel.display(),
+        pull_config = pull_config.display(),
+    );
+    std::fs::write(&config_path, config).unwrap();
+    let daemon_log = dir.0.join("daemon.log");
+    let mut daemon = spawn_native_daemon(
+        &config_path,
+        Stdio::from(std::fs::File::create(&daemon_log).unwrap()),
+    );
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    assert!(
+        eventually(10_000, || {
+            log().contains("native_daemon_started") && channel.exists() && core.exists()
+        }),
+        "{}",
+        log()
+    );
+    let hook_pull = dir.0.join("hook-pull");
+    let unset: String = IDENTITY
+        .iter()
+        .map(|key| format!("{key} "))
+        .collect::<String>();
+    let script = format!(
+        "#!/bin/sh\nunset {unset}\nexport HOME={} XDG_STATE_HOME={}\nexec {} \"$1\" \"$2\" --pull-gen 12\n",
+        shell_quote(&synthetic_home.to_string_lossy()),
+        shell_quote(&quota_state.to_string_lossy()),
+        shell_quote(&hook_exe().to_string_lossy()),
+    );
+    std::fs::write(&hook_pull, script).unwrap();
+    std::fs::set_permissions(&hook_pull, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &store);
+    let bound = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        hook("SessionStart", SESSION),
+    );
+    assert_eq!(bound["status"], 0, "{bound}");
+    assert_eq!(bound["stdout"], "", "{bound}");
+    let mut pull = |payload: serde_json::Value| {
+        harness.cmd(json!({
+            "cmd": "hook",
+            "bin": &hook_pull,
+            "socket": &channel,
+            "harness": Harness::CLAUDE_CODE.as_str(),
+            "payload": payload
+        }))
+    };
+    let context = |reply: &serde_json::Value| -> String {
+        assert_eq!(reply["status"], 0, "{reply}");
+        let stdout = reply["stdout"].as_str().unwrap_or_default().trim_end();
+        assert!(!stdout.contains('\n'), "one envelope: {stdout}");
+        let envelope: serde_json::Value =
+            serde_json::from_str(stdout).expect("quota hook envelope JSON");
+        assert_eq!(envelope.as_object().unwrap().len(), 1, "{envelope}");
+        assert_eq!(
+            envelope["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit",
+            "{envelope}"
+        );
+        envelope["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("quota context")
+            .to_owned()
+    };
+
+    let server = serve_quota(
+        bind_quota(),
+        vec![
+            pace_reply(63.0),
+            pace_reply(63.0),
+            pace_reply(70.0),
+            pace_reply(70.0),
+        ],
+    );
+    let first = pull(hook("UserPromptSubmit", SESSION));
+    let first_context = context(&first);
+    assert!(first_context.contains("steady 5h 63%"), "{first_context}");
+    std::thread::sleep(Duration::from_millis(100));
+    let suppressed = pull(hook("UserPromptSubmit", SESSION));
+    assert_eq!(suppressed["status"], 0, "{suppressed}");
+    assert_eq!(
+        suppressed["stdout"], "",
+        "suppressed after verified flush: {suppressed}"
+    );
+    let changed = pull(hook("UserPromptSubmit", SESSION));
+    let changed_context = context(&changed);
+    assert!(
+        changed_context.contains("steady 5h 70%"),
+        "{changed_context}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let changed_suppressed = pull(hook("UserPromptSubmit", SESSION));
+    assert_eq!(changed_suppressed["status"], 0, "{changed_suppressed}");
+    assert_eq!(
+        changed_suppressed["stdout"], "",
+        "changed quota repeats suppressed: {changed_suppressed}"
+    );
+    join_quota(server);
+    std::fs::remove_file(&socket).unwrap();
+
+    let outage = pull(hook("UserPromptSubmit", SESSION));
+    let outage_context = context(&outage);
+    assert!(
+        outage_context.starts_with("Quota unavailable since "),
+        "{outage_context}"
+    );
+    assert!(
+        outage_context.ends_with('Z') && !outage_context.contains('\n'),
+        "{outage_context}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let outage_suppressed = pull(hook("UserPromptSubmit", SESSION));
+    assert_eq!(outage_suppressed["status"], 0, "{outage_suppressed}");
+    assert_eq!(
+        outage_suppressed["stdout"], "",
+        "outage repeats suppressed: {outage_suppressed}"
+    );
+
+    let server = serve_quota(bind_quota(), vec![pace_reply(70.0)]);
+    let recovered = pull(hook("UserPromptSubmit", SESSION));
+    let recovered_context = context(&recovered);
+    assert!(
+        recovered_context.contains("steady 5h 70%"),
+        "{recovered_context}"
+    );
+    join_quota(server);
+    let pull_codes = || -> Vec<String> {
+        log()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|value| {
+                value["event"] == "UserPromptSubmit"
+                    && value["producer"] == "quota"
+                    && value.get("code").is_some()
+            })
+            .filter_map(|value| value["code"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert!(
+        eventually(5_000, || {
+            pull_codes().iter().map(String::as_str).collect::<Vec<_>>()
+                == ["ok", "empty", "ok", "empty", "ok", "empty", "ok"]
+        }),
+        "{}",
+        log()
+    );
+    std::process::Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(daemon.wait().unwrap().success(), "{}", log());
+    harness.stop();
+}
