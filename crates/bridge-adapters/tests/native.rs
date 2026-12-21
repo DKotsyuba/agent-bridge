@@ -6488,3 +6488,361 @@ argv.claude-code = ["{producer_exe}", "memory"]
     assert_eq!(old["flushed"], false);
     harness.stop();
 }
+
+/// Real `bridge-hook --pull-gen` with a real daemon and synthetic executable
+/// producer: the first hook receives the producer item in a combined flushed
+/// reply and the next hook deduplicates through `same_context`; a plain hook
+/// keeps ordinary push behavior, a disabled producer and a daemon without Pull
+/// never run the producer.
+#[test]
+fn real_daemon_pull_gen_runs_synthetic_producer_and_dedups_after_flush() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("pd");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = dir.0.join("store");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&store)
+        .unwrap();
+    let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let write_exec = |path: &std::path::Path, text: &str| {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let producer_log = dir.0.join("producer.log");
+    let disabled_marker = dir.0.join("disabled-ran");
+    let producer = dir.0.join("synthetic-producer");
+    write_exec(
+        &producer,
+        &r#"#!/bin/sh
+IFS= read -r line || exit 1
+printf '%s\n' "$line" >> @LOG@
+rest=${line#*'"request_id":"'}
+id=${rest%%'"'*}
+case "$line" in
+  *'"last_delivered":'*'"same_context":true'*)
+    printf '{"protocol":"bridge.pull.v1","request_id":"%s","status":"empty","diag":{"code":"ok","ms":1}}\n' "$id"
+    ;;
+  *)
+    printf '{"protocol":"bridge.pull.v1","request_id":"%s","status":"ok","items":[{"kind":"memory.brief","text":"synthetic memory context"}],"cookie":"synthetic-cookie","diag":{"code":"ok","ms":1}}\n' "$id"
+    ;;
+esac
+"#
+        .replace("@LOG@", &shell_quote(&producer_log.to_string_lossy())),
+    );
+    let disabled = dir.0.join("synthetic-disabled");
+    write_exec(
+        &disabled,
+        &format!(
+            "#!/bin/sh\nprintf 'ran\\n' > {}\n",
+            shell_quote(&disabled_marker.to_string_lossy())
+        ),
+    );
+    let pull_config = dir.0.join("pull.toml");
+    let pull_text = format!(
+        r#"version = 1
+deliver_generations = [12]
+budget_bytes = 8192
+[harness.claude-code]
+events = ["UserPromptSubmit"]
+host_timeout_ms = {{ UserPromptSubmit = 4000 }}
+[[producer]]
+name = "memory"
+order = 10
+events = ["UserPromptSubmit"]
+fields = ["session_id", "hook_event_name"]
+deadline_ms = 1000
+max_bytes = 4096
+argv.claude-code = ["{producer}"]
+[[producer]]
+name = "disabled-memory"
+order = 20
+events = ["UserPromptSubmit"]
+fields = ["session_id"]
+deadline_ms = 1000
+max_bytes = 4096
+enabled = false
+argv.claude-code = ["{disabled}"]
+"#,
+        producer = producer.display(),
+        disabled = disabled.display(),
+    );
+    std::fs::write(&pull_config, pull_text).unwrap();
+    std::fs::set_permissions(&pull_config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let session = "ses-real-pull";
+    let address = NativeAddress::new(HOST, Harness::CLAUDE_CODE, "claude-lab", session)
+        .unwrap()
+        .to_canonical_string();
+    let token = "synthetic-pull-daemon-token-0001";
+    let token_file = dir.0.join("publisher.token");
+    std::fs::write(&token_file, token).unwrap();
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let channel_dir = dir.0.join("ch");
+    bridge_adapters::server::private_directory(&channel_dir).unwrap();
+    let channel = channel_dir.join("c.sock");
+    let core = dir.0.join("core.sock");
+    let config_path = dir.0.join("bridge.toml");
+    let config = format!(
+        r#"database = "{db}"
+socket = "{core}"
+[limits]
+max_admitted_events = 100
+[[grant]]
+token = "{token}"
+publisher = "synthetic-pull"
+recipients = ["{address}"]
+kinds = ["bridge.pull-probe"]
+modes = ["inject"]
+policies = ["keep_all"]
+[pull]
+config = "{pull_config}"
+[adapters]
+channel = "{channel}"
+host_id = "{HOST}"
+[[adapters.harnesses]]
+harness = "ClaudeCode"
+namespace = "claude-lab"
+inject = true
+message = true
+executable_markers = ["bridge-fixture"]
+"#,
+        db = dir.0.join("b.db").display(),
+        core = core.display(),
+        channel = channel.display(),
+        pull_config = pull_config.display(),
+    );
+    std::fs::write(&config_path, config).unwrap();
+    let daemon_log = dir.0.join("daemon.log");
+    let mut daemon = spawn_native_daemon(
+        &config_path,
+        std::process::Stdio::from(std::fs::File::create(&daemon_log).unwrap()),
+    );
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    assert!(
+        eventually(10_000, || {
+            log().contains("native_daemon_started") && channel.exists() && core.exists()
+        }),
+        "{}",
+        log()
+    );
+    let hook_pull = dir.0.join("hook-pull");
+    write_exec(
+        &hook_pull,
+        &format!(
+            "#!/bin/sh\nexec {} \"$1\" \"$2\" --pull-gen 12\n",
+            shell_quote(&hook_exe().to_string_lossy())
+        ),
+    );
+    let publish = |event_id: &str, payload: &str| {
+        let output = std::process::Command::new(fixture_exe())
+            .args([
+                "publish",
+                core.to_str().unwrap(),
+                token_file.to_str().unwrap(),
+                &address,
+                "inject",
+                event_id,
+                payload,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "publish failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(response.get("Published").is_some(), "{response}");
+    };
+    let push_submitted = |event_id: &str| {
+        let output = std::process::Command::new(fixture_exe())
+            .args([
+                "status",
+                core.to_str().unwrap(),
+                token_file.to_str().unwrap(),
+                event_id,
+            ])
+            .output()
+            .unwrap();
+        output.status.success()
+            && serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .ok()
+                .is_some_and(|value| value["Status"]["delivery"]["delivery"] == "hook_submitted")
+    };
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &store);
+    let started = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        hook("SessionStart", session),
+    );
+    assert_eq!(started["status"], 0, "{started}");
+    assert_eq!(started["stdout"], "", "{started}");
+
+    publish("evt-real-push", "synthetic push payload");
+    let first = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": hook("UserPromptSubmit", session),
+    }));
+    assert_eq!(first["status"], 0, "{first}");
+    let first_out: serde_json::Value =
+        serde_json::from_str(first["stdout"].as_str().unwrap().trim()).unwrap();
+    let context = first_out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        context.starts_with("synthetic memory context\n\n"),
+        "{context}"
+    );
+    assert!(context.contains("synthetic push payload"), "{context}");
+    assert!(!context.contains("disabled"), "{context}");
+    assert!(
+        eventually(10_000, || push_submitted("evt-real-push")),
+        "{}",
+        log()
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let second = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": hook("UserPromptSubmit", session),
+    }));
+    assert_eq!(second["status"], 0, "{second}");
+    assert_eq!(second["stdout"], "", "deduplicated after flush: {second}");
+    let requests: Vec<serde_json::Value> = std::fs::read_to_string(&producer_log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    for request in &requests {
+        assert_eq!(request["protocol"], "bridge.pull.v1");
+        assert_eq!(request["mode"], "deliver");
+        assert_eq!(request["event"]["name"], "UserPromptSubmit");
+        assert_eq!(request["actor"]["address"], address);
+        assert_eq!(request["actor"]["harness"], "claude-code");
+        assert_eq!(request["actor"]["role"], "root");
+        assert_eq!(request["native"]["session_id"], session);
+        assert_eq!(request["native"]["hook_event_name"], "UserPromptSubmit");
+    }
+    assert!(requests[0].get("last_delivered").is_none(), "{requests:?}");
+    assert_eq!(requests[1]["last_delivered"]["cookie"], "synthetic-cookie");
+    assert_eq!(requests[1]["last_delivered"]["same_context"], true);
+    assert_eq!(
+        requests[0]["actor"]["context_gen"],
+        requests[1]["actor"]["context_gen"]
+    );
+
+    publish("evt-plain-push", "plain push payload");
+    let plain = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        hook("UserPromptSubmit", session),
+    );
+    assert_eq!(plain["status"], 0, "{plain}");
+    let plain_out: serde_json::Value =
+        serde_json::from_str(plain["stdout"].as_str().unwrap().trim()).unwrap();
+    let plain_context = plain_out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        plain_context.contains("plain push payload"),
+        "{plain_context}"
+    );
+    assert!(
+        !plain_context.contains("synthetic memory context"),
+        "{plain_context}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&producer_log)
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    assert!(
+        eventually(10_000, || push_submitted("evt-plain-push")),
+        "{}",
+        log()
+    );
+    assert!(!disabled_marker.exists(), "a disabled producer ran");
+
+    std::process::Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(daemon.wait().unwrap().success(), "{}", log());
+
+    let channel_dir2 = dir.0.join("ch2");
+    bridge_adapters::server::private_directory(&channel_dir2).unwrap();
+    let channel2 = channel_dir2.join("c.sock");
+    let core2 = dir.0.join("core2.sock");
+    let config_path2 = dir.0.join("bridge2.toml");
+    let config2 = format!(
+        r#"database = "{db}"
+socket = "{core}"
+[limits]
+max_admitted_events = 10
+[adapters]
+channel = "{channel}"
+host_id = "{HOST}"
+[[adapters.harnesses]]
+harness = "ClaudeCode"
+namespace = "claude-lab"
+inject = true
+message = true
+executable_markers = ["bridge-fixture"]
+"#,
+        db = dir.0.join("b2.db").display(),
+        core = core2.display(),
+        channel = channel2.display(),
+    );
+    std::fs::write(&config_path2, config2).unwrap();
+    let daemon_log2 = dir.0.join("daemon2.log");
+    let mut daemon2 = spawn_native_daemon(
+        &config_path2,
+        std::process::Stdio::from(std::fs::File::create(&daemon_log2).unwrap()),
+    );
+    let log2 = || std::fs::read_to_string(&daemon_log2).unwrap_or_default();
+    assert!(
+        eventually(10_000, || {
+            log2().contains("native_daemon_started") && channel2.exists() && core2.exists()
+        }),
+        "{}",
+        log2()
+    );
+    let started2 = harness.hook(
+        &channel2,
+        Harness::CLAUDE_CODE,
+        hook("SessionStart", session),
+    );
+    assert_eq!(started2["status"], 0, "{started2}");
+    let disabled_path = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": hook_pull,
+        "socket": &channel2,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": hook("UserPromptSubmit", session),
+    }));
+    assert_eq!(disabled_path["status"], 0, "{disabled_path}");
+    assert_eq!(disabled_path["stdout"], "", "{disabled_path}");
+    assert_eq!(
+        std::fs::read_to_string(&producer_log)
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    assert!(!disabled_marker.exists(), "a disabled producer ran");
+    std::process::Command::new("kill")
+        .args(["-TERM", &daemon2.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(daemon2.wait().unwrap().success(), "{}", log2());
+    harness.stop();
+}
