@@ -56,7 +56,9 @@ source, and the crates are not published to crates.io.
   offers, older hooks or legacy plain Push. A reserved push frame past its
   handoff deadline, or left by a disconnecting hook before any reply byte, is
   deferred known_unsent through core's normal retry and expiry rules; expiry
-  never permits redelivery. See
+  never permits redelivery. A Pull reply delayed past its safe reply time after
+  push reservation writes nothing, defers reserved frames, skips `ok` pull
+  cookies, and keeps an `empty` cookie committed at assembly. See
   [Pull configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
 
 ## [0.10.3] - 2026-12-06
