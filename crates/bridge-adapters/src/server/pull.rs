@@ -1289,13 +1289,18 @@ impl Planned<'_> {
     /// any lock held before.
     ///
     /// The completion is due [`REPORT_MARGIN_MS`] after the plan deadline,
-    /// counted from sending and never past the plan's budget end. A later one
-    /// is still read for [`PULL_COMPLETE_GRACE_MS`], but it is stale.
+    /// counted from sending and never past the plan's budget end. Its arrival,
+    /// taken when the full line is in and before any registry access, decides
+    /// whether it is late; a later one is still read for
+    /// [`PULL_COMPLETE_GRACE_MS`], but it is stale. After the epoch read, which
+    /// may wait for a busy registry, the hook must still be connected and the
+    /// reply must still start by the budget end plus the report margin, so it
+    /// keeps the host margin of the latest timely completion.
     ///
     /// `None` (nothing delivered, no cookie written): the hook did not complete
     /// the plan by its due time (write failure, EOF, timeout, a late or
-    /// malformed line, a foreign key, an unknown or repeated producer), or it
-    /// left right after completing.
+    /// malformed line, a foreign key, an unknown or repeated producer), it
+    /// left, or the safe reply time ran out during the epoch read.
     pub(crate) fn exchange(
         self,
         reader: &mut BufReader<UnixStream>,
@@ -1309,13 +1314,15 @@ impl Planned<'_> {
                 writer.write_all(&line)?;
                 writer.flush()
             });
+        let report = Duration::from_millis(REPORT_MARGIN_MS);
+        let reply_by = self.budget_end + report;
         let deadline = Instant::now() + Duration::from_millis(u64::from(self.plan.deadline_ms));
-        let due = deadline.min(self.budget_end) + Duration::from_millis(REPORT_MARGIN_MS);
+        let due = (deadline + report).min(reply_by);
         let wait = (due + Duration::from_millis(PULL_COMPLETE_GRACE_MS))
             .saturating_duration_since(Instant::now());
-        let results = sent
-            .ok()
-            .and_then(|()| read_line(reader, wait))
+        let line = sent.ok().and_then(|()| read_line(reader, wait));
+        let received = Instant::now();
+        let results = line
             .and_then(|line| serde_json::from_str::<ChannelRequest>(&line).ok())
             .and_then(|request| match request {
                 ChannelRequest::PullComplete { event_key, results }
@@ -1328,15 +1335,20 @@ impl Planned<'_> {
         let Some(results) = results else {
             return self.abandon("incomplete");
         };
-        let epoch = current_epoch();
-        // Past its due time the reply could outlive the host's hook timeout,
-        // and a client that left can confirm nothing: either way, reserving
-        // push frames would only make them unknown outcomes.
-        if Instant::now() > due {
+        // A late completion's reply could outlive the host's hook timeout;
+        // registry contention after a timely one never makes it late.
+        if received > due {
             return self.abandon("late");
         }
+        let epoch = current_epoch();
+        // A client that left can confirm nothing, and a reply started after
+        // `reply_by` could outlive the host's hook timeout: reserving push
+        // frames then would only make them unknown outcomes.
         if client_gone(reader) {
             return self.abandon("client_gone");
+        }
+        if Instant::now() > reply_by {
+            return self.abandon("budget_spent");
         }
         Some(self.assemble(results, epoch))
     }
@@ -1548,11 +1560,14 @@ mod tests {
     //! budget, deduplication, authority and cookie semantics over a socket pair,
     //! and the hook time budget with the push frames it protects.
 
-    use super::super::{DeliveryRef, DeliverySink, HookSelection, LateCustody, Limits, reply_hook};
+    use super::super::{
+        Custody, DeliveryRef, DeliverySink, HookSelection, LateCustody, Limits, LocalDelivery,
+        reply_hook, sha256_hex,
+    };
     use super::*;
     use crate::registry::{Registry, RegistryConfig};
     use bridge_core::dispatch::{Attestation, Capabilities, DispatchTiming, Lifecycle, Outcome};
-    use bridge_core::recovery::EvidenceTier;
+    use bridge_core::recovery::{DeliveryState, EvidenceTier};
     use bridge_protocol::pull::{PullDiag, PullItem};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -2524,7 +2539,7 @@ argv.claude-code = ["{exe}", "memory"]
 
     /// A channel serving pull with the test configuration and delivering
     /// through `sink`, with an empty registry and no custody.
-    fn channel(sink: Arc<Sink>) -> ChannelState {
+    fn channel(sink: Arc<impl DeliverySink + 'static>) -> ChannelState {
         let registry: RegistryConfig =
             serde_json::from_value(serde_json::json!({"host_id": "h"})).unwrap();
         ChannelState {
@@ -2568,24 +2583,40 @@ argv.claude-code = ["{exe}", "memory"]
 
     /// Serves one hook of `channel` whose `pull_complete` for `planned`, with
     /// `results`, is already sent when the daemon starts; with `leave` its
-    /// client exits right after sending it, otherwise right after the exchange
-    /// (sending no flush confirmation). The hook sends on its own socket pair,
-    /// so it can close while the daemon's replies stay readable. Returns every
-    /// line the hook receives.
+    /// client exits right after sending it, otherwise once the reply after
+    /// the plan arrives (sending no flush confirmation). `epoch` is the
+    /// binding's epoch read after the wait; it gets the client's sending side,
+    /// if still open, to close or hand on. The hook sends on its own socket
+    /// pair, so it can close while the daemon's replies stay readable. Returns
+    /// every line the hook receives.
     fn serve_completed(
         channel: &ChannelState,
         planned: Planned<'_>,
         results: Vec<PullResult>,
         leave: bool,
+        epoch: impl FnOnce(&mut Option<UnixStream>) -> Option<u64>,
     ) -> Vec<HookReply> {
         let (daemon_in, mut hook_out) = UnixStream::pair().unwrap();
         let (mut daemon_out, hook_in) = UnixStream::pair().unwrap();
         complete(&mut hook_out, planned.plan(), results);
         // A leaving client's sending side is closed (dropped) here.
-        let hook_out = (!leave).then_some(hook_out);
+        let mut hook_out = (!leave).then_some(hook_out);
         let mut reader = BufReader::new(daemon_in);
-        let pulled = planned.exchange(&mut reader, &mut daemon_out, || Some(3));
-        drop(hook_out);
+        let pulled = planned.exchange(&mut reader, &mut daemon_out, || epoch(&mut hook_out));
+        let hook = std::thread::spawn(move || {
+            let mut hook_in = BufReader::new(hook_in);
+            let mut lines = Vec::new();
+            let mut line = String::new();
+            while std::io::BufRead::read_line(&mut hook_in, &mut line).unwrap() > 0 {
+                let reply = decode_hook_reply(&line).unwrap();
+                if !matches!(reply, HookReply::Plan(_)) {
+                    drop(hook_out.take());
+                }
+                lines.push(reply);
+                line.clear();
+            }
+            lines
+        });
         // The step `serve` makes of the exchange.
         let step = pulled.map_or(Step::Abandoned, Step::Pulled);
         let peer = crate::os::PeerIdentity {
@@ -2602,14 +2633,7 @@ argv.claude-code = ["{exe}", "memory"]
             &mut daemon_out,
         );
         drop((reader, daemon_out));
-        let mut hook_in = BufReader::new(hook_in);
-        let mut lines = Vec::new();
-        let mut line = String::new();
-        while std::io::BufRead::read_line(&mut hook_in, &mut line).unwrap() > 0 {
-            lines.push(decode_hook_reply(&line).unwrap());
-            line.clear();
-        }
-        lines
+        hook.join().unwrap()
     }
 
     /// A client that leaves right after `pull_complete`, and a completion that
@@ -2654,7 +2678,13 @@ argv.claude-code = ["{exe}", "memory"]
         // The client sends its completion on time, then exits.
         let planned = plan();
         let sent = results(&planned);
-        assert!(abandoned(&serve_completed(&channel, planned, sent, true)));
+        assert!(abandoned(&serve_completed(
+            &channel,
+            planned,
+            sent,
+            true,
+            |_| Some(3)
+        )));
         // The completion arrives within the grace period after its due time:
         // the plan's budget ran out while the hook ran its producers.
         let mut planned = plan();
@@ -2662,7 +2692,13 @@ argv.claude-code = ["{exe}", "memory"]
             .checked_sub(Duration::from_millis(REPORT_MARGIN_MS + 1))
             .unwrap();
         let sent = results(&planned);
-        assert!(abandoned(&serve_completed(&channel, planned, sent, false)));
+        assert!(abandoned(&serve_completed(
+            &channel,
+            planned,
+            sent,
+            false,
+            |_| Some(3)
+        )));
         assert_eq!(sink.drains.load(Ordering::SeqCst), 0, "nothing reserved");
         assert_eq!(sink.outcomes.load(Ordering::SeqCst), 0);
         assert_eq!(stored(), [false, false], "cookies unchanged");
@@ -2671,7 +2707,7 @@ argv.claude-code = ["{exe}", "memory"]
         // answered; its unconfirmed reply stores only the `empty` cookie.
         let planned = plan();
         let sent = results(&planned);
-        let lines = serve_completed(&channel, planned, sent, false);
+        let lines = serve_completed(&channel, planned, sent, false, |_| Some(3));
         assert!(matches!(
             lines.as_slice(),
             [
@@ -2681,6 +2717,362 @@ argv.claude-code = ["{exe}", "memory"]
         ));
         assert_eq!(sink.drains.load(Ordering::SeqCst), 1);
         assert_eq!(stored(), [false, true]);
+    }
+
+    /// A delivery sink over a real in-memory core store holding one queued
+    /// push for the draining root, so core itself reserves, defers, requeues
+    /// and confirms its frames. Its clock runs `ahead_ms` past the wall clock,
+    /// so a test passes core's retry delay without waiting, and it closes the
+    /// hook socket left in `leaving` while it reserves, like a hook that gives
+    /// up during a slow reservation.
+    struct StoreSink {
+        /// The store, also read by the test.
+        storage: Arc<Mutex<bridge_core::Storage>>,
+        /// Standalone delivery over `storage`.
+        local: LocalDelivery,
+        /// How far the sink's clock runs ahead of the wall clock.
+        ahead_ms: AtomicU64,
+        /// A hook socket the next reservation closes.
+        leaving: Mutex<Option<UnixStream>>,
+    }
+
+    impl StoreSink {
+        /// A store that observed the draining root's binding and accepted
+        /// one inject event (`queued`, text `queued push`) for it.
+        fn queued() -> Arc<Self> {
+            let limits = bridge_core::Limits::new(1_000);
+            let mut storage = bridge_core::Storage::open_in_memory(limits).unwrap();
+            storage
+                .register_source_tag("synthetic", "synthetic")
+                .unwrap();
+            let root = draining();
+            let now = bridge_core::service::current_unix_millis();
+            storage
+                .observe_binding(root.drain.as_ref().unwrap(), now)
+                .unwrap();
+            let envelope = bridge_core::Envelope::new(
+                bridge_core::PublisherId::new("synthetic").unwrap(),
+                bridge_core::EventId::new("queued").unwrap(),
+                root.address,
+                bridge_core::Kind::new("worker.completed").unwrap(),
+                bridge_core::Mode::Inject,
+                bridge_core::Policy::KeepAll,
+                bridge_core::Payload::new("queued push").unwrap(),
+                bridge_core::Metadata::new(),
+                None,
+            )
+            .unwrap();
+            storage.publish(&envelope, now).unwrap();
+            let storage = Arc::new(Mutex::new(storage));
+            let custody: Arc<dyn Custody> = storage.clone();
+            Arc::new(StoreSink {
+                storage,
+                local: LocalDelivery::new(custody),
+                ahead_ms: AtomicU64::new(0),
+                leaving: Mutex::new(None),
+            })
+        }
+
+        /// `now_ms` on the sink's clock.
+        fn now(&self, now_ms: u64) -> u64 {
+            now_ms + self.ahead_ms.load(Ordering::SeqCst)
+        }
+
+        /// The queued event's delivery state and its newest attempt's state
+        /// (`none`); core reports nothing for an accepted event never tried.
+        fn queued_state(&self) -> (DeliveryState, String) {
+            self.storage
+                .lock()
+                .unwrap()
+                .delivery_evidence("synthetic", "queued")
+                .unwrap()
+                .map_or_else(
+                    || (DeliveryState::Unhanded, "none".to_owned()),
+                    |evidence| (evidence.delivery, evidence.attempt_state),
+                )
+        }
+    }
+
+    impl DeliverySink for StoreSink {
+        /// Records the binding in the store.
+        fn observe_binding(&self, attestation: &Attestation, now_ms: u64) -> Result<(), String> {
+            self.local.observe_binding(attestation, self.now(now_ms))
+        }
+
+        /// Reserves through the store, then closes a leaving hook's socket.
+        fn drain_hook(
+            &self,
+            attestation: &Attestation,
+            now_ms: u64,
+            timing: &DispatchTiming,
+            tool_boundary: bool,
+        ) -> Result<HookSelection, String> {
+            let drained =
+                self.local
+                    .drain_hook(attestation, self.now(now_ms), timing, tool_boundary);
+            drop(self.leaving.lock().unwrap().take());
+            drained
+        }
+
+        /// Reserves beside pulled bytes through the store, then closes a
+        /// leaving hook's socket.
+        fn drain_hook_reserving(
+            &self,
+            attestation: &Attestation,
+            now_ms: u64,
+            timing: &DispatchTiming,
+            tool_boundary: bool,
+            reserved_wire_bytes: usize,
+        ) -> Result<HookSelection, String> {
+            let drained = self.local.drain_hook_reserving(
+                attestation,
+                self.now(now_ms),
+                timing,
+                tool_boundary,
+                reserved_wire_bytes,
+            );
+            drop(self.leaving.lock().unwrap().take());
+            drained
+        }
+
+        /// Records the outcome in the store.
+        fn record_outcome(
+            &self,
+            delivery: &DeliveryRef,
+            outcome: Outcome,
+            now_ms: u64,
+        ) -> Result<(), String> {
+            self.local
+                .record_outcome(delivery, outcome, self.now(now_ms))
+        }
+
+        /// Records the evidence in the store.
+        fn record_evidence(
+            &self,
+            delivery: &DeliveryRef,
+            member: &(String, String),
+            tier: EvidenceTier,
+            detail: &str,
+            now_ms: u64,
+        ) -> Result<(), String> {
+            self.local
+                .record_evidence(delivery, member, tier, detail, self.now(now_ms))
+        }
+    }
+
+    /// A channel delivering through a fresh [`StoreSink`].
+    fn queued_channel() -> (Arc<StoreSink>, ChannelState) {
+        let sink = StoreSink::queued();
+        let channel = channel(Arc::clone(&sink));
+        (sink, channel)
+    }
+
+    /// Plays one root `UserPromptSubmit` pull hook on a fresh queued channel:
+    /// `adjust` changes the plan's timing before the exchange, `epoch` is the
+    /// binding's epoch read after the wait (see [`serve_completed`]), and the
+    /// completion carries an `ok` reply (item `brief`, cookie `m1`) and an
+    /// `empty` one (cookie `q1`). Returns the lines the hook received, the
+    /// queued push's states and which planned pulls have a stored cookie.
+    fn contended(
+        adjust: impl FnOnce(&mut Planned<'_>),
+        epoch: impl FnOnce(&mut Option<UnixStream>) -> Option<u64>,
+    ) -> (Vec<HookReply>, (DeliveryState, String), Vec<bool>) {
+        let (sink, channel) = queued_channel();
+        let state = channel.pull.as_deref().unwrap();
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = draining();
+        let plan = || {
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .unwrap()
+        };
+        let mut planned = plan();
+        adjust(&mut planned);
+        let pulls = &planned.plan().pulls;
+        let sent = vec![
+            reply(&pulls[0], PullStatus::Ok, &["brief"], cookie("m1")),
+            reply(&pulls[1], PullStatus::Empty, &[], cookie("q1")),
+        ];
+        let lines = serve_completed(&channel, planned, sent, false, epoch);
+        let stored = plan()
+            .plan()
+            .pulls
+            .iter()
+            .map(|pull| pull.request.last_delivered.is_some())
+            .collect();
+        (lines, sink.queued_state(), stored)
+    }
+
+    /// A completion that arrived on time stays timely while the epoch read
+    /// waits on a busy registry past the due time: the reply carries the pulled
+    /// item and the ready push, and the epoch read after the wait decides
+    /// freshness, so a binding that changed meanwhile gets the push alone.
+    /// Controls deliver nothing and keep the push queued: a late completion
+    /// (its epoch is never read), a client that leaves during the read, and a
+    /// read that outlasts the safe reply time.
+    #[test]
+    fn registry_contention_after_a_timely_completion_keeps_pull_and_push() {
+        let pause = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+        let abandoned = |lines: &[HookReply]| {
+            matches!(
+                lines,
+                [HookReply::Plan(_), HookReply::Channel(ChannelResponse::Ok)]
+            )
+        };
+        let queued = (DeliveryState::Unhanded, "none".to_owned());
+        // Due 300 ms after sending; the read takes 400 ms, well inside the
+        // event's 6500 ms ceiling.
+        let soon = |planned: &mut Planned<'_>| planned.plan.deadline_ms = 50;
+        let (lines, (_, attempt), stored) = contended(soon, |_| {
+            pause(400);
+            Some(3)
+        });
+        assert!(matches!(
+            lines.as_slice(),
+            [
+                HookReply::Plan(_),
+                HookReply::Channel(ChannelResponse::Inject { stdout, .. })
+            ] if stdout.contains("brief") && stdout.contains("queued push")
+        ));
+        // Handed in the reply; this hook sends no flush confirmation.
+        assert_eq!(attempt, "outcome_unknown");
+        assert_eq!(stored, [false, true]);
+        // The binding moved on during the wait: no stale pulled item.
+        let (lines, _, stored) = contended(soon, |_| {
+            pause(400);
+            Some(4)
+        });
+        assert!(matches!(
+            lines.as_slice(),
+            [
+                HookReply::Plan(_),
+                HookReply::Channel(ChannelResponse::Inject { stdout, .. })
+            ] if !stdout.contains("brief") && stdout.contains("queued push")
+        ));
+        assert_eq!(stored, [false, false]);
+        // Late: the budget ran out before the completion arrived.
+        let late = |planned: &mut Planned<'_>| {
+            planned.budget_end = Instant::now()
+                .checked_sub(Duration::from_millis(REPORT_MARGIN_MS + 1))
+                .unwrap();
+        };
+        let (lines, states, stored) =
+            contended(late, |_| unreachable!("a late completion reads no epoch"));
+        assert!(abandoned(&lines));
+        assert_eq!((states, stored), (queued.clone(), vec![false, false]));
+        // The client leaves during the read.
+        let (lines, states, stored) = contended(
+            |_| {},
+            |hook| {
+                drop(hook.take());
+                Some(3)
+            },
+        );
+        assert!(abandoned(&lines));
+        assert_eq!((states, stored), (queued.clone(), vec![false, false]));
+        // The read outlasts the safe reply time: the budget end plus the
+        // report margin, 350 ms away, is also the due time here.
+        let tight = |planned: &mut Planned<'_>| {
+            planned.budget_end = Instant::now() + Duration::from_millis(100);
+        };
+        let (lines, states, stored) = contended(tight, |_| {
+            pause(450);
+            Some(3)
+        });
+        assert!(abandoned(&lines));
+        assert_eq!((states, stored), (queued, vec![false, false]));
+    }
+
+    /// A hook that leaves while its push frames are reserved was sent no reply
+    /// byte: the frames are recorded known unsent, so core requeues them; no
+    /// pulled cookie is written; and once core's retry delay has passed the
+    /// next live hook receives and confirms the same event. Covered: a pull
+    /// hook that left after the exchange's own liveness check, and a plain
+    /// hook whose socket closed entirely, which a reply write would hit.
+    #[test]
+    fn a_hook_leaving_during_reservation_keeps_its_push_queued() {
+        let (sink, channel) = queued_channel();
+        let state = channel.pull.as_deref().unwrap();
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = draining();
+        let plan = || {
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .unwrap()
+        };
+        let peer = crate::os::PeerIdentity {
+            pid: std::process::id(),
+            uid: 0,
+        };
+        let deferred = (DeliveryState::Unhanded, "known_unsent".to_owned());
+        // The pull hook is still there after the exchange, then leaves while
+        // custody reserves: nothing follows the plan.
+        let planned = plan();
+        let sent = vec![reply(
+            &planned.plan().pulls[0],
+            PullStatus::Ok,
+            &["brief"],
+            cookie("m1"),
+        )];
+        let lines = serve_completed(&channel, planned, sent, false, |hook| {
+            *sink.leaving.lock().unwrap() = hook.take();
+            Some(3)
+        });
+        assert!(matches!(lines.as_slice(), [HookReply::Plan(_)]), "no reply");
+        assert_eq!(sink.queued_state(), deferred);
+        assert!(plan().plan().pulls[0].request.last_delivered.is_none());
+        // Past the retry delay, a plain hook's socket closes entirely.
+        sink.ahead_ms.fetch_add(5_000, Ordering::SeqCst);
+        let (daemon, hook) = UnixStream::pair().unwrap();
+        *sink.leaving.lock().unwrap() = Some(hook);
+        let mut writer = daemon.try_clone().unwrap();
+        let mut reader = BufReader::new(daemon);
+        reply_hook(
+            &channel,
+            peer,
+            Harness::CLAUDE_CODE,
+            &root,
+            Step::Plain,
+            &mut reader,
+            &mut writer,
+        );
+        assert_eq!(sink.queued_state(), deferred);
+        // The next live hook gets the same event and confirms it.
+        sink.ahead_ms.fetch_add(5_000, Ordering::SeqCst);
+        let (daemon, hook) = UnixStream::pair().unwrap();
+        let live = std::thread::spawn(move || {
+            let mut reader = BufReader::new(hook.try_clone().unwrap());
+            let HookReply::Channel(ChannelResponse::Inject { stdout, digest }) =
+                received(&mut reader)
+            else {
+                panic!("expected a context reply");
+            };
+            assert_eq!(sha256_hex(stdout.as_bytes()), digest);
+            let mut line = serde_json::to_vec(&ChannelRequest::Flushed { digest }).unwrap();
+            line.push(b'\n');
+            let mut hook = hook;
+            hook.write_all(&line).unwrap();
+            // Present until the daemon has recorded the outcome.
+            let _ = reader.read_to_end(&mut Vec::new());
+            stdout
+        });
+        let mut writer = daemon.try_clone().unwrap();
+        let mut reader = BufReader::new(daemon);
+        reply_hook(
+            &channel,
+            peer,
+            Harness::CLAUDE_CODE,
+            &root,
+            Step::Plain,
+            &mut reader,
+            &mut writer,
+        );
+        drop((reader, writer));
+        assert!(live.join().unwrap().contains("queued push"));
+        assert_eq!(
+            sink.queued_state(),
+            (DeliveryState::HookSubmitted, "hook_submitted".to_owned())
+        );
     }
 
     /// A configuration with a `search_v1` producer for Bash and Grep (order
