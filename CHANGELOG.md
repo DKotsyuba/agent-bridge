@@ -53,9 +53,11 @@ source, and the crates are not published to crates.io.
 - A hook retried after a typed busy refusal carries optional `spent_ms`
   (milliseconds on its monotonic clock since the first attempt) in its Pull
   offer, and the daemon deducts it from the event ceiling without changing first
-  offers, older hooks or legacy plain Push. Push frames reserved before a hook
-  disconnects, or expired before its reply, are deferred known_unsent so they
-  stay queued. See [Pull configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
+  offers, older hooks or legacy plain Push. A reserved push frame past its
+  handoff deadline, or left by a disconnecting hook before any reply byte, is
+  deferred known_unsent through core's normal retry and expiry rules; expiry
+  never permits redelivery. See
+  [Pull configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
 
 ## [0.10.3] - 2026-12-06
 
