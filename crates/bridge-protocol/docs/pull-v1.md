@@ -28,7 +28,7 @@ Bridge alone delivers context. A pull producer only answers the request it recei
 | `max_bytes` | Integer 1–65536; ceiling on the total UTF-8 bytes of all reply item texts. |
 | `event` | `{name, source?}`: native hook event name and optional source, each 1–64 bytes without control characters. |
 | `actor` | `{address, harness, role, context_gen}`: canonical four-component native address as in [wire v1](wire-v1.md#scalar-values-canonicalization-and-secrets) (uppercase escapes, re-encoding unchanged); `harness` equals the address harness component; `role` 1–64 bytes without control characters; `context_gen` integer 0–i64::MAX. |
-| `last_delivered` | Optional `{cookie?, same_context}`. `cookie` is the producer's stored cookie (absent or `null`: none stored). `same_context` is true iff Bridge holds a stored cookie that was committed in the actor's current `context_gen`; false when no cookie is stored or the last committed cookie belongs to an earlier generation. |
+| `last_delivered` | Optional `{cookie?, same_context}`. `cookie` is the producer's stored cookie (absent or `null`: none stored). `same_context` is true iff Bridge holds a stored cookie committed in the actor's current epoch and `context_gen`; false when no cookie is stored or the last committed cookie belongs to an earlier epoch or generation. |
 | `native` | Object of at most 32 projected keys, each 1–64 bytes without control characters; values are opaque JSON. |
 
 Unknown request fields are ignored at every object level, so Bridge can extend the request additively. Missing required fields and invalid known fields are rejected. The request frame is at most 524288 bytes.
@@ -54,16 +54,16 @@ Status combinations:
 
 The total item text is at most the request's `max_bytes` (and never more than 65536 bytes); oversize is refused, never truncated. Unknown fields in the reply, its items or with a non-integer value in `diag` are rejected. The reply frame is at most 262144 bytes.
 
-## Cookie commit and context generation
+## Cookie commit, epoch and context generation
 
 Cookie persistence is Bridge's decision, not the producer's. These rules are normative for the future Bridge daemon and hook consumer; daemon and hook integration is pending, so they are protocol-only today.
 
 - Bridge commits a cookie update only when the producer exits with status 0 within `deadline_ms` and the reply is valid. Producer stderr is discarded.
-- For `ok`, the commit happens only after every included item is verified `Flushed` into the actor's native context. A budget drop or an unverified flush commits nothing.
+- For `ok`, the commit happens only after the authenticated hook reports `Flushed` for an acknowledged stdout envelope that contains all of that producer's items. `Flushed` means the matching stdout envelope was written and flushed and its digest checked; it is only hook submission and never establishes host context observation or processing. A budget drop, a missing item in the acknowledged envelope or an unverified flush commits nothing.
 - For `empty`, there are no items and the commit happens immediately once the reply is valid and the exit requirement above holds.
 - `unavailable`, `shadow` mode, a missing, stale, revoked or late reply, a nonzero exit or any error never commits a cookie update.
-- The commit is a compare-and-swap on the actor's generation/epoch: it applies only while the actor's current generation still matches the request's `actor.context_gen`.
-- `cookie` absent retains the stored cookie without refreshing its generation; `null` clears it; a string replaces it, recorded in the current actor generation.
+- The commit is a compare-and-swap on the actor's epoch and context generation: it applies only while both the actor's current epoch and its current context generation still match the epoch and the request's `actor.context_gen` under which the request was issued.
+- `cookie` absent retains the stored cookie without refreshing its epoch or generation; `null` clears it; a string replaces it, recorded in the current actor epoch and generation.
 
 ## Normative examples
 
@@ -83,7 +83,7 @@ Replies:
 {"protocol":"bridge.pull.v1","request_id":"ev-0001:producer-a","status":"unavailable","diag":{"code":"service_down","ms":2400}}
 ```
 
-The second reply keeps the stored cookie (key absent). The third reply follows a request whose `last_delivered` was `{"cookie":"q:9f2a","same_context":false}`: the producer re-delivers after the context changed and replaces the cookie.
+The second reply keeps the stored cookie (key absent). The third reply follows a request whose `last_delivered` was `{"cookie":"q:9f2a","same_context":false}`: the producer re-delivers after the context epoch or generation changed and replaces the cookie.
 
 ## Rust API
 
