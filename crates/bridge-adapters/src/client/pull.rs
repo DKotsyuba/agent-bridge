@@ -59,6 +59,9 @@ const MAX_PLAN_FIELDS: usize = 32;
 /// Largest plan `event_key`, in bytes.
 const MAX_EVENT_KEY_BYTES: usize = 64;
 
+/// Largest projected tool-input value, in bytes; a longer value is omitted.
+const MAX_TOOL_INPUT_BYTES: usize = 4096;
+
 /// Most producers one group may run; they all run at once.
 pub const MAX_PULL_CHILDREN: usize = 5;
 
@@ -183,7 +186,9 @@ impl PullFailure {
 /// Checks a daemon plan against what this hook itself knows and asked for, and
 /// returns one job per planned producer with `request.native` projected from
 /// the hook's own `payload` ([`project_native`]: string selectors only, never
-/// `prompt`, `tool_input` or `tool_response`).
+/// `prompt`, a whole `tool_input` or `tool_response`). The only tool input ever
+/// projected is the narrow, reserved one of [`tool_input_projection`], for at
+/// most one producer per matched tool.
 ///
 /// The plan is refused whole, so nothing runs, unless: the harness is Claude
 /// Code or Codex; the plan deadline is 1..=[`MAX_PULL_DEADLINE_MS`]; it names
@@ -233,6 +238,7 @@ pub(crate) fn plan_jobs(
         .any(|key| payload.get(key).is_some_and(|value| !value.is_null()));
     let first = &plan.pulls[0].request;
     let mut jobs: Vec<PullJob> = Vec::with_capacity(plan.pulls.len());
+    let mut tools: Vec<&str> = Vec::new();
     for pull in &plan.pulls {
         let request = &pull.request;
         if plan.pulls[..jobs.len()]
@@ -277,8 +283,18 @@ pub(crate) fn plan_jobs(
         {
             return Err("plan command or fields out of bounds");
         }
+        let tool = tool_input_projection(&pull.fields, harness, request, payload)?;
         let mut request = request.clone();
         request.native = project_native(payload, &pull.fields);
+        if let Some((tool, tool_input)) = tool {
+            if tools.contains(&tool) {
+                return Err("plan names more than one producer for one tool");
+            }
+            tools.push(tool);
+            if let Some(tool_input) = tool_input {
+                request.native.insert("tool_input".into(), tool_input);
+            }
+        }
         if request.validate().is_err() {
             return Err("projected request is invalid");
         }
@@ -289,6 +305,109 @@ pub(crate) fn plan_jobs(
         });
     }
     Ok(jobs)
+}
+
+/// The narrow tool input a planned producer reserved with its `fields`, built
+/// only from this hook's own payload, never sent to the daemon and never
+/// logged. Returns the matched tool (`None` without a tool portion) and the
+/// `tool_input` object to project (`None` when nothing may be projected).
+///
+/// A field starting with `tool_match`, `tool_input.` or `tool_response.` makes
+/// a tool portion; without one the plan's projection is unchanged (bare
+/// `tool_input` and `tool_response` stay unprojected as before). Within a tool
+/// portion, every field starting with `tool_match`, `tool_input` or
+/// `tool_response` must form exactly one of these sets, besides ordinary
+/// selectors and with no field repeated:
+///
+/// - `tool_match:Bash`, `tool_input.command`, `tool_name`;
+/// - `tool_match:Grep`, `tool_input.pattern`, `tool_input.path`, `tool_name`.
+///
+/// The event must also be a Claude Code root `PreToolUse`: harness
+/// `claude-code`, request and payload event `PreToolUse`, role `root`, no
+/// child marker, a nonblank string `tool_use_id`, and a payload `tool_name`
+/// equal to the matched tool.
+///
+/// Values are all or nothing: the object holds `command`, or `pattern` and,
+/// when the payload has it, `path`, each a nonblank string of at most
+/// [`MAX_TOOL_INPUT_BYTES`] UTF-8 bytes. A missing `command` or `pattern`, or
+/// any present value that is not such a string, omits the whole object, so a
+/// pattern is never projected without the path the tool was given.
+///
+/// # Errors
+///
+/// A static, value-free reason when the fields are malformed or do not match
+/// this event; the caller refuses the whole plan.
+fn tool_input_projection(
+    fields: &[String],
+    harness: Harness,
+    request: &PullRequestV1,
+    payload: &serde_json::Value,
+) -> Result<Option<(&'static str, Option<serde_json::Value>)>, &'static str> {
+    let tool_field = |field: &&String, prefixes: &[&str]| {
+        prefixes.iter().any(|prefix| field.starts_with(prefix))
+    };
+    if !fields
+        .iter()
+        .any(|field| tool_field(&field, &["tool_match", "tool_input.", "tool_response."]))
+    {
+        return Ok(None);
+    }
+    // Inside a tool portion the bare names count too, so a whole input or
+    // response can never ride along.
+    let mut portion: Vec<&str> = fields
+        .iter()
+        .filter(|field| tool_field(field, &["tool_match", "tool_input", "tool_response"]))
+        .map(String::as_str)
+        .collect();
+    portion.sort_unstable();
+    let (tool, keys): (&'static str, &[&str]) = match portion[..] {
+        ["tool_input.command", "tool_match:Bash"] => ("Bash", &["command"]),
+        ["tool_input.path", "tool_input.pattern", "tool_match:Grep"] => {
+            ("Grep", &["pattern", "path"])
+        }
+        _ => return Err("plan tool fields are not an exact supported set"),
+    };
+    if fields
+        .iter()
+        .enumerate()
+        .any(|(index, field)| fields[..index].contains(field))
+        || !fields.iter().any(|field| field == "tool_name")
+    {
+        return Err("plan tool fields repeat or lack tool_name");
+    }
+    let text = |field: &str| payload.get(field).and_then(serde_json::Value::as_str);
+    let child_marked = ["agent_id", "agent_transcript_path"]
+        .iter()
+        .any(|key| payload.get(key).is_some_and(|value| !value.is_null()));
+    if harness != Harness::CLAUDE_CODE
+        || request.event.name != "PreToolUse"
+        || text("hook_event_name") != Some("PreToolUse")
+        || request.actor.role != "root"
+        || child_marked
+        || text("tool_use_id").is_none_or(|id| id.trim().is_empty())
+        || text("tool_name") != Some(tool)
+    {
+        return Err("plan tool input does not match the hook event");
+    }
+    // The first key (`command`, `pattern`) is required; later keys are
+    // optional when absent. Any present value must be valid, or nothing is
+    // projected.
+    let input = payload
+        .get("tool_input")
+        .and_then(serde_json::Value::as_object);
+    let mut projected = serde_json::Map::new();
+    for (index, key) in keys.iter().enumerate() {
+        match input.and_then(|input| input.get(*key)) {
+            None if index > 0 => {}
+            Some(serde_json::Value::String(value))
+                if !value.trim().is_empty() && value.len() <= MAX_TOOL_INPUT_BYTES =>
+            {
+                projected.insert((*key).to_owned(), value.as_str().into());
+            }
+            _ => return Ok(Some((tool, None))),
+        }
+    }
+    Ok(Some((tool, Some(serde_json::Value::Object(projected)))))
 }
 
 /// The `pull_complete` results of `plan`: one per planned producer, in plan
@@ -967,5 +1086,273 @@ mod tests {
         assert!(results[0].reply.is_some() && results[0].failure.is_none());
         assert_eq!(results[1].failure, Some(wire::PullFailure::ReplyOversize));
         assert_eq!(results[2].failure, Some(wire::PullFailure::ReplyInvalid));
+    }
+
+    /// A Claude Code root `PreToolUse` payload for `tool` with `input`, plus
+    /// fields that must never be projected.
+    fn tool_payload(tool: &str, input: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "session-1",
+            "tool_name": tool,
+            "tool_use_id": "call-1",
+            "tool_input": input,
+            "prompt": "private prompt",
+            "tool_response": "private response",
+        })
+    }
+
+    /// The exact reserved field set of `tool` with the ordinary `tool_name`
+    /// and `tool_use_id` selectors.
+    fn tool_fields(tool: &str) -> Vec<String> {
+        let reserved: &[&str] = match tool {
+            "Bash" => &["tool_match:Bash", "tool_input.command"],
+            _ => &["tool_match:Grep", "tool_input.pattern", "tool_input.path"],
+        };
+        ["tool_name", "tool_use_id"]
+            .iter()
+            .chain(reserved)
+            .map(|field| (*field).to_owned())
+            .collect()
+    }
+
+    /// A one-producer Claude Code root `PreToolUse` plan with `fields`.
+    fn tool_plan(fields: Vec<String>) -> PullPlan {
+        let mut request = request("ev-1:nudge", 1500);
+        request.event.name = "PreToolUse".into();
+        request.actor.address = "local/claude-code/store-a/session-1".into();
+        request.actor.harness = "claude-code".into();
+        PullPlan {
+            event_key: "ev-1".into(),
+            deadline_ms: 2000,
+            pulls: vec![wire::PlannedPull {
+                producer: "nudge".into(),
+                argv: vec![sh().to_str().unwrap().into()],
+                fields,
+                request,
+            }],
+        }
+    }
+
+    /// The single job's projected `native` for `plan` and `payload`.
+    fn projected(
+        plan: &PullPlan,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, &'static str> {
+        plan_jobs(plan, Harness::CLAUDE_CODE, payload).map(|mut jobs| jobs.remove(0).request.native)
+    }
+
+    /// Bash projects only `command` and Grep only `pattern` and an optional
+    /// `path`, beside the ordinary selectors; no other input key, the prompt
+    /// or the tool response is ever copied.
+    #[test]
+    fn exact_tool_plans_project_only_selected_input_keys() {
+        let bash = tool_payload(
+            "Bash",
+            serde_json::json!({"command": "cargo test", "description": "private", "timeout": 5}),
+        );
+        let native = projected(&tool_plan(tool_fields("Bash")), &bash).unwrap();
+        assert_eq!(
+            serde_json::Value::Object(native),
+            serde_json::json!({
+                "tool_name": "Bash",
+                "tool_use_id": "call-1",
+                "tool_input": {"command": "cargo test"},
+            })
+        );
+        let grep = tool_payload(
+            "Grep",
+            serde_json::json!({"pattern": "fn main", "path": "/work/src", "glob": "*.rs"}),
+        );
+        let native = projected(&tool_plan(tool_fields("Grep")), &grep).unwrap();
+        assert_eq!(
+            native["tool_input"],
+            serde_json::json!({"pattern": "fn main", "path": "/work/src"})
+        );
+        // An absent Grep path is legitimately optional.
+        let no_path = tool_payload("Grep", serde_json::json!({"pattern": "fn main"}));
+        let native = projected(&tool_plan(tool_fields("Grep")), &no_path).unwrap();
+        assert_eq!(
+            native["tool_input"],
+            serde_json::json!({"pattern": "fn main"})
+        );
+        // A value of exactly the bound is kept.
+        let bound = tool_payload("Bash", serde_json::json!({"command": "x".repeat(4096)}));
+        let native = projected(&tool_plan(tool_fields("Bash")), &bound).unwrap();
+        assert_eq!(
+            native["tool_input"]["command"].as_str().unwrap().len(),
+            4096
+        );
+    }
+
+    /// A missing, blank, non-string or oversized required value, or any present
+    /// but invalid optional one, omits the whole `tool_input` while the
+    /// producer still runs with its ordinary selectors.
+    #[test]
+    fn invalid_tool_values_omit_the_whole_input() {
+        let cases = [
+            ("Bash", serde_json::json!({})),
+            ("Bash", serde_json::json!({"command": "  "})),
+            ("Bash", serde_json::json!({"command": ["cargo"]})),
+            ("Bash", serde_json::json!({"command": "é".repeat(2049)})),
+            ("Grep", serde_json::json!({"path": "/work"})),
+            ("Grep", serde_json::json!({"pattern": "fn", "path": 7})),
+            ("Grep", serde_json::json!({"pattern": "fn", "path": null})),
+            ("Grep", serde_json::json!({"pattern": "fn", "path": ""})),
+            (
+                "Grep",
+                serde_json::json!({"pattern": "fn", "path": "p".repeat(4097)}),
+            ),
+            ("Grep", serde_json::json!("not an object")),
+        ];
+        for (tool, input) in cases {
+            let native =
+                projected(&tool_plan(tool_fields(tool)), &tool_payload(tool, input)).unwrap();
+            assert!(
+                !native.contains_key("tool_input"),
+                "{tool} input was projected"
+            );
+            assert_eq!(native["tool_name"], tool);
+        }
+    }
+
+    /// Every other tool field set, harness, event, role, child marker, call id
+    /// or tool mismatch refuses the whole plan.
+    #[test]
+    fn mismatched_tool_plans_are_refused_whole() {
+        let bash = || tool_payload("Bash", serde_json::json!({"command": "ls"}));
+        let with = |extra: &[&str]| {
+            let mut fields = tool_fields("Bash");
+            fields.extend(extra.iter().map(|field| (*field).to_owned()));
+            tool_plan(fields)
+        };
+        let without = |missing: &str| {
+            let mut fields = tool_fields("Grep");
+            fields.retain(|field| field != missing);
+            tool_plan(fields)
+        };
+        let refused = [
+            (
+                "selector without match",
+                tool_plan(vec!["tool_name".into(), "tool_input.command".into()]),
+                bash(),
+            ),
+            (
+                "match without selector",
+                without("tool_input.pattern"),
+                tool_payload("Grep", serde_json::json!({"pattern": "x"})),
+            ),
+            (
+                "grep without path selector",
+                without("tool_input.path"),
+                tool_payload("Grep", serde_json::json!({"pattern": "x"})),
+            ),
+            (
+                "missing tool_name",
+                {
+                    let mut fields = tool_fields("Bash");
+                    fields.retain(|field| field != "tool_name");
+                    tool_plan(fields)
+                },
+                bash(),
+            ),
+            ("duplicate selector", with(&["tool_input.command"]), bash()),
+            ("duplicate plain field", with(&["tool_name"]), bash()),
+            ("second match", with(&["tool_match:Grep"]), bash()),
+            (
+                "wildcard",
+                tool_plan(vec![
+                    "tool_name".into(),
+                    "tool_match:*".into(),
+                    "tool_input.command".into(),
+                ]),
+                bash(),
+            ),
+            (
+                "lowercase tool",
+                tool_plan(vec![
+                    "tool_name".into(),
+                    "tool_match:bash".into(),
+                    "tool_input.command".into(),
+                ]),
+                bash(),
+            ),
+            (
+                "unsupported tool",
+                tool_plan(vec![
+                    "tool_name".into(),
+                    "tool_match:Read".into(),
+                    "tool_input.file_path".into(),
+                ]),
+                tool_payload("Read", serde_json::json!({"file_path": "/x"})),
+            ),
+            ("foreign key", with(&["tool_input.description"]), bash()),
+            ("whole input", with(&["tool_input"]), bash()),
+            ("response", with(&["tool_response.stdout"]), bash()),
+            (
+                "tool mismatch",
+                tool_plan(tool_fields("Bash")),
+                tool_payload("Grep", serde_json::json!({"pattern": "x"})),
+            ),
+        ];
+        for (name, plan, payload) in refused {
+            assert!(projected(&plan, &payload).is_err(), "{name} was accepted");
+        }
+        type Mutation = fn(&mut PullPlan, &mut serde_json::Value);
+        let mutations: [(&str, Mutation); 6] = [
+            ("child role", |plan, _| {
+                plan.pulls[0].request.actor.role = "child".into()
+            }),
+            ("child marker", |_, payload| {
+                payload["agent_id"] = "child-1".into()
+            }),
+            ("blank call id", |_, payload| {
+                payload["tool_use_id"] = " ".into()
+            }),
+            ("missing call id", |_, payload| {
+                payload.as_object_mut().unwrap().remove("tool_use_id");
+            }),
+            ("post tool", |plan, payload| {
+                plan.pulls[0].request.event.name = "PostToolUse".into();
+                payload["hook_event_name"] = "PostToolUse".into();
+            }),
+            ("second producer", |plan, _| {
+                let mut second = plan.pulls[0].clone();
+                second.producer = "nudge-two".into();
+                second.request.request_id = "ev-1:nudge-two".into();
+                plan.pulls.push(second);
+            }),
+        ];
+        for (name, mutate) in mutations {
+            let (mut plan, mut payload) = (tool_plan(tool_fields("Bash")), bash());
+            mutate(&mut plan, &mut payload);
+            assert!(projected(&plan, &payload).is_err(), "{name} was accepted");
+        }
+        // Codex never projects tool input, even with the exact field set.
+        let mut codex = tool_plan(tool_fields("Bash"));
+        codex.pulls[0].request.actor.address = "local/codex/store-a/session-1".into();
+        codex.pulls[0].request.actor.harness = "codex".into();
+        assert!(plan_jobs(&codex, Harness::CODEX, &bash()).is_err());
+    }
+
+    /// A plan without a tool portion keeps the generic projection: a
+    /// `PreToolUse` producer listing only ordinary selectors receives no tool
+    /// input, as before.
+    #[test]
+    fn plans_without_a_tool_portion_are_unchanged() {
+        let payload = tool_payload("Bash", serde_json::json!({"command": "ls"}));
+        let native = projected(
+            &tool_plan(vec![
+                "tool_name".into(),
+                "tool_use_id".into(),
+                "prompt".into(),
+            ]),
+            &payload,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::Value::Object(native),
+            serde_json::json!({"tool_name": "Bash", "tool_use_id": "call-1"})
+        );
     }
 }
