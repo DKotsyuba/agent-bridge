@@ -327,18 +327,21 @@ The initial hook frame carries only registry selectors and never raw
 projects the receipt from its own payload and sends it only to the one matched
 producer; the plan names only `tool_match:<tool>` and
 `tool_response.run_bind_v1`, the daemon never parses, stores or logs the
-receipt, and other producers receive none of it. Machine success wrappers include direct content-block arrays, MCP result
-objects, raw structured objects, and Codex JSON-encoded complete MCP result
-strings with `content` or `structuredContent`; human text is ignored, agreeing
-mirrors are accepted, and conflicting mirrors, duplicate keys, failed or
-uncertain envelopes and malformed/empty/oversized batches give no receipt whole
-(an inexact `start_batch` entry is marked at its position). Within the ordinary
-64 KiB input limit, duplicate native hook keys suppress only the projected
-receipt while the event proceeds; above 64 KiB, strict decoding rejects the
-whole event before exchange. The producer still runs with its ordinary call
-selectors. A plan with wrong fields, tool, host, role, child marker, session or
-call id is refused whole, and a hook predating the projection refuses it too,
-so nothing runs and queued push waits.
+receipt, and other producers receive none of it. Machine success wrappers
+include direct content-block arrays, MCP result objects, raw structured
+objects, and Codex JSON-encoded complete MCP result strings with `content` or
+`structuredContent`; human text is ignored and agreeing mirrors are accepted.
+Conflicting mirrors, failed or uncertain envelopes, and malformed, empty or
+oversized batches give no receipt whole while the event proceeds and the
+matched producer runs with its ordinary call selectors (an inexact
+`start_batch` entry is marked at its position). Duplicate handling differs by
+size: within the ordinary 64 KiB input limit, duplicate native hook keys
+suppress only the projected receipt and the matched producer still runs with
+its ordinary call selectors; above 64 KiB, duplicate native keys are rejected
+by strict decoding before exchange, so the event is refused and nothing runs.
+A plan with wrong fields, tool, host, role, child marker, session or call id
+is refused whole, and a hook predating the projection refuses it too, so
+nothing runs and queued push waits.
 
 Input limits are layered: ordinary native hook input is capped at 64 KiB. Only
 an opted-in Claude Code or Codex hook with a valid `--pull-gen <G>` has a
