@@ -16,7 +16,9 @@ use std::{
     collections::BTreeMap,
     fmt,
     io::{self, Read, Write},
-    time::Instant,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 /// Exact protocol tag carried by every request and reply.
@@ -73,7 +75,8 @@ pub struct PullEvent {
 }
 
 /// Recipient session as identified by Bridge; an identifier, never an authority.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Debug output redacts the address, which names the native session.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullActor {
     /// Canonical four-component native address (see the wire v1 grammar).
     pub address: String,
@@ -83,6 +86,17 @@ pub struct PullActor {
     pub role: String,
     /// Bridge context generation; increases when the native context is replaced.
     pub context_gen: u64,
+}
+impl fmt::Debug for PullActor {
+    /// Shows harness, role and generation; the native session address stays private.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PullActor")
+            .field("address", &"<redacted>")
+            .field("harness", &self.harness)
+            .field("role", &self.role)
+            .field("context_gen", &self.context_gen)
+            .finish()
+    }
 }
 
 /// Opaque producer state, 1–2048 control-free bytes; Debug never shows content.
@@ -118,7 +132,10 @@ pub struct PullLastDelivered {
     /// Stored cookie; absent (or `null`) means Bridge holds no cookie.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookie: Option<PullCookie>,
-    /// True iff the last delivery is still in the actor's current native context.
+    /// True iff Bridge committed the stored cookie in the actor's current context
+    /// generation (`actor.context_gen`), so the content it describes is still in the
+    /// actor's native context. False means that content may be gone (for example
+    /// after a compaction) and should be delivered again.
     pub same_context: bool,
 }
 
@@ -126,7 +143,8 @@ pub struct PullLastDelivered {
 ///
 /// Decoding ignores unknown fields at every object level so Bridge can extend the
 /// request additively; duplicate keys anywhere are still rejected. Debug output
-/// redacts the cookie and the whole `native` object.
+/// redacts the opaque request ID, the actor address, the cookie and the whole
+/// `native` object.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PullRequestV1 {
     /// Protocol tag, exactly `bridge.pull.v1`.
@@ -196,10 +214,11 @@ impl PullRequestV1 {
     }
 }
 impl fmt::Debug for PullRequestV1 {
-    /// Shows identifiers and bounds only; cookie and native fields stay private.
+    /// Shows mode, bounds and event only; request ID, session address, cookie and
+    /// native fields stay private.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PullRequestV1")
-            .field("request_id", &self.request_id)
+            .field("request_id", &"<redacted>")
             .field("mode", &self.mode)
             .field("deadline_ms", &self.deadline_ms)
             .field("max_bytes", &self.max_bytes)
@@ -400,7 +419,7 @@ impl<'de> Deserialize<'de> for PullDiag {
 }
 
 /// One producer reply (producer stdout). Unknown fields are rejected at every
-/// level; Debug output redacts item text and the cookie.
+/// level; Debug output redacts the opaque request ID, item text and the cookie.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PullReplyV1 {
@@ -483,10 +502,10 @@ impl PullReplyV1 {
     }
 }
 impl fmt::Debug for PullReplyV1 {
-    /// Shows identifiers, status, item kinds and diagnostics; no text or cookie.
+    /// Shows status, item kinds and diagnostics; no request ID, text or cookie.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PullReplyV1")
-            .field("request_id", &self.request_id)
+            .field("request_id", &"<redacted>")
             .field("status", &self.status)
             .field("items", &self.items)
             .field("cookie", &self.cookie)
@@ -620,18 +639,71 @@ impl std::error::Error for PullServeError {}
 /// `max_bytes`), written to `output` as one LF-terminated line and flushed.
 /// `diag.ms` is the elapsed time since the call started. Returns the written status.
 /// On any request or reply error nothing is written and the handler's effects are
-/// the caller's; the caller chooses the process exit status.
-pub fn serve_once<R, W, F>(
+/// the caller's; the caller chooses the process exit status. This reusable form
+/// never enforces `deadline_ms` and never terminates the process; see
+/// [`serve_stdio`] for the dedicated producer process.
+pub fn serve_once<R, W, F>(input: R, output: W, handler: F) -> Result<PullStatus, PullServeError>
+where
+    R: Read,
+    W: Write,
+    F: FnOnce(&PullRequestV1) -> PullAnswer,
+{
+    serve(input, output, handler, Instant::now(), None)
+}
+
+/// Exit status of a dedicated [`serve_stdio`] process whose deadline passed.
+pub const PULL_DEADLINE_EXIT_CODE: i32 = 124;
+
+/// Serves one pull event on the process's locked stdin and stdout and enforces the
+/// request deadline by terminating the process.
+///
+/// Only for a dedicated single-purpose producer process (for example a CLI that a
+/// hook starts per event), called once. Same exchange as [`serve_once`], plus a
+/// watchdog thread that holds a wall-clock deadline measured from this call:
+/// [`MAX_PULL_DEADLINE_MS`] while the request is read (stdin must reach EOF),
+/// then the request's `deadline_ms`. When the deadline passes before the reply
+/// write has started, the process exits immediately with status
+/// [`PULL_DEADLINE_EXIT_CODE`] and writes nothing, even while the handler is
+/// still running; a handler result that arrives later is never written. If the
+/// deadline passes during an already started write, the process exits the same
+/// way and stdout may hold a truncated line without its final LF, which is not a
+/// valid reply. The bound holds without any parent: a hook parent that died
+/// leaves no late producer behind (Linux and macOS, std threads only). The
+/// `std::process::exit` path runs no destructors of other threads.
+///
+/// Otherwise this returns like [`serve_once`], after the watchdog thread has
+/// stopped and been joined, also when the handler panics. A failure to start
+/// the watchdog returns [`PullServeError::Read`] before reading, writing or
+/// running the handler.
+pub fn serve_stdio<F>(handler: F) -> Result<PullStatus, PullServeError>
+where
+    F: FnOnce(&PullRequestV1) -> PullAnswer,
+{
+    let started = Instant::now();
+    let watch = Watch::start(started + Duration::from_millis(u64::from(MAX_PULL_DEADLINE_MS)))
+        .map_err(|error| PullServeError::Read(error.kind()))?;
+    serve(
+        io::stdin().lock(),
+        io::stdout().lock(),
+        handler,
+        started,
+        Some(&watch),
+    )
+}
+
+/// Shared exchange; `watch` adds the dedicated-process deadline hooks.
+fn serve<R, W, F>(
     input: R,
     mut output: W,
     handler: F,
+    started: Instant,
+    watch: Option<&Watch>,
 ) -> Result<PullStatus, PullServeError>
 where
     R: Read,
     W: Write,
     F: FnOnce(&PullRequestV1) -> PullAnswer,
 {
-    let started = Instant::now();
     let mut frame = Vec::new();
     input
         .take(MAX_PULL_REQUEST_BYTES as u64 + 2)
@@ -641,6 +713,9 @@ where
         frame.pop();
     }
     let request = decode_pull_request(&frame).map_err(PullServeError::InvalidRequest)?;
+    if let Some(watch) = watch {
+        watch.tighten(started + Duration::from_millis(u64::from(request.deadline_ms)));
+    }
     let answer = handler(&request);
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let diag = PullDiag {
@@ -655,6 +730,9 @@ where
         .map_err(PullServeError::InvalidReply)?;
     let mut bytes = encode_pull_reply(&reply).map_err(PullServeError::InvalidReply)?;
     bytes.push(b'\n');
+    if let Some(watch) = watch {
+        watch.admit_write();
+    }
     output
         .write_all(&bytes)
         .and_then(|()| output.flush())
@@ -662,10 +740,91 @@ where
     Ok(reply.status)
 }
 
-/// [`serve_once`] on the process's locked stdin and stdout; same EOF requirement.
-pub fn serve_stdio<F>(handler: F) -> Result<PullStatus, PullServeError>
-where
-    F: FnOnce(&PullRequestV1) -> PullAnswer,
-{
-    serve_once(io::stdin().lock(), io::stdout().lock(), handler)
+/// Deadline shared by the serving thread and its watchdog. `Some` holds the
+/// running deadline; `None` means serving finished and the watchdog must stop.
+struct Deadline {
+    /// Current deadline; every exit decision is made while holding this lock, so
+    /// the serving thread and the watchdog never both terminate the process.
+    state: Mutex<Option<Instant>>,
+    /// Wakes the watchdog when the deadline tightens or serving finishes.
+    changed: Condvar,
+}
+impl Deadline {
+    /// Locks the state; the lock is never held across a panic, so poisoning is
+    /// only a formality and the inner value stays consistent.
+    fn lock(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Watchdog loop: sleeps until the deadline and terminates the process with
+    /// [`PULL_DEADLINE_EXIT_CODE`] if serving has not finished; returns once the
+    /// state becomes `None`.
+    fn watch(&self) {
+        let mut state = self.lock();
+        while let Some(deadline) = *state {
+            let now = Instant::now();
+            if now >= deadline {
+                std::process::exit(PULL_DEADLINE_EXIT_CODE);
+            }
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Owned watchdog thread of one [`serve_stdio`] call; dropping it stops and joins
+/// the thread on every return or unwind path.
+struct Watch {
+    /// State shared with the watchdog thread.
+    deadline: Arc<Deadline>,
+    /// Watchdog thread, joined on drop.
+    thread: Option<JoinHandle<()>>,
+}
+impl Watch {
+    /// Starts the watchdog with an initial deadline; fails only if the thread
+    /// cannot be spawned, in which case nothing else was started.
+    fn start(deadline: Instant) -> io::Result<Self> {
+        let shared = Arc::new(Deadline {
+            state: Mutex::new(Some(deadline)),
+            changed: Condvar::new(),
+        });
+        let watched = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("pull-deadline".into())
+            .spawn(move || watched.watch())?;
+        Ok(Self {
+            deadline: shared,
+            thread: Some(thread),
+        })
+    }
+    /// Moves the deadline earlier, never later, and wakes the watchdog.
+    fn tighten(&self, deadline: Instant) {
+        let mut state = self.deadline.lock();
+        if let Some(current) = *state {
+            *state = Some(current.min(deadline));
+        }
+        self.deadline.changed.notify_all();
+    }
+    /// Admits the reply write only before the deadline; otherwise terminates the
+    /// process with [`PULL_DEADLINE_EXIT_CODE`] without writing, so a late handler
+    /// result is never emitted.
+    fn admit_write(&self) {
+        let state = self.deadline.lock();
+        if state.is_some_and(|deadline| Instant::now() >= deadline) {
+            std::process::exit(PULL_DEADLINE_EXIT_CODE);
+        }
+    }
+}
+impl Drop for Watch {
+    /// Marks serving finished, wakes the watchdog and joins it. The watchdog never
+    /// blocks on anything but this state, so the join cannot deadlock.
+    fn drop(&mut self) {
+        *self.deadline.lock() = None;
+        self.deadline.changed.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }

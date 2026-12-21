@@ -1,9 +1,16 @@
-//! Pull v1 contract: executable fixture, strict codec bounds, redaction and the
-//! std-only `serve_once` helper over in-memory I/O.
+//! Pull v1 contract: executable fixture, strict codec bounds, redaction, the
+//! std-only `serve_once` helper over in-memory I/O, and the `serve_stdio`
+//! deadline watchdog in re-run child processes only.
 use bridge_protocol::ProtocolError;
 use bridge_protocol::pull::*;
 use serde_json::{Value, json};
-use std::{cell::Cell, io};
+use std::{
+    cell::Cell,
+    io::{self, Read, Write},
+    process::{Child, Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 /// The shared executable fixture, also readable by external consumers.
 fn fixture() -> Value {
@@ -234,6 +241,28 @@ fn diagnostics_are_payload_free() {
     for text in [format!("{request:?}"), format!("{reply:?}")] {
         assert!(!text.contains(secret), "{text}");
     }
+    // Opaque request IDs and the native session address are identity, not
+    // diagnostics: none of their parts may appear in Debug output.
+    request.request_id = "rid-marker-7f3a".into();
+    request.actor.address = "local/codex/store-marker-7f3a/session-marker-7f3a".into();
+    request.validate().unwrap();
+    let reply = PullReplyV1::for_request(
+        &request,
+        PullStatus::Empty,
+        Vec::new(),
+        PullCookieUpdate::Keep,
+        PullDiag::new("ok", 1),
+    );
+    for text in [
+        format!("{request:?}"),
+        format!("{:?}", request.actor),
+        format!("{reply:?}"),
+    ] {
+        for marker in ["rid-marker", "store-marker", "session-marker"] {
+            assert!(!text.contains(marker), "{text}");
+        }
+    }
+    assert!(format!("{:?}", request.actor).contains("codex"));
     let bad = format!("{{\"protocol\":\"{secret}\"}}");
     let error = decode_pull_request(bad.as_bytes()).unwrap_err();
     assert!(!format!("{error:?}{error}").contains(secret));
@@ -366,4 +395,142 @@ fn serve_once_reports_io_kinds() {
         }),
         Err(PullServeError::Write(io::ErrorKind::BrokenPipe))
     );
+}
+
+/// Environment variable that selects the child role of a re-run test.
+const CHILD_ROLE: &str = "BRIDGE_PULL_SERVE_STDIO_CHILD";
+/// Synthetic request deadline for the child processes, in milliseconds.
+const CHILD_DEADLINE_MS: u32 = 300;
+/// How long a child keeps running after `serve_stdio` returned, well past the
+/// deadline, to prove that the watchdog stopped.
+const CHILD_LINGER: Duration = Duration::from_millis(900);
+
+/// Kills and reaps a child that is still running when the guard drops.
+struct Reap(Child);
+impl Drop for Reap {
+    /// Best-effort kill and wait, so no test child outlives its test.
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
+/// Fully qualified libtest name of `test` in this module, without the crate.
+fn test_name(test: &str) -> String {
+    let module = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, module)| module);
+    format!("{module}::{test}")
+}
+
+/// Re-runs only `test` of this binary with `role`, writes request 0 with the
+/// synthetic deadline to its stdin, closes stdin, and waits (bounded) for exit.
+/// Returns the exit status, stdout and the elapsed time since spawning.
+fn run_child(test: &str, role: &str) -> (ExitStatus, Vec<u8>, Duration) {
+    let mut request = request(0);
+    request.deadline_ms = CHILD_DEADLINE_MS;
+    let mut line = encode_pull_request(&request).unwrap();
+    line.push(b'\n');
+    let started = Instant::now();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test_name(test), "--test-threads=1", "-q"])
+        .env(CHILD_ROLE, role)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = Reap(child);
+    let mut stdin = child.0.stdin.take().unwrap();
+    stdin.write_all(&line).unwrap();
+    drop(stdin);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "child hung");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let elapsed = started.elapsed();
+    let mut stdout = Vec::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    (status, stdout, elapsed)
+}
+
+/// The reply line written by a child, located among libtest's own output.
+fn reply_line(stdout: &[u8]) -> Option<&[u8]> {
+    let marker = b"{\"protocol\"";
+    let start = stdout
+        .windows(marker.len())
+        .position(|window| window == marker)?;
+    let len = stdout[start..].iter().position(|byte| *byte == b'\n')?;
+    Some(&stdout[start..start + len])
+}
+
+/// A dedicated serve_stdio process whose handler outlives the deadline exits
+/// with the deadline status and never writes the late handler result.
+#[test]
+fn serve_stdio_exits_at_deadline_without_late_reply() {
+    if std::env::var_os(CHILD_ROLE).is_some() {
+        let _ = serve_stdio(|_| {
+            thread::sleep(Duration::from_secs(20));
+            PullAnswer::ok(vec![PullItem::new("late.item", "late").unwrap()], "late")
+        });
+        panic!("the deadline watchdog did not terminate the process");
+    }
+    let (status, stdout, elapsed) = run_child(
+        "serve_stdio_exits_at_deadline_without_late_reply",
+        "timeout",
+    );
+    assert_eq!(status.code(), Some(PULL_DEADLINE_EXIT_CODE));
+    assert!(reply_line(&stdout).is_none());
+    assert!(!stdout.windows(4).any(|window| window == b"late"));
+    assert!(elapsed >= Duration::from_millis(u64::from(CHILD_DEADLINE_MS)));
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+}
+
+/// After a successful reply, and after a handler panic, serve_stdio has stopped
+/// its watchdog: the child keeps running past the deadline and exits normally.
+#[test]
+fn serve_stdio_stops_watchdog_after_success_and_panic() {
+    match std::env::var(CHILD_ROLE).as_deref() {
+        Ok("success") => {
+            let status = serve_stdio(|_| {
+                PullAnswer::ok(vec![PullItem::new("memory.brief", "brief").unwrap()], "ok")
+            });
+            assert_eq!(status, Ok(PullStatus::Ok));
+            thread::sleep(CHILD_LINGER);
+            return;
+        }
+        Ok("panic") => {
+            let unwound = std::panic::catch_unwind(|| {
+                serve_stdio(|_| -> PullAnswer { panic!("synthetic handler panic") })
+            });
+            assert!(unwound.is_err());
+            thread::sleep(CHILD_LINGER);
+            return;
+        }
+        _ => (),
+    }
+    let test = "serve_stdio_stops_watchdog_after_success_and_panic";
+    let (status, stdout, elapsed) = run_child(test, "success");
+    assert!(status.success(), "{status:?}");
+    assert!(elapsed >= CHILD_LINGER);
+    let mut request = request(0);
+    request.deadline_ms = CHILD_DEADLINE_MS;
+    let reply = decode_pull_reply(reply_line(&stdout).unwrap(), &request).unwrap();
+    assert_eq!(reply.status, PullStatus::Ok);
+
+    let (status, stdout, elapsed) = run_child(test, "panic");
+    assert!(status.success(), "{status:?}");
+    assert!(elapsed >= CHILD_LINGER);
+    assert!(reply_line(&stdout).is_none());
 }
