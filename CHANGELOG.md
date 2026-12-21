@@ -33,6 +33,15 @@ source, and the crates are not published to crates.io.
   supplies the DTOs, strict codec and std-only helpers, re-exported by
   `bridge-sdk`. See the [Pull v1 contract](crates/bridge-protocol/docs/pull-v1.md)
   and [configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
+- Pull `tool_projection = "search_v1"` lets an opt-in root Claude Code
+  `PreToolUse` producer receive bounded `tool_input` for configured Bash and/or
+  Grep tools. One enabled producer per matching tool, one cookie across both
+  tools, daemon-added reserved tool selectors for the current tool only, and
+  reserved selectors refused in configured `fields`. The hook projects only a
+  nonblank `command`, or `pattern` with optional `path`, up to 4096 UTF-8 bytes
+  each and all-or-nothing; older hooks omit `tool_input`. No live native-host
+  qualification has been run; checks are synthetic. See
+  [opt-in search_v1 tool projection](docs/configuration.md#opt-in-search_v1-tool-projection).
 
 ### Fixed
 
@@ -41,17 +50,6 @@ source, and the crates are not published to crates.io.
   prior behavior. Audit grants that combine `direct_address = true` with
   nonempty `native_scopes` before upgrading. See the
   [wire v1 contract](crates/bridge-protocol/docs/wire-v1.md#publish).
-
-### Proposed (not yet merged)
-
-- Pull `tool_projection = "search_v1"` describes an upcoming opt-in daemon
-  patch for Claude Code root `PreToolUse`: one enabled producer per matching
-  Bash or Grep tool, one cookie across both tools, daemon-added reserved tool
-  selectors for the current tool only, and a 4096-byte all-or-nothing
-  `tool_input` projection in the hook. An absent `tool_projection` keeps the
-  generic path; an invalid value or combination refuses the pull
-  configuration. This has no live native qualification and no rollout. See
-  [proposed search_v1 tool projection](docs/configuration.md#proposed-search_v1-tool-projection).
 
 ## [0.10.3] - 2026-12-06
 
