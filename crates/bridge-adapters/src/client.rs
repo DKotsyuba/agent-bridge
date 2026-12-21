@@ -710,4 +710,49 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(lines.len(), 2);
     }
+
+    /// A Claude Code root `PreToolUse` Bash plan delivers only the selected
+    /// `command` to its producer, and nothing new reaches the daemon: the
+    /// `pull_complete` line carries the reply, never the projected input.
+    #[test]
+    fn a_bash_plan_gives_the_producer_only_its_command() {
+        let dir = scratch();
+        let marker = dir.join("ran");
+        let mut plan: serde_json::Value = serde_json::from_str(&plan_line(&marker)).unwrap();
+        let pull = &mut plan["pulls"][0];
+        pull["fields"] = serde_json::json!(["tool_name", "tool_match:Bash", "tool_input.command"]);
+        pull["request"]["event"] = serde_json::json!({"name": "PreToolUse"});
+        pull["request"]["actor"]["address"] = "local/claude-code/store-a/session-1".into();
+        pull["request"]["actor"]["harness"] = "claude-code".into();
+        // The producer answers only for the exact projected input.
+        let reply = r#"{"protocol":"bridge.pull.v1","request_id":"ev-1:alpha","status":"empty","diag":{"code":"ok","ms":1}}"#;
+        pull["argv"][2] = format!(
+            r#"input=$(cat); : > "$1"; case "$input" in *private*) exit 8;; *'"tool_input":{{"command":"cargo test"}}'*) printf '%s\n' '{reply}';; esac"#
+        )
+        .into();
+        let served = daemon(
+            &dir,
+            vec![Some(plan.to_string()), Some(r#"{"result":"ok"}"#.into())],
+        );
+        let payload = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_use_id": "call-1",
+            "tool_input": {"command": "cargo test", "description": "private"},
+        })
+        .to_string();
+        let mut out = Vec::new();
+        let run =
+            client(&dir).run_hook_with_pull(Harness::CLAUDE_CODE, payload.as_bytes(), &mut out, 7);
+        let lines = served.join().unwrap();
+        let ran = marker.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(run, HookRun::Admitted);
+        assert!(ran && out.is_empty());
+        assert_eq!(lines.len(), 2);
+        let complete: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(complete["results"][0]["reply"]["status"], "empty");
+        assert!(!lines[1].contains("cargo test"));
+    }
 }
