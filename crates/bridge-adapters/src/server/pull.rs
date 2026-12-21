@@ -2857,13 +2857,14 @@ argv.claude-code = ["{exe}", "memory"]
         assert!(queued + Duration::from_millis(deadline) > safe);
     }
 
-    /// A plan that, counted from the hook's start, leaves less than the
-    /// shortest plan once it arrives starts no producer: the hook reports
-    /// every producer timed out at once, so the daemon writes no cookie and
-    /// the queued push still arrives in the same reply and is confirmed.
+    /// A plan that, counted from the hook's start, is wholly spent once it
+    /// arrives (the first connection waited past the whole 1500 ms plan)
+    /// starts no producer: the hook reports every producer timed out at once,
+    /// so the daemon writes no cookie and the queued push still arrives in the
+    /// same reply and is confirmed.
     #[test]
-    fn a_plan_below_the_floor_starts_nothing_and_keeps_push() {
-        const QUEUED_MS: u64 = 1480;
+    fn an_exhausted_plan_starts_nothing_and_keeps_push() {
+        const QUEUED_MS: u64 = 1600;
         let dir = private_dir();
         let (sink, mut channel) = queued_channel();
         let config = recording_config(&dir.join("request"));
@@ -2872,9 +2873,8 @@ argv.claude-code = ["{exe}", "memory"]
         let producer_started = dir.join("request").exists();
         std::fs::remove_dir_all(&dir).unwrap();
         let (deadline_ms, _) = seen.planned;
-        let floor = Duration::from_millis(u64::from(MIN_PLAN_MS));
         let deadline = Duration::from_millis(u64::from(deadline_ms));
-        assert!(deadline < seen.accepted - seen.started + floor);
+        assert!(deadline < seen.accepted - seen.started);
         assert!(!producer_started, "no producer starts");
         assert_eq!(seen.run, HookRun::Injected);
         assert!(seen.out.contains("queued push"));

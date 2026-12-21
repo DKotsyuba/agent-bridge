@@ -200,9 +200,11 @@ impl ChannelClient {
     /// the reported time ended, not from the plan's receipt: never past the
     /// daemon's bound, and without charging `spent_ms` twice. This also charges
     /// the daemon's own accept-to-plan time a second time: a few milliseconds
-    /// normally, up to the busy grace while connections wait for a slot. With
-    /// less than the shortest plan left, no producer starts and every one is
-    /// reported timed out at once, so the ordinary reply still follows.
+    /// normally, up to the busy grace while connections wait for a slot. A
+    /// plan of any length runs while a whole millisecond of it is left, each
+    /// request cut to what is left; with nothing left, no producer starts and
+    /// every one is reported timed out at once, so the ordinary reply still
+    /// follows.
     ///
     /// Only the reduced `payload` ([`registry_payload`]) is sent; the plan is
     /// checked and projected against the hook's own `local` payload.
@@ -692,6 +694,34 @@ mod tests {
         let flushed: serde_json::Value = serde_json::from_str(&lines[2]).unwrap();
         assert_eq!(flushed["op"], "flushed");
         assert_eq!(flushed["digest"], sha256_hex(stdout.as_bytes()));
+    }
+
+    /// An immediate 50 ms plan, shorter than the daemon's planning floor,
+    /// still runs: its producer is told a deadline cut to at most those 50 ms,
+    /// replies in time, and `pull_complete` carries that reply.
+    #[test]
+    fn a_plan_below_the_planning_floor_still_runs() {
+        let dir = scratch();
+        let seen = dir.join("request");
+        let mut plan: serde_json::Value = serde_json::from_str(&plan_line(&seen)).unwrap();
+        plan["deadline_ms"] = 50.into();
+        plan["pulls"][0]["request"]["deadline_ms"] = 50.into();
+        let reply = r#"{"protocol":"bridge.pull.v1","request_id":"ev-1:alpha","status":"empty","diag":{"code":"ok","ms":1}}"#;
+        plan["pulls"][0]["argv"][2] = format!(r#"cat > "$1"; printf '%s\n' '{reply}'"#).into();
+        let ok = r#"{"result":"ok"}"#.to_owned();
+        let served = daemon(&dir, vec![Some(plan.to_string()), Some(ok), None]);
+        let mut out = Vec::new();
+        let run = client(&dir).run_hook_with_pull(Harness::CODEX, &payload(), &mut out, 7);
+        let lines = served.join().unwrap();
+        let request = std::fs::read_to_string(&seen).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(run, HookRun::Admitted);
+        let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+        let told = request["deadline_ms"].as_u64().unwrap();
+        assert!((1..=50).contains(&told), "{told}");
+        let complete: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(complete["op"], "pull_complete");
+        assert_eq!(complete["results"][0]["reply"]["status"], "empty");
     }
 
     /// A daemon without pull (or without a plan for the event) answers the

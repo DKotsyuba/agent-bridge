@@ -36,9 +36,11 @@ use bridge_protocol::pull::{
     encode_pull_request,
 };
 
+mod run_bind;
+
 use crate::os;
 use crate::server::pull::{
-    self as wire, MIN_PLAN_MS, PullPlan, PullResult, project_native, trusted_executable,
+    self as wire, PullPlan, PullResult, project_native, trusted_executable,
 };
 
 /// The only native events the hook ever runs producers for.
@@ -188,9 +190,9 @@ impl PullFailure {
 /// Checks a daemon plan against what this hook itself knows and asked for, and
 /// returns one job per planned producer with `request.native` projected from
 /// the hook's own `payload` ([`project_native`]: string selectors only, never
-/// `prompt`, a whole `tool_input` or `tool_response`). The only tool input ever
-/// projected is the narrow, reserved one of [`tool_input_projection`], for at
-/// most one producer per matched tool.
+/// `prompt`, a whole `tool_input` or `tool_response`). The only tool input or
+/// response ever projected is the narrow, reserved one of [`tool_projection`],
+/// for at most one producer per matched tool.
 ///
 /// The plan is refused whole, so nothing runs, unless: the harness is Claude
 /// Code or Codex; the plan deadline is 1..=[`MAX_PULL_DEADLINE_MS`]; it names
@@ -285,16 +287,16 @@ pub(crate) fn plan_jobs(
         {
             return Err("plan command or fields out of bounds");
         }
-        let tool = tool_input_projection(&pull.fields, harness, request, payload)?;
+        let tool = tool_projection(&pull.fields, harness, request, payload)?;
         let mut request = request.clone();
         request.native = project_native(payload, &pull.fields);
-        if let Some((tool, tool_input)) = tool {
+        if let Some((tool, projected)) = tool {
             if tools.contains(&tool) {
                 return Err("plan names more than one producer for one tool");
             }
             tools.push(tool);
-            if let Some(tool_input) = tool_input {
-                request.native.insert("tool_input".into(), tool_input);
+            if let Some((key, value)) = projected {
+                request.native.insert(key.into(), value);
             }
         }
         if request.validate().is_err() {
@@ -309,22 +311,28 @@ pub(crate) fn plan_jobs(
     Ok(jobs)
 }
 
-/// The narrow tool input a planned producer reserved with its `fields`, built
-/// only from this hook's own payload, never sent to the daemon and never
-/// logged. Returns the matched tool (`None` without a tool portion) and the
-/// `tool_input` object to project (`None` when nothing may be projected).
+/// The narrow tool input or response a planned producer reserved with its
+/// `fields`, built only from this hook's own payload, never sent to the daemon
+/// and never logged. Returns the matched tool (`None` without a tool portion)
+/// and the native key with the value to project (`None` when nothing may be
+/// projected).
 ///
 /// A field starting with `tool_match`, `tool_input.` or `tool_response.` makes
 /// a tool portion; without one the plan's projection is unchanged (bare
 /// `tool_input` and `tool_response` stay unprojected as before). Within a tool
 /// portion, every field starting with `tool_match`, `tool_input` or
-/// `tool_response` must form exactly one of these sets, besides ordinary
-/// selectors and with no field repeated:
+/// `tool_response` must form exactly one of these sets, with no field
+/// repeated:
 ///
-/// - `tool_match:Bash`, `tool_input.command`, `tool_name`;
-/// - `tool_match:Grep`, `tool_input.pattern`, `tool_input.path`, `tool_name`.
+/// - `tool_match:Bash`, `tool_input.command`, plus `tool_name`;
+/// - `tool_match:Grep`, `tool_input.pattern`, `tool_input.path`, plus
+///   `tool_name`;
+/// - `tool_match:<Run tool>`, `tool_response.run_bind_v1`, plus exactly the
+///   ordinary selectors `session_id`, `hook_event_name`, `tool_name`,
+///   `tool_use_id` and optionally `turn_id`: the normalized Run receipt of a
+///   root `PostToolUse` as `tool_response` (see `run_bind::projection`).
 ///
-/// The event must also be a Claude Code root `PreToolUse`: harness
+/// For `Bash` and `Grep` the event must also be a Claude Code root `PreToolUse`: harness
 /// `claude-code`, request and payload event `PreToolUse`, role `root`, no
 /// child marker, a nonblank string `tool_use_id`, and a payload `tool_name`
 /// equal to the matched tool.
@@ -339,12 +347,12 @@ pub(crate) fn plan_jobs(
 ///
 /// A static, value-free reason when the fields are malformed or do not match
 /// this event; the caller refuses the whole plan.
-fn tool_input_projection(
+fn tool_projection(
     fields: &[String],
     harness: Harness,
     request: &PullRequestV1,
     payload: &serde_json::Value,
-) -> Result<Option<(&'static str, Option<serde_json::Value>)>, &'static str> {
+) -> Result<Option<ToolProjection>, &'static str> {
     let tool_field = |field: &&String, prefixes: &[&str]| {
         prefixes.iter().any(|prefix| field.starts_with(prefix))
     };
@@ -366,6 +374,10 @@ fn tool_input_projection(
         ["tool_input.command", "tool_match:Bash"] => ("Bash", &["command"]),
         ["tool_input.path", "tool_input.pattern", "tool_match:Grep"] => {
             ("Grep", &["pattern", "path"])
+        }
+        [matched, run_bind::RUN_BIND_FIELD] => {
+            let (tool, receipt) = run_bind::projection(matched, fields, harness, request, payload)?;
+            return Ok(Some((tool, receipt.map(|receipt| ("tool_response", receipt)))));
         }
         _ => return Err("plan tool fields are not an exact supported set"),
     };
@@ -409,8 +421,16 @@ fn tool_input_projection(
             _ => return Ok(Some((tool, None))),
         }
     }
-    Ok(Some((tool, Some(serde_json::Value::Object(projected)))))
+    let projected = serde_json::Value::Object(projected);
+    Ok(Some((tool, Some(("tool_input", projected)))))
 }
+
+/// A matched tool and, when one may be projected, the native key and value
+/// for its producer.
+type ToolProjection = (
+    &'static str,
+    Option<(&'static str, serde_json::Value)>,
+);
 
 /// The `pull_complete` results of `plan`: one per planned producer, in plan
 /// order, with the hook-measured time and either the validated reply or the
@@ -479,8 +499,11 @@ pub fn run_pulls(
 /// monotonic clock the caller measured its hook time with, so nothing between
 /// that measurement and the start is lost. Each request's `deadline_ms` is
 /// first cut to the whole milliseconds left, so a producer's own guard knows
-/// its real budget. With less than [`MIN_PLAN_MS`] left nothing starts: every
-/// job is reported as timed out at once, with no producer effect.
+/// its real budget, and every run still ends by `group_end`. Any configured
+/// plan length runs while a whole millisecond is left; the daemon's
+/// [`MIN_PLAN_MS`](wire::MIN_PLAN_MS) floor bounds the host event time it plans from, not the
+/// plan. With no whole millisecond left nothing starts: every job is reported
+/// as timed out at once, with no producer effect.
 ///
 /// # Errors
 ///
@@ -497,14 +520,14 @@ pub(crate) fn run_pulls_until(
     if left > Duration::from_millis(MAX_PULL_DEADLINE_MS.into()) {
         return Err(PullGroupError::InvalidDeadline);
     }
-    if left < Duration::from_millis(MIN_PLAN_MS.into()) {
+    let left_ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+    if left_ms == 0 {
         let timed_out = |_| PullOutcome {
             elapsed: Duration::ZERO,
             result: Err(PullFailure::Timeout),
         };
         return Ok(jobs.iter().map(timed_out).collect());
     }
-    let left_ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
     for job in jobs.iter_mut() {
         job.request.deadline_ms = job.request.deadline_ms.min(left_ms);
     }
@@ -719,6 +742,7 @@ impl Drop for Producer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::pull::MIN_PLAN_MS;
     use bridge_protocol::pull::{PullActor, PullEvent, PullMode, PullProtocol};
 
     /// A valid shadow request with `id` and the given producer budget.
@@ -769,24 +793,35 @@ mod tests {
         )
     }
 
-    /// A group that must end sooner than the shortest plan starts nothing:
-    /// every job is reported timed out at once and its request is untouched.
-    /// With more time left, each request is first cut to the whole
-    /// milliseconds left, so the producer's own guard knows its budget. A
-    /// group end beyond the largest deadline is refused.
+    /// A group with no whole millisecond left starts nothing: every job is
+    /// reported timed out at once and its request is untouched. With any time
+    /// left, even less than the daemon's planning floor, each request is first
+    /// cut to the whole milliseconds left, so the producer's own guard knows
+    /// its budget, and it runs. A group end beyond the largest deadline is
+    /// refused.
     #[test]
-    fn a_group_end_cuts_requests_and_starts_nothing_below_the_floor() {
+    fn a_group_end_cuts_requests_and_starts_nothing_when_exhausted() {
         let marker = std::env::temp_dir().join(format!("pull-floor-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
         let path = marker.to_str().unwrap();
         let mut jobs = vec![shell("touch \"$1\"", &[path], request("f", 5_000))];
-        let soon = Instant::now() + Duration::from_millis(u64::from(MIN_PLAN_MS) - 50);
-        let outcomes = run_pulls_until(&mut jobs, soon).unwrap();
+        // Less than one whole millisecond left, however fast this runs.
+        let exhausted = Instant::now() + Duration::from_micros(500);
+        let outcomes = run_pulls_until(&mut jobs, exhausted).unwrap();
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].elapsed, Duration::ZERO);
         assert!(matches!(outcomes[0].result, Err(PullFailure::Timeout)));
         assert_eq!(jobs[0].request.deadline_ms, 5_000);
         assert!(!marker.exists(), "nothing started");
+        // A plan shorter than the daemon's floor still dispatches, told only
+        // what is left; the cut deadline and a measured run show it started.
+        let short = Duration::from_millis(u64::from(MIN_PLAN_MS) / 2);
+        let outcomes = run_pulls_until(&mut jobs, Instant::now() + short).unwrap();
+        let told = jobs[0].request.deadline_ms;
+        assert!((1..=50).contains(&told), "{told}");
+        assert!(outcomes[0].elapsed > Duration::ZERO);
+        let _ = std::fs::remove_file(&marker);
+        jobs[0].request.deadline_ms = 5_000;
         let later = Instant::now() + Duration::from_millis(2_000);
         assert_eq!(run_pulls_until(&mut jobs, later).unwrap().len(), 1);
         let told = jobs[0].request.deadline_ms;
