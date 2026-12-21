@@ -51,17 +51,19 @@ source, and the crates are not published to crates.io.
   Codex `PostToolUse` producer of exact Agent Run start tools receive one
   compact admission receipt (`{agent_id, sequence}`, blocked start, or ordered
   batch jobs) as `native.tool_response`. The hook projects only from its own
-  payload, the initial hook frame and daemon carry no raw tool data or receipt,
-  and only the matched producer sees it; failed or uncertain receipts are
-  omitted while the producer still runs with ordinary call selectors, and a
-  plan mismatch or older hook refuses the plan whole. Existing
-  `agent-run hook bind --quiet` remains an independent binding-only fallback
-  sharing one binding with Pull in either order. A paired synthetic Codex
-  `PostToolUse` check passed on real binaries with one accepted and one
-  uncertain start; live receipt readiness is not claimed (fixes remain pending
-  for serialized Codex batch envelopes and contradictory machine mirrors, and
-  the hook keeps its 64 KiB local input cap), nor live activation or full
-  parity. See
+  payload, including a Codex JSON-encoded complete MCP success result with
+  `content` or `structuredContent` (not human text or bare serialized selector
+  JSON); the initial hook frame and daemon carry no raw tool data or receipt,
+  and only the matched producer sees it. Failed, uncertain or malformed
+  receipts are omitted while the producer still runs with ordinary call
+  selectors; conflicting mirrors and duplicate keys fail closed (duplicate
+  native keys suppress the receipt), and a plan mismatch or older hook refuses
+  the plan whole. Existing `agent-run hook bind --quiet` remains an independent
+  binding-only fallback sharing one binding with Pull in either order. A paired
+  synthetic Codex `PostToolUse` check passed on real binaries with one accepted
+  and one uncertain start; the hook keeps its 64 KiB local input cap, no live
+  host qualification has been run, and no live activation or full parity is
+  claimed. See
   [run_bind_v1 receipt projection](docs/configuration.md#opt-in-run_bind_v1-receipt-projection).
 
 ### Fixed

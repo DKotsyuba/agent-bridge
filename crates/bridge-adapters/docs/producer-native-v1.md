@@ -327,22 +327,24 @@ The initial hook frame carries only registry selectors and never raw
 projects the receipt from its own payload and sends it only to the one matched
 producer; the plan names only `tool_match:<tool>` and
 `tool_response.run_bind_v1`, the daemon never parses, stores or logs the
-receipt, and other producers receive none of it. While an inexact `start_batch`
-entry is marked at its position, a failed, uncertain, missing, malformed or
-disagreeing result gives no receipt whole; the producer still runs with its
-ordinary call selectors. A plan with wrong fields, tool, host, role, child
-marker, session or call id is refused whole, and a hook predating the
-projection refuses it too, so nothing runs and queued push waits. The hook
+receipt, and other producers receive none of it. Machine success wrappers include direct content-block arrays, MCP result
+objects, raw structured objects, and Codex JSON-encoded complete MCP result
+strings with `content` or `structuredContent`; human text is ignored, agreeing
+mirrors are accepted, and conflicting mirrors, duplicate keys, failed or
+uncertain envelopes and malformed/empty/oversized batches give no receipt whole
+(an inexact `start_batch` entry is marked at its position). The producer still
+runs with its ordinary call selectors. A plan with wrong fields, tool, host,
+role, child marker, session or call id is refused whole, and a hook predating
+the projection refuses it too, so nothing runs and queued push waits. The hook
 reads at most 64 KiB of native hook input; larger input fails locally before
-projection. Bridge alone delivers proactive context; Run owns binding and
-confirmation. The existing `agent-run hook bind --quiet` remains an independent
-binding-only fallback (no context output, `{}` on stdout, existing failure
-status) and shares one binding with Pull in either order; `agent-run hook
-bridge-pull` refuses OpenCode and `--quiet`. Live receipt readiness is not
-claimed: fixes remain pending for serialized Codex batch envelopes and
-contradictory machine mirrors, and the 64 KiB local input cap remains. Only the
-paired synthetic Codex `PostToolUse` check on real binaries (one accepted and
-one uncertain start) is verified; no live activation or full parity is claimed.
+projection, and this 64 KiB local limit remains in effect. Bridge alone
+delivers proactive context; Run owns binding and confirmation. The existing
+`agent-run hook bind --quiet` remains an independent binding-only fallback (no
+context output, `{}` on stdout, existing failure status) and shares one binding
+with Pull in either order; `agent-run hook bridge-pull` refuses OpenCode and
+`--quiet`. No live host qualification has been run: only the paired synthetic
+Codex `PostToolUse` check on real binaries (one accepted and one uncertain
+start) is verified; no live activation or full parity is claimed.
 
 ## Native-owner busy delivery fences
 
