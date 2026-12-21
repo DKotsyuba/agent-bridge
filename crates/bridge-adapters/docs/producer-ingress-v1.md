@@ -63,6 +63,7 @@ allow:
 
 - `direct_address = true`;
 - the recipient addresses;
+- the destination address within `native_scopes` when that list is nonempty;
 - kind `space.message`, mode `message` and policy `keep_all`.
 
 ## Socket, directory and group
@@ -153,12 +154,14 @@ payloads are never logged.
 **`capabilities`** returns the core capabilities narrowed to this surface:
 
 - operations: a subset of `capabilities`, `status`, `publish`,
-  `terminal_custody_states` and `publication_ttl`;
+  `terminal_custody_states` and `publication_ttl`, never registration or
+  other operations;
 - modes: `[message]`;
 - policies: `[keep_all]`;
 - grant kinds: `[space.message]` when the grant allows that kind or `*`,
   otherwise empty;
-- empty reply policies, native scopes, evidence variants and native contracts;
+- empty reply policies, evidence variants and native contracts;
+- the grant's `native_scopes` list unchanged;
 - all optional features false and `open_routes = 0`.
 
 Other limits, the versions, retention and the grant's `direct_address` fact are
@@ -172,8 +175,12 @@ unchanged.
 - no delivery scope.
 
 Absolute or relative expiry stays a core choice. The core grant, replay, intent
-conflict, expiry and capacity rules then apply unchanged. An identical retry
-returns the original receipt with `replayed = true`.
+conflict, expiry and capacity rules then apply unchanged. When the grant
+declares a nonempty `native_scopes` list, the core refuses a canonical
+destination outside those exact host/harness/store prefixes with
+`forbidden`/`publication_not_allowed` and `not_committed`. Omitted and empty
+lists keep the legacy direct-address behavior. An identical retry returns the
+original receipt with `replayed = true`.
 
 **`status`** accepts the `event` and `event_with_terminal_states` selectors for
 the producer's own events.
