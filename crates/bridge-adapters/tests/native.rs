@@ -6276,10 +6276,10 @@ fn pull_raw_channel_peer() {
 
 /// Real channel Pull regression: a synthetic SessionStart memory item and its
 /// cookie become visible after a verified flush and report `same_context` on
-/// the next prompt; shadow plans, unconfirmed replies and abandoned plans leave
-/// the stored cookie untouched; a pull item and a real push frame share one
-/// flushed envelope with the exact separator; a no-offer hook and a daemon
-/// without Pull stay on the ordinary channel reply.
+/// the next prompt; shadow plans omit `last_delivered`, unconfirmed replies and
+/// abandoned plans leave the stored cookie untouched; a pull item and a real
+/// push frame share one flushed envelope with the exact separator; a no-offer
+/// hook and a daemon without Pull stay on the ordinary channel reply.
 #[test]
 fn pull_channel_commits_session_start_cookie_only_after_verified_flush() {
     use std::os::unix::fs::PermissionsExt;
@@ -6388,7 +6388,8 @@ argv.claude-code = ["{producer_exe}", "memory"]
     assert_eq!(same["second"]["result"], "ok", "{same}");
     assert_eq!(same["flushed"], false);
 
-    // A shadow plan delivers nothing and cannot replace the stored cookie.
+    // A shadow plan uses its separate history: it discloses no deliver
+    // `last_delivered`, delivers nothing and cannot replace the stored cookie.
     let shadow = exchange(json!({
         "payload": payload("UserPromptSubmit"),
         "offer": 11,
@@ -6400,9 +6401,14 @@ argv.claude-code = ["{producer_exe}", "memory"]
     assert_eq!(shadow["first"]["result"], "pull_plan", "{shadow}");
     let request = &shadow["first"]["pulls"][0]["request"];
     assert_eq!(request["mode"], "shadow");
-    assert_eq!(request["last_delivered"]["cookie"], "m1");
+    assert!(
+        request.get("last_delivered").is_none(),
+        "shadow plan must omit the deliver last_delivered: {request}"
+    );
     assert_eq!(shadow["second"]["result"], "ok", "{shadow}");
     assert_eq!(shadow["flushed"], false);
+    // The deliver probe independently confirms the cookie survived the shadow
+    // exchange in the same context.
     let probe = exchange(json!({
         "payload": payload("UserPromptSubmit"),
         "offer": 12,
@@ -6410,6 +6416,7 @@ argv.claude-code = ["{producer_exe}", "memory"]
         "status": "empty",
     }));
     assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(probe["first"]["pulls"][0]["request"]["mode"], "deliver");
     assert_eq!(
         probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
         "m1"
