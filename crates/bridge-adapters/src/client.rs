@@ -115,7 +115,7 @@ impl ChannelClient {
     /// request was written is uncertain) is returned at once and never retried.
     fn exchange(&self, request: &ChannelRequest) -> std::io::Result<Exchanged<ChannelResponse>> {
         let mut request = request;
-        let (reply, stream, reader) = self.exchange_with(
+        let ((reply, stream, reader), _) = self.exchange_with(
             &mut request,
             |_, _| {},
             |line| serde_json::from_str(line).map(HookReply::Channel),
@@ -133,13 +133,19 @@ impl ChannelClient {
     /// clock just before the new connection (saturating), so a daemon timing
     /// that connection from its own accept never counts an interval twice. The
     /// first attempt is sent exactly as given.
+    ///
+    /// Also returns where the answered attempt's unreported time begins: the
+    /// first attempt's start, or the end of the milliseconds its request
+    /// reported. Everything after it, connecting and waiting for accept
+    /// included, is unknown to the daemon.
     fn exchange_with<R: Serialize>(
         &self,
         request: &mut R,
         retried: fn(&mut R, u64),
         decode: fn(&str) -> serde_json::Result<HookReply>,
-    ) -> std::io::Result<Exchanged<HookReply>> {
+    ) -> std::io::Result<(Exchanged<HookReply>, Instant)> {
         let started = Instant::now();
+        let mut unreported = started;
         // Spread concurrent clients (one process each) so they do not return together.
         let mut backoff = Duration::from_millis(40 + u64::from(std::process::id() % 40));
         loop {
@@ -148,12 +154,15 @@ impl ChannelClient {
                 HookReply::Channel(ChannelResponse::Refused { class, detail })
                 if is_busy(class, detail));
             if !busy || started.elapsed() + backoff >= self.timeout {
-                return Ok(exchange);
+                return Ok((exchange, unreported));
             }
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_millis(400));
             let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             retried(request, spent);
+            unreported = started
+                .checked_add(Duration::from_millis(spent))
+                .unwrap_or_else(Instant::now);
         }
     }
 
@@ -174,8 +183,8 @@ impl ChannelClient {
     /// Offers pull with `generation` for one hook event and, when the daemon
     /// answers with a plan, completes it on the same connection: checks it
     /// ([`pull::plan_jobs`]), runs its producers within the plan deadline
-    /// ([`pull::run_pulls`]), sends `pull_complete` and reads the reply that
-    /// follows. Returns the ordinary reply either way.
+    /// ([`pull::run_pulls_until`]), sends `pull_complete` and reads the reply
+    /// that follows. Returns the ordinary reply either way.
     ///
     /// A refused plan runs nothing and sends nothing: the connection is closed,
     /// so the daemon abandons the plan. After a plan only `ok`, `inject` and a
@@ -184,6 +193,16 @@ impl ChannelClient {
     /// A retry after a typed busy refusal reports the time already spent
     /// (`spent_ms`), so the daemon plans only what is left of the host's hook
     /// timeout; a daemon without that field serves the retry without pull.
+    ///
+    /// The daemon times the answered attempt from its own accept, so the time
+    /// that attempt spent connecting and queued before accept is missing from
+    /// the plan. The runs therefore end by the plan deadline counted from where
+    /// the reported time ended, not from the plan's receipt: never past the
+    /// daemon's bound, and without charging `spent_ms` twice. This also charges
+    /// the daemon's own accept-to-plan time a second time: a few milliseconds
+    /// normally, up to the busy grace while connections wait for a slot. With
+    /// less than the shortest plan left, no producer starts and every one is
+    /// reported timed out at once, so the ordinary reply still follows.
     fn offer_pull(
         &self,
         harness: Harness,
@@ -199,7 +218,7 @@ impl ChannelClient {
                 spent_ms: None,
             },
         };
-        let (reply, mut stream, mut reader) = self.exchange_with(
+        let ((reply, mut stream, mut reader), unreported) = self.exchange_with(
             &mut request,
             |request, spent| request.pull.spent_ms = Some(spent),
             decode_hook_reply,
@@ -208,10 +227,12 @@ impl ChannelClient {
             HookReply::Channel(response) => return Ok((response, stream, reader)),
             HookReply::Plan(plan) => plan,
         };
-        let jobs =
+        let mut jobs =
             pull::plan_jobs(&plan, harness, &request.payload).map_err(std::io::Error::other)?;
-        let outcomes = pull::run_pulls(&jobs, Duration::from_millis(plan.deadline_ms.into()))
-            .map_err(std::io::Error::other)?;
+        let end = unreported
+            .checked_add(Duration::from_millis(plan.deadline_ms.into()))
+            .unwrap_or(unreported);
+        let outcomes = pull::run_pulls_until(&mut jobs, end).map_err(std::io::Error::other)?;
         let complete = ChannelRequest::PullComplete {
             event_key: plan.event_key.clone(),
             results: pull::plan_results(&plan, outcomes),

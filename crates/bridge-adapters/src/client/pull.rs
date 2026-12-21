@@ -37,7 +37,9 @@ use bridge_protocol::pull::{
 };
 
 use crate::os;
-use crate::server::pull::{self as wire, PullPlan, PullResult, project_native, trusted_executable};
+use crate::server::pull::{
+    self as wire, MIN_PLAN_MS, PullPlan, PullResult, project_native, trusted_executable,
+};
 
 /// The only native events the hook ever runs producers for.
 const PULL_EVENTS: [&str; 4] = [
@@ -470,9 +472,50 @@ pub fn run_pulls(
     {
         return Err(PullGroupError::InvalidDeadline);
     }
-    let group_end = Instant::now() + group_deadline;
+    Ok(run_by(jobs, Instant::now() + group_deadline))
+}
+
+/// [`run_pulls`] for a group that must end by `group_end`, an instant on the
+/// monotonic clock the caller measured its hook time with, so nothing between
+/// that measurement and the start is lost. Each request's `deadline_ms` is
+/// first cut to the whole milliseconds left, so a producer's own guard knows
+/// its real budget. With less than [`MIN_PLAN_MS`] left nothing starts: every
+/// job is reported as timed out at once, with no producer effect.
+///
+/// # Errors
+///
+/// [`PullGroupError`] for more than [`MAX_PULL_CHILDREN`] jobs or a group end
+/// more than [`MAX_PULL_DEADLINE_MS`] away; then nothing runs.
+pub(crate) fn run_pulls_until(
+    jobs: &mut [PullJob],
+    group_end: Instant,
+) -> Result<Vec<PullOutcome>, PullGroupError> {
+    if jobs.len() > MAX_PULL_CHILDREN {
+        return Err(PullGroupError::TooManyJobs);
+    }
+    let left = group_end.saturating_duration_since(Instant::now());
+    if left > Duration::from_millis(MAX_PULL_DEADLINE_MS.into()) {
+        return Err(PullGroupError::InvalidDeadline);
+    }
+    if left < Duration::from_millis(MIN_PLAN_MS.into()) {
+        let timed_out = |_| PullOutcome {
+            elapsed: Duration::ZERO,
+            result: Err(PullFailure::Timeout),
+        };
+        return Ok(jobs.iter().map(timed_out).collect());
+    }
+    let left_ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+    for job in jobs.iter_mut() {
+        job.request.deadline_ms = job.request.deadline_ms.min(left_ms);
+    }
+    Ok(run_by(jobs, group_end))
+}
+
+/// Runs every job at once, each until its request's `deadline_ms` from its
+/// own start or `group_end`, whichever comes first (see [`run_pulls`]).
+fn run_by(jobs: &[PullJob], group_end: Instant) -> Vec<PullOutcome> {
     let uid = os::process_facts(std::process::id()).and_then(|facts| facts.uid);
-    Ok(std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let started: Vec<_> = jobs
             .iter()
             .map(|job| {
@@ -497,7 +540,7 @@ pub fn run_pulls(
                     })
             })
             .collect()
-    }))
+    })
 }
 
 /// Runs one job and times it.
@@ -724,6 +767,37 @@ mod tests {
         format!(
             r#"{{"protocol":"bridge.pull.v1","request_id":"{id}","status":"empty","diag":{{"code":"ok","ms":1}}}}"#
         )
+    }
+
+    /// A group that must end sooner than the shortest plan starts nothing:
+    /// every job is reported timed out at once and its request is untouched.
+    /// With more time left, each request is first cut to the whole
+    /// milliseconds left, so the producer's own guard knows its budget. A
+    /// group end beyond the largest deadline is refused.
+    #[test]
+    fn a_group_end_cuts_requests_and_starts_nothing_below_the_floor() {
+        let marker = std::env::temp_dir().join(format!("pull-floor-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let path = marker.to_str().unwrap();
+        let mut jobs = vec![shell("touch \"$1\"", &[path], request("f", 5_000))];
+        let soon = Instant::now() + Duration::from_millis(u64::from(MIN_PLAN_MS) - 50);
+        let outcomes = run_pulls_until(&mut jobs, soon).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].elapsed, Duration::ZERO);
+        assert!(matches!(outcomes[0].result, Err(PullFailure::Timeout)));
+        assert_eq!(jobs[0].request.deadline_ms, 5_000);
+        assert!(!marker.exists(), "nothing started");
+        let later = Instant::now() + Duration::from_millis(2_000);
+        assert_eq!(run_pulls_until(&mut jobs, later).unwrap().len(), 1);
+        let told = jobs[0].request.deadline_ms;
+        assert!((1_900..=2_000).contains(&told), "{told}");
+        assert!(marker.exists(), "started");
+        std::fs::remove_file(&marker).unwrap();
+        let beyond = Duration::from_millis(u64::from(MAX_PULL_DEADLINE_MS) + 1_000);
+        assert!(matches!(
+            run_pulls_until(&mut jobs, Instant::now() + beyond),
+            Err(PullGroupError::InvalidDeadline)
+        ));
     }
 
     /// Runs one job with a generous group deadline and returns its outcome.

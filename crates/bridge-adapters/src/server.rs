@@ -1187,12 +1187,32 @@ fn client_gone(reader: &mut BufReader<UnixStream>) -> bool {
     gone || reader.get_ref().set_nonblocking(false).is_err()
 }
 
-/// Writes one response line.
-fn write_response(stream: &mut UnixStream, response: &ChannelResponse) -> std::io::Result<()> {
+/// The wire line of one response: its JSON and the newline.
+fn response_line(response: &ChannelResponse) -> std::io::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(response).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    stream.write_all(&line)?;
+    Ok(line)
+}
+
+/// Writes one response line.
+fn write_response(stream: &mut impl Write, response: &ChannelResponse) -> std::io::Result<()> {
+    stream.write_all(&response_line(response)?)?;
     stream.flush()
+}
+
+/// Writes all of `bytes` and flushes. On failure, returns how many bytes the
+/// writer accepted first: zero means no byte reached the peer.
+fn write_counted(writer: &mut impl Write, bytes: &[u8]) -> Result<(), usize> {
+    let mut sent = 0;
+    while sent < bytes.len() {
+        match writer.write(&bytes[sent..]) {
+            Ok(0) => return Err(sent),
+            Ok(count) => sent += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(sent),
+        }
+    }
+    writer.flush().map_err(|_| sent)
 }
 
 /// Serves one protected connection, accepted at `accepted` (a pull plan's
@@ -1386,7 +1406,10 @@ fn serve_hook(
 /// deadline, or whose hook left before any reply byte was written, are
 /// recorded known unsent and stay queued. So are the frames of a pulled reply
 /// that would start after its plan's safe reply time: that hook gets `ok`,
-/// and its pulled items are skipped without a cookie write.
+/// and its pulled items are skipped without a cookie write. The reply is
+/// rendered before these last checks, and its write is counted: frames of a
+/// write that failed before the peer took any byte stay queued the same way,
+/// while a failure after any byte left keeps an unknown outcome.
 fn reply_hook(
     state: &ChannelState,
     peer: os::PeerIdentity,
@@ -1394,7 +1417,7 @@ fn reply_hook(
     admission: &HookAdmission,
     step: pull::Step,
     reader: &mut BufReader<UnixStream>,
-    writer: &mut UnixStream,
+    writer: &mut impl Write,
 ) {
     let pulled = match step {
         pull::Step::Plain => None,
@@ -1448,9 +1471,32 @@ fn reply_hook(
         let _ = write_response(writer, &ChannelResponse::Ok);
         return;
     }
-    // A hook that left while custody reserved its frames was sent no reply
-    // byte, so they stay queued for a later hook. Once the write starts, any
-    // failure may follow a hand-off.
+    // Rendered first, so only the write follows the last checks.
+    let mut context = pull_text.to_owned();
+    if !context.is_empty() && !frames.is_empty() {
+        context.push_str("\n\n");
+    }
+    let mut includes_note = false;
+    for (_, record) in &frames {
+        let text = record.recipient_text();
+        includes_note |= text.len() != record.manifest.len();
+        context.push_str(&text);
+    }
+    let stdout = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": admission.kind.as_str(),
+            "additionalContext": context,
+        }
+    })
+    .to_string();
+    let digest = sha256_hex(stdout.as_bytes());
+    let line = response_line(&ChannelResponse::Inject {
+        stdout,
+        digest: digest.clone(),
+    });
+    // A hook that left while custody reserved its frames, or while the reply
+    // was rendered, was sent no reply byte, so they stay queued for a later
+    // hook.
     if client_gone(reader) {
         let evidence = "hook left before the reply was written";
         defer_unsent(state, frames, evidence, current_unix_millis());
@@ -1471,39 +1517,26 @@ fn reply_hook(
         let _ = write_response(writer, &ChannelResponse::Ok);
         return;
     }
-    let mut context = pull_text.to_owned();
-    if !context.is_empty() && !frames.is_empty() {
-        context.push_str("\n\n");
-    }
-    let mut includes_note = false;
-    for (_, record) in &frames {
-        let text = record.recipient_text();
-        includes_note |= text.len() != record.manifest.len();
-        context.push_str(&text);
-    }
-    let stdout = serde_json::json!({
-        "hookSpecificOutput": {
-            "hookEventName": admission.kind.as_str(),
-            "additionalContext": context,
-        }
-    })
-    .to_string();
-    let digest = sha256_hex(stdout.as_bytes());
-    let replied = write_response(
-        writer,
-        &ChannelResponse::Inject {
-            stdout,
-            digest: digest.clone(),
-        },
-    );
-    // From here a hand-off may exist: only a matching flush confirmation is
-    // positive evidence; everything else is a retained unknown outcome.
-    let confirmation = match replied {
+    let sent = match &line {
+        Ok(line) => write_counted(writer, line),
+        Err(_) => Err(0),
+    };
+    // Once any reply byte may have left, a hand-off may exist: only a matching
+    // flush confirmation is positive evidence; everything else is a retained
+    // unknown outcome. A write that failed before the peer took a byte handed
+    // nothing, so its frames stay queued and the pulled items go
+    // unacknowledged.
+    let confirmation = match sent {
         Ok(()) => read_line(
             reader,
             Duration::from_millis(state.timing.handoff_ms.min(30_000)),
         )
         .and_then(|line| serde_json::from_str::<ChannelRequest>(&line).ok()),
+        Err(0) => {
+            let evidence = "hook took no byte of the reply";
+            defer_unsent(state, frames, evidence, current_unix_millis());
+            return;
+        }
         Err(_) => None,
     };
     let outcome = match confirmation {
