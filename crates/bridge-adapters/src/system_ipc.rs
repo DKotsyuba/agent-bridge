@@ -185,6 +185,8 @@ pub(crate) enum Response {
     Attempt { attempt: Option<Box<AttemptRecord>> },
     /// Source froze these attempts together without handing them off.
     InjectFrames { records: Vec<AttemptRecord> },
+    /// The source proved the requested binding was superseded before any reservation.
+    InjectSuperseded {},
     /// Coordinator-selected source and tickets for one native hook flush.
     HookFrames {
         source_uid: u32,

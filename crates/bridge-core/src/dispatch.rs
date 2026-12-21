@@ -601,6 +601,14 @@ pub enum Selection {
     Held(String),
 }
 
+/// Result of a system source's serialized decision for one hook request.
+pub enum InjectDrain {
+    /// Durably invoking frames, or an empty list when no frame was selected.
+    Frames(Vec<AttemptRecord>),
+    /// The addressed actor's binding is older than its persisted epoch. No attempt was reserved.
+    Superseded,
+}
+
 /// What a fenced invocation request resulted in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invoked {
@@ -2041,6 +2049,42 @@ impl Storage {
         )
     }
 
+    /// Drains for the system coordinator, identifying a superseded binding before reserving work.
+    ///
+    /// The epoch comparison and frame selection share one immediate transaction.
+    /// Other refusals and storage failures remain errors.
+    pub fn drain_system_inject(
+        &mut self,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+        note_bytes: usize,
+    ) -> Result<InjectDrain, CoreError> {
+        timing.validate()?;
+        attestation.address.validate()?;
+        to_sql(now_ms)?;
+        let tx = self.begin()?;
+        if note_bytes <= MAX_RECIPIENT_NOTE_BYTES
+            && attestation.actor_id == attestation.address.native_session_id
+            && stored_epoch(&tx, &attestation.address.to_canonical_string())?
+                .is_some_and(|epoch| epoch > attestation.endpoint_epoch)
+        {
+            tx.commit()?;
+            return Ok(InjectDrain::Superseded);
+        }
+        Self::drain_hook_frames_in(
+            tx,
+            attestation,
+            now_ms,
+            timing,
+            tool_boundary,
+            note_bytes,
+            HOOK_CONTEXT_WIRE_BYTES,
+        )
+        .map(InjectDrain::Frames)
+    }
+
     /// Drains hook frames while their twice-escaped size (with the note
     /// budget) stays within `hook_budget` and the coordinator record bound.
     fn drain_hook_frames_within(
@@ -2053,7 +2097,27 @@ impl Storage {
         hook_budget: usize,
     ) -> Result<Vec<AttemptRecord>, CoreError> {
         timing.validate()?;
-        let mut tx = self.begin()?;
+        Self::drain_hook_frames_in(
+            self.begin()?,
+            attestation,
+            now_ms,
+            timing,
+            tool_boundary,
+            note_bytes,
+            hook_budget,
+        )
+    }
+
+    /// Selects and commits all invoking frames inside the caller's validated transaction.
+    fn drain_hook_frames_in(
+        mut tx: Transaction<'_>,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+        note_bytes: usize,
+        hook_budget: usize,
+    ) -> Result<Vec<AttemptRecord>, CoreError> {
         let mut records = Vec::new();
         let mut hook_bytes = 0;
         let mut ipc_bytes = 0;

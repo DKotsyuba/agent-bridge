@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use bridge_core::dispatch::{
     AttemptRecord, AttemptState, Attestation, DispatchCarrier, DispatchTiming, EffectiveMode,
-    Invoked, Outcome, Selection,
+    InjectDrain, Invoked, Outcome, Selection,
 };
 use bridge_core::recovery::EvidenceTier;
 use bridge_core::service::{self, current_unix_millis};
@@ -152,6 +152,30 @@ fn verified(binding: &BindingFacts) -> Result<Attestation, &'static str> {
     )
     .map(|attestation| attestation.with_multi_event_frames(binding.multi_event_frames))
     .map_err(|_| "invalid binding")
+}
+
+/// Applies the source's inject decision to binding facts from the fixed parent.
+pub(super) fn drain_inject(
+    storage: &mut bridge_core::Storage,
+    binding: &BindingFacts,
+    now_ms: u64,
+    timing: &DispatchTiming,
+    tool_boundary: bool,
+) -> Response {
+    let Ok(attestation) = verified(binding) else {
+        return Response::Failed {};
+    };
+    match storage.drain_system_inject(
+        &attestation,
+        now_ms,
+        timing,
+        tool_boundary,
+        binding.recipient_note_bytes,
+    ) {
+        Ok(InjectDrain::Frames(records)) => Response::InjectFrames { records },
+        Ok(InjectDrain::Superseded) => Response::InjectSuperseded {},
+        Err(_) => Response::Failed {},
+    }
 }
 
 /// Checks the frozen bytes and that the bounded member list contains distinct identities.
@@ -702,24 +726,18 @@ impl Worker {
                 now_ms,
                 lease_ms,
                 handoff_ms,
-            } => match verified(&binding) {
-                Ok(attestation) => match self.running.with_storage(|storage| {
-                    storage.drain_hook_frames_with_note_budget(
-                        &attestation,
-                        now_ms,
-                        &DispatchTiming {
-                            lease_ms,
-                            handoff_ms,
-                        },
-                        tool_boundary,
-                        binding.recipient_note_bytes,
-                    )
-                }) {
-                    Ok(records) => Response::InjectFrames { records },
-                    Err(_) => Response::Failed {},
-                },
-                Err(_) => Response::Failed {},
-            },
+            } => self.running.with_storage(|storage| {
+                drain_inject(
+                    storage,
+                    &binding,
+                    now_ms,
+                    &DispatchTiming {
+                        lease_ms,
+                        handoff_ms,
+                    },
+                    tool_boundary,
+                )
+            }),
             Request::MarkInvoking {
                 fence,
                 binding,

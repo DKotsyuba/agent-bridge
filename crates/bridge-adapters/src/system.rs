@@ -1059,7 +1059,8 @@ fn initial_outcome(shared: &Coordinator, ticket: u64, outcome: WireOutcome) {
     }
 }
 
-/// Selects one source for a genuine hook and registers each frame before handing it out.
+/// Selects the first source with frames, stopping on a superseded binding.
+/// Registers each selected frame before handing it out.
 fn drain_hook(
     shared: &Coordinator,
     peer: u32,
@@ -1117,6 +1118,8 @@ fn drain_hook(
             left,
         )? {
             Response::InjectFrames { records } if records.is_empty() => {}
+            // Only empty replies reach another source, so no earlier frame needs settlement.
+            Response::InjectSuperseded {} => break,
             Response::InjectFrames { records } => {
                 if !records.iter().all(|record| {
                     valid_attempt(
@@ -2119,6 +2122,326 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             jobs: AtomicUsize::new(0),
         })
+    }
+
+    /// Supplies a real source store behind a synthetic coordinator RPC peer.
+    struct HookWorker {
+        /// The source's private IPC endpoint.
+        link: Link,
+        /// Requests received from the coordinator.
+        incoming: mpsc::Receiver<Incoming>,
+        /// Isolated source custody.
+        storage: bridge_core::Storage,
+    }
+
+    impl HookWorker {
+        /// Pairs a worker and its coordinator link without starting a service.
+        fn new(uid: u32, incoming: mpsc::SyncSender<Incoming>) -> (Link, Self) {
+            let (parent, child) = UnixStream::pair().unwrap();
+            let (tx, rx) = mpsc::sync_channel(8);
+            (
+                Link::new(parent, 7, uid, incoming).unwrap(),
+                Self {
+                    link: Link::new(child, 7, 0, tx).unwrap(),
+                    incoming: rx,
+                    storage: bridge_core::Storage::open_in_memory(bridge_core::Limits::new(1000))
+                        .unwrap(),
+                },
+            )
+        }
+
+        /// Receives a request, allowing the test to delay its storage decision.
+        fn request(&self) -> (u64, Request) {
+            let Incoming::Request {
+                request_id,
+                request,
+                ..
+            } = self.incoming.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected a request");
+            };
+            (request_id, request)
+        }
+
+        /// Makes the production source drain decision and replies over the private wire.
+        fn drain(&mut self, (id, request): (u64, Request), epoch: u64) {
+            let Request::DrainInject {
+                binding,
+                now_ms,
+                lease_ms,
+                handoff_ms,
+                tool_boundary,
+            } = request
+            else {
+                panic!("expected an inject drain");
+            };
+            assert_eq!(binding.endpoint_epoch, epoch);
+            let reply = crate::system_worker::drain_inject(
+                &mut self.storage,
+                &binding,
+                now_ms,
+                &DispatchTiming {
+                    lease_ms,
+                    handoff_ms,
+                },
+                tool_boundary,
+            );
+            self.link.respond(id, reply).unwrap();
+        }
+    }
+
+    /// Installs a renewal through the complete coordinator barrier on both sources.
+    fn renew_hook_binding(
+        shared: &Coordinator,
+        binding: BindingFacts,
+        mut workers: [&mut HookWorker; 2],
+    ) {
+        std::thread::scope(|scope| {
+            let apply = scope.spawn(|| apply_binding(shared, 2000, binding));
+            for phase in 0..3 {
+                for worker in &mut workers {
+                    let (id, request) = worker.request();
+                    match (phase, request) {
+                        (0, Request::Freeze { target }) => {
+                            worker.storage.freeze_recipient(&target).unwrap();
+                        }
+                        (1, Request::ApplyBinding { binding, now_ms }) => {
+                            let attestation = Attestation::verified(
+                                binding.address,
+                                binding.actor,
+                                binding.endpoint_epoch,
+                                binding.lifecycle,
+                                binding.capabilities,
+                                binding.proof_ref,
+                            )
+                            .unwrap();
+                            worker
+                                .storage
+                                .observe_binding(&attestation, now_ms)
+                                .unwrap();
+                        }
+                        (2, Request::Unfreeze { target }) => {
+                            worker.storage.unfreeze_recipient(&target).unwrap();
+                        }
+                        _ => panic!("unexpected binding barrier request"),
+                    }
+                    worker.link.respond(id, Response::Ok {}).unwrap();
+                }
+            }
+            apply.join().unwrap().unwrap();
+        });
+    }
+
+    /// A delayed old hook leaves custody and accounting intact in either renewal ordering.
+    #[test]
+    fn superseded_hook_stops_scanning_and_fresh_hook_delivers_once() {
+        use bridge_core::{Envelope, EventId, Kind, Metadata, Mode, Payload, Policy, PublisherId};
+
+        for renew_before_admission in [true, false] {
+            let (tx, _rx) = mpsc::sync_channel(8);
+            let (source_link, mut source) = HookWorker::new(1000, tx.clone());
+            let (next_link, mut next) = HookWorker::new(2000, tx);
+            let shared = coordinator(BTreeMap::from([(1000, source_link), (2000, next_link)]));
+            let mut old = binding();
+            old.lifecycle = Lifecycle::Active;
+            old.capabilities.inject = true;
+            let mut fresh = old.clone();
+            fresh.endpoint_epoch += 1;
+            let event = Envelope::new(
+                PublisherId::new("source").unwrap(),
+                EventId::new("event").unwrap(),
+                old.address.clone(),
+                Kind::new("worker.completed").unwrap(),
+                Mode::Inject,
+                Policy::KeepAll,
+                Payload::new("fixture context").unwrap(),
+                Metadata::new(),
+                None,
+            )
+            .unwrap();
+            source
+                .storage
+                .register_source_tag("source", "source")
+                .unwrap();
+            source
+                .storage
+                .publish(&event, current_unix_millis())
+                .unwrap();
+
+            if renew_before_admission {
+                renew_hook_binding(&shared, fresh.clone(), [&mut source, &mut next]);
+            }
+            std::thread::scope(|scope| {
+                let drain = scope.spawn(|| drain_hook(&shared, 2000, old.clone(), true));
+                let request = source.request();
+                // Receipt establishes that current() passed, while selection is still pending.
+                if !renew_before_admission {
+                    renew_hook_binding(&shared, fresh.clone(), [&mut source, &mut next]);
+                }
+                source.drain(request, old.endpoint_epoch);
+                assert!(matches!(
+                    drain.join().unwrap().unwrap(),
+                    Response::HookFrames { source_uid: 0, frames } if frames.is_empty()
+                ));
+            });
+            assert!(next.incoming.try_recv().is_err());
+            assert!(source.storage.attempt(1).unwrap().is_none());
+            assert!(shared.active.load(Ordering::SeqCst));
+            {
+                let state = shared.state.lock().unwrap();
+                assert!(state.busy.is_empty());
+                assert!(state.tickets.is_empty());
+                assert!(state.turns.is_empty());
+            }
+
+            let frame = std::thread::scope(|scope| {
+                let drain = scope.spawn(|| drain_hook(&shared, 2000, fresh.clone(), true));
+                let request = source.request();
+                source.drain(request, fresh.endpoint_epoch);
+                let Response::HookFrames {
+                    source_uid: 1000,
+                    mut frames,
+                } = drain.join().unwrap().unwrap()
+                else {
+                    panic!("expected fresh context from the first source");
+                };
+                assert_eq!(frames.len(), 1);
+                frames.pop().unwrap()
+            });
+            assert!(next.incoming.try_recv().is_err());
+            assert_eq!(frame.record.fence.attempt_seq, 1);
+            assert_eq!(frame.record.fence.endpoint_epoch, fresh.endpoint_epoch);
+            assert!(matches!(
+                drain_hook(&shared, 2000, fresh.clone(), true).unwrap(),
+                Response::HookFrames { source_uid: 0, frames } if frames.is_empty()
+            ));
+
+            std::thread::scope(|scope| {
+                let callback = scope.spawn(|| {
+                    observe_ticket(
+                        &shared,
+                        2000,
+                        1000,
+                        frame.ticket,
+                        frame.record.fence.clone(),
+                        TicketUpdate::Outcome(WireOutcome::HookSubmitted {
+                            evidence: "fixture flush".into(),
+                        }),
+                    )
+                });
+                let (id, request) = source.request();
+                let Request::RecordOutcome {
+                    fence,
+                    outcome,
+                    now_ms,
+                } = request
+                else {
+                    panic!("expected original ticket settlement");
+                };
+                assert_eq!(fence, frame.record.fence);
+                source
+                    .storage
+                    .record_outcome(&fence, outcome.into(), now_ms)
+                    .unwrap();
+                source.link.respond(id, Response::Ok {}).unwrap();
+                callback.join().unwrap();
+            });
+            let state = shared.state.lock().unwrap();
+            let (state, _) = shared
+                .changed
+                .wait_timeout_while(state, Duration::from_secs(2), |state| {
+                    !state.tickets.is_empty()
+                })
+                .unwrap();
+            assert!(state.tickets.is_empty());
+            assert!(state.busy.is_empty());
+            drop(state);
+
+            std::thread::scope(|scope| {
+                let drain = scope.spawn(|| drain_hook(&shared, 2000, fresh.clone(), true));
+                // A successful delivery rotates the next scan to the other source.
+                let request = next.request();
+                next.drain(request, fresh.endpoint_epoch);
+                let request = source.request();
+                source.drain(request, fresh.endpoint_epoch);
+                assert!(matches!(
+                    drain.join().unwrap().unwrap(),
+                    Response::HookFrames { source_uid: 0, frames } if frames.is_empty()
+                ));
+            });
+            assert!(source.storage.attempt(2).unwrap().is_none());
+            assert!(!shared.fatal.load(Ordering::SeqCst));
+        }
+    }
+
+    /// Only a strictly older epoch for the addressed actor can stop the scan nonfatally.
+    #[test]
+    fn superseded_hook_requires_valid_identity_and_epoch() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (link, mut source) = HookWorker::new(1000, tx);
+        let shared = coordinator(BTreeMap::from([(1000, link)]));
+        let mut current = binding();
+        current.endpoint_epoch = 2;
+        source
+            .storage
+            .observe_binding(
+                &Attestation::verified(
+                    current.address.clone(),
+                    current.actor.clone(),
+                    current.endpoint_epoch,
+                    current.lifecycle,
+                    current.capabilities,
+                    current.proof_ref.clone(),
+                )
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+
+        let mut wrong_actor = binding();
+        wrong_actor.actor = "different-actor".into();
+        let mut invalid_epoch = binding();
+        invalid_epoch.endpoint_epoch = 0;
+        let mut invalid_note = binding();
+        invalid_note.recipient_note_bytes = bridge_core::framing::MAX_RECIPIENT_NOTE_BYTES + 1;
+        for invalid in [&wrong_actor, &invalid_epoch, &invalid_note] {
+            assert!(matches!(
+                crate::system_worker::drain_inject(
+                    &mut source.storage,
+                    invalid,
+                    2,
+                    &DispatchTiming::default(),
+                    true,
+                ),
+                Response::Failed {}
+            ));
+        }
+        let mut other_recipient = binding();
+        other_recipient.address.native_session_id = "other-session".into();
+        other_recipient.actor = "other-session".into();
+        let mut future = current.clone();
+        future.endpoint_epoch += 1;
+        for valid in [&other_recipient, &current, &future] {
+            assert!(matches!(
+                crate::system_worker::drain_inject(
+                    &mut source.storage, valid, 2, &DispatchTiming::default(), true,
+                ),
+                Response::InjectFrames { records } if records.is_empty()
+            ));
+        }
+
+        std::thread::scope(|scope| {
+            let drain = scope.spawn(|| drain_hook(&shared, 2000, wrong_actor.clone(), true));
+            let request = source.request();
+            source.drain(request, wrong_actor.endpoint_epoch);
+            assert!(drain.join().unwrap().is_err());
+        });
+        assert!(shared.fatal.load(Ordering::SeqCst));
+        assert!(source.storage.attempt(1).unwrap().is_none());
+
+        let shared = coordinator(BTreeMap::new());
+        assert!(drain_hook(&shared, 1000, binding(), true).is_err());
+        assert!(shared.fatal.load(Ordering::SeqCst));
     }
 
     /// An authenticated work hint admits a source poll ahead of its recovery timer.
