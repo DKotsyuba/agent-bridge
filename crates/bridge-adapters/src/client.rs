@@ -37,8 +37,26 @@ use crate::server::{ChannelRequest, ChannelResponse, is_busy, sha256_hex};
 /// writing and the buffered reader for later lines.
 type Exchanged<T> = (T, UnixStream, BufReader<UnixStream>);
 
-/// Largest hook payload read from the harness, in bytes.
+/// Ordinary native hook input limit, in bytes.
 pub const MAX_HOOK_INPUT_BYTES: usize = 64 * 1024;
+
+/// Local input limit for an opted-in primary Run receipt event, in bytes.
+const MAX_RUN_HOOK_INPUT_BYTES: usize = 1024 * 1024;
+
+/// Read ceiling before the event is known. The client checks eligibility for
+/// the larger budget after decoding and before contacting the daemon.
+pub fn hook_input_read_limit(harness: Harness, generation: Option<u64>) -> usize {
+    if pull_generation(harness, generation).is_some() {
+        MAX_RUN_HOOK_INPUT_BYTES
+    } else {
+        MAX_HOOK_INPUT_BYTES
+    }
+}
+
+/// Keeps the opt-in generation only for harnesses that support Pull.
+fn pull_generation(harness: Harness, generation: Option<u64>) -> Option<u64> {
+    generation.filter(|_| matches!(harness, Harness::CLAUDE_CODE | Harness::CODEX))
+}
 
 /// Largest response line accepted from the channel.
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
@@ -207,13 +225,16 @@ impl ChannelClient {
     /// follows.
     ///
     /// Only the reduced `payload` ([`registry_payload`]) is sent; the plan is
-    /// checked and projected against the hook's own `local` payload.
+    /// checked and projected against the hook's own `local` payload. Expanded
+    /// local inputs must fit the ordinary 64 KiB budget on the channel,
+    /// including the largest possible retry metadata and newline.
     fn offer_pull(
         &self,
         harness: Harness,
         payload: serde_json::Value,
         local: &serde_json::Value,
         generation: u64,
+        expanded: bool,
     ) -> std::io::Result<Exchanged<ChannelResponse>> {
         let mut request = PullHookRequest {
             harness,
@@ -224,6 +245,16 @@ impl ChannelClient {
                 spent_ms: None,
             },
         };
+        if expanded {
+            request.pull.spent_ms = Some(u64::MAX);
+            let size = serde_json::to_vec(&request)
+                .map_err(std::io::Error::other)?
+                .len();
+            if size >= MAX_HOOK_INPUT_BYTES {
+                return Err(std::io::Error::other("hook admission frame too large"));
+            }
+            request.pull.spent_ms = None;
+        }
         let ((reply, mut stream, mut reader), unreported) = self.exchange_with(
             &mut request,
             |request, spent| request.pull.spent_ms = Some(spent),
@@ -276,7 +307,9 @@ impl ChannelClient {
     /// answers with a plan, the plan's producers run as this user before the
     /// ordinary reply is handled, after the hook checked the plan against its
     /// own event (`pull::plan_jobs`); a refused or failed plan prints nothing
-    /// and reports [`HookRun::Failed`].
+    /// and reports [`HookRun::Failed`]. A primary Run `PostToolUse` with a
+    /// nonblank call ID can carry up to 1 MiB of local input while keeping the
+    /// ordinary channel budget.
     pub fn run_hook_with_pull(
         &self,
         harness: Harness,
@@ -288,7 +321,7 @@ impl ChannelClient {
     }
 
     /// One hook event, with a pull offer when `generation` is set and the
-    /// harness has pull.
+    /// harness has pull. Expanded events are checked before any exchange.
     fn hook(
         &self,
         harness: Harness,
@@ -296,25 +329,33 @@ impl ChannelClient {
         out: &mut dyn Write,
         generation: Option<u64>,
     ) -> HookRun {
-        if input.len() > MAX_HOOK_INPUT_BYTES {
+        if input.len() > hook_input_read_limit(harness, generation) {
             return HookRun::Failed("hook payload too large".into());
         }
-        let mut payload: serde_json::Value = match serde_json::from_slice(input) {
-            Ok(value @ serde_json::Value::Object(_)) => value,
-            _ => return HookRun::Failed("hook payload is not a JSON object".into()),
+        let expanded = input.len() > MAX_HOOK_INPUT_BYTES;
+        let mut payload: serde_json::Value = if expanded {
+            match pull::run_bind::strict_hook_object(input, MAX_RUN_HOOK_INPUT_BYTES) {
+                Some(value) if pull::run_bind::is_receipt_event(&value) => value,
+                _ => return HookRun::Failed("hook payload too large".into()),
+            }
+        } else {
+            match serde_json::from_slice(input) {
+                Ok(value @ serde_json::Value::Object(_)) => value,
+                _ => return HookRun::Failed("hook payload is not a JSON object".into()),
+            }
         };
-        // Kept locally for a hook-token reply; never sent back to the daemon.
-        let tool_input = payload.get("tool_input").cloned();
         let wire = registry_payload(&payload);
-        let offer = generation.filter(|_| matches!(harness, Harness::CLAUDE_CODE | Harness::CODEX));
+        let offer = pull_generation(harness, generation);
         let exchanged = match offer {
             None => self.exchange(&ChannelRequest::Hook {
                 harness,
                 payload: wire,
             }),
             Some(generation) => {
-                pull::run_bind::discard_ambiguous_receipt(input, &mut payload);
-                self.offer_pull(harness, wire, &payload, generation)
+                if !expanded {
+                    pull::run_bind::discard_ambiguous_receipt(input, &mut payload);
+                }
+                self.offer_pull(harness, wire, &payload, generation, expanded)
             }
         };
         let (response, mut stream, _reader) = match exchanged {
@@ -347,6 +388,11 @@ impl ChannelClient {
                 }
             }
             ChannelResponse::CallToken { token } => {
+                if expanded {
+                    return HookRun::Failed("unexpected channel response".into());
+                }
+                // Kept locally for a hook-token reply.
+                let tool_input = payload.get("tool_input").cloned();
                 let mut input = match tool_input {
                     None => serde_json::Map::new(),
                     Some(serde_json::Value::Object(input)) => input,
@@ -555,6 +601,57 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::thread::JoinHandle;
+
+    /// Expanded input reaches admission only for an opted-in primary Run
+    /// event, within both its local limit and its serialized channel budget.
+    #[test]
+    fn expanded_run_input_keeps_both_limits() {
+        let client = ChannelClient::new("", Duration::from_secs(1));
+        let event = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-1",
+            "tool_name": "mcp__agent-run__start",
+            "tool_use_id": "call-1",
+        });
+        let run = |harness, generation, input: &[u8]| {
+            client.hook(harness, input, &mut std::io::sink(), generation)
+        };
+        let run_codex = |input: &[u8]| run(Harness::CODEX, Some(1), input);
+        let too_large = HookRun::Failed("hook payload too large".into());
+        let reached_admission = HookRun::Failed("socket has no directory".into());
+
+        let mut input = serde_json::to_vec_pretty(&event).unwrap();
+        input.resize(MAX_RUN_HOOK_INPUT_BYTES, b' ');
+        for harness in [Harness::CODEX, Harness::CLAUDE_CODE] {
+            assert_eq!(run(harness, Some(1), &input), reached_admission);
+            assert_eq!(run(harness, None, &input), too_large);
+        }
+        assert_eq!(run(Harness::OPENCODE, Some(1), &input), too_large);
+        input.push(b' ');
+        assert_eq!(run_codex(&input), too_large);
+
+        for (field, value) in [
+            ("hook_event_name", "PreToolUse"),
+            ("tool_name", "mcp__other__start"),
+            ("tool_use_id", " \t"),
+            ("agent_id", ""),
+            ("agent_transcript_path", "child.jsonl"),
+        ] {
+            let mut unrelated = event.clone();
+            unrelated[field] = value.into();
+            let mut input = serde_json::to_vec(&unrelated).unwrap();
+            input.resize(MAX_HOOK_INPUT_BYTES + 1, b' ');
+            assert_eq!(run_codex(&input), too_large, "{field}");
+        }
+
+        let mut oversized_selector = event.clone();
+        oversized_selector["session_id"] = "x".repeat(MAX_HOOK_INPUT_BYTES).into();
+        let input = serde_json::to_vec(&oversized_selector).unwrap();
+        assert_eq!(
+            run_codex(&input),
+            HookRun::Failed("hook admission frame too large".into())
+        );
+    }
 
     /// A fresh private directory (mode 0700) under `TMPDIR`.
     fn scratch() -> PathBuf {

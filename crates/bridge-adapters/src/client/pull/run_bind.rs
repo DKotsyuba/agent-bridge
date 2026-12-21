@@ -12,6 +12,8 @@ use bridge_protocol::pull::PullRequestV1;
 use bridge_protocol::{NativeAddress, decode_strict_object};
 use serde_json::{Map, Value, json};
 
+use crate::client::{MAX_HOOK_INPUT_BYTES, MAX_RUN_HOOK_INPUT_BYTES};
+
 /// The field that reserves a normalized Run receipt as `native.tool_response`.
 pub(super) const RUN_BIND_FIELD: &str = "tool_response.run_bind_v1";
 
@@ -63,9 +65,50 @@ enum Receipt {
 /// A receipt refused whole: nothing of it is projected.
 struct Refused;
 
+/// Matches the native fields of a primary Run receipt event. Harness and
+/// daemon-attested actor checks belong to the caller.
+pub(in crate::client) fn is_receipt_event(payload: &Value) -> bool {
+    payload["hook_event_name"] == "PostToolUse"
+        && payload["tool_name"]
+            .as_str()
+            .and_then(Call::for_tool)
+            .is_some()
+        && payload["tool_use_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+        && ["agent_id", "agent_transcript_path"]
+            .iter()
+            .all(|key| payload[*key].is_null())
+}
+
+/// Decodes a bounded native JSON object with recursive duplicate rejection.
+/// Converts line breaks to spaces for the strict single-frame decoder,
+/// preserving token boundaries and rejecting raw line breaks in strings.
+pub(in crate::client) fn strict_hook_object(input: &[u8], limit: usize) -> Option<Value> {
+    if input.len() > limit {
+        return None;
+    }
+    if !input.contains(&b'\n') && !input.contains(&b'\r') {
+        return decode_strict_object(input, limit).ok();
+    }
+    // Validate the original because changing line breaks would otherwise
+    // turn forbidden raw line breaks inside a JSON string into valid spaces.
+    serde_json::from_slice::<Value>(input).ok()?;
+    let compact: Vec<_> = input
+        .iter()
+        .map(|&byte| {
+            if matches!(byte, b'\n' | b'\r') {
+                b' '
+            } else {
+                byte
+            }
+        })
+        .collect();
+    decode_strict_object(&compact, limit).ok()
+}
+
 /// Suppresses admission evidence when the opt-in Run event contains duplicate
-/// keys. The caller has already parsed valid JSON, so raw CR and LF can only
-/// be whitespace. Rechecking without them leaves multiline hook input valid.
+/// keys. The caller has already parsed valid JSON, possibly with line breaks.
 pub(in crate::client) fn discard_ambiguous_receipt(input: &[u8], payload: &mut Value) {
     if payload["hook_event_name"] != "PostToolUse"
         || payload["tool_name"]
@@ -75,18 +118,7 @@ pub(in crate::client) fn discard_ambiguous_receipt(input: &[u8], payload: &mut V
     {
         return;
     }
-    let compact;
-    let input = if input.contains(&b'\n') || input.contains(&b'\r') {
-        compact = input
-            .iter()
-            .copied()
-            .filter(|byte| !matches!(byte, b'\n' | b'\r'))
-            .collect::<Vec<_>>();
-        compact.as_slice()
-    } else {
-        input
-    };
-    if decode_strict_object(input, super::super::MAX_HOOK_INPUT_BYTES).is_err()
+    if strict_hook_object(input, MAX_HOOK_INPUT_BYTES).is_none()
         && let Some(object) = payload.as_object_mut()
     {
         object.remove("tool_response");
@@ -145,21 +177,16 @@ pub(super) fn projection<'plan>(
     }
     let text = |field: &str| payload.get(field).and_then(Value::as_str);
     let nonblank = |field: &str| text(field).filter(|value| !value.trim().is_empty());
-    let child_marked = ["agent_id", "agent_transcript_path"]
-        .iter()
-        .any(|key| payload.get(key).is_some_and(|value| !value.is_null()));
     let session = NativeAddress::parse(&request.actor.address)
         .ok()
         .filter(|address| address.harness.as_str() == harness.as_str())
         .map(|address| address.session);
     if !matches!(harness, Harness::CLAUDE_CODE | Harness::CODEX)
         || request.event.name != "PostToolUse"
-        || text("hook_event_name") != Some("PostToolUse")
+        || !is_receipt_event(payload)
         || request.actor.role != "root"
         || request.actor.harness != harness.as_str()
-        || child_marked
         || nonblank("session_id").is_none_or(|id| session.as_deref() != Some(id))
-        || nonblank("tool_use_id").is_none()
         || payload
             .get("turn_id")
             .is_some_and(|turn| !turn.is_null() && !turn.is_string())
@@ -181,7 +208,7 @@ pub(super) fn projection<'plan>(
 fn receipt(call: Call, response: &Value) -> Option<Value> {
     let decoded;
     let response = if let Some(text) = response.as_str() {
-        decoded = decode_strict_object(text.as_bytes(), super::super::MAX_HOOK_INPUT_BYTES).ok()?;
+        decoded = decode_strict_object(text.as_bytes(), MAX_RUN_HOOK_INPUT_BYTES).ok()?;
         if !["content", "structuredContent"]
             .iter()
             .any(|key| decoded.get(*key).is_some())
@@ -633,6 +660,18 @@ mod tests {
             assert_eq!(payload["session_id"], "root");
             assert!(payload.get("tool_response").is_none());
         }
+    }
+
+    /// A large Codex envelope contributes only its normalized selectors.
+    #[test]
+    fn large_codex_envelope_projects_only_compact_receipt() {
+        let structured = json!({"agent_id": ID, "sequence": 3});
+        let envelope = result(
+            vec![text(&"x".repeat(MAX_HOOK_INPUT_BYTES))],
+            Some(structured.clone()),
+        );
+        let encoded = Value::String(envelope.to_string());
+        assert_eq!(receipt(START, Some(&encoded)), Some(structured));
     }
 
     /// Failed, unknown or malformed results give no receipt: an error flag,

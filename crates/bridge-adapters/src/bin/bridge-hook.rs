@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bridge_adapters::client::{ChannelClient, HookRun, MAX_HOOK_INPUT_BYTES};
+use bridge_adapters::client::{ChannelClient, HookRun, hook_input_read_limit};
 use bridge_core::Harness;
 
 /// Dispatches the protected MCP transport or the bounded fail-open lifecycle hook.
@@ -58,7 +58,7 @@ fn main() -> ExitCode {
     };
     let mut input = Vec::new();
     if std::io::stdin()
-        .take(MAX_HOOK_INPUT_BYTES as u64 + 1)
+        .take(hook_input_read_limit(harness, pull) as u64 + 1)
         .read_to_end(&mut input)
         .is_err()
     {

@@ -8057,9 +8057,11 @@ argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--tra
 
 /// Run-owned opt-in cross-binary bind acceptance: a failed/uncertain receipt
 /// naming a different unbound agent only in `tool_input` does not bind or
-/// confirm, while an exact `mcp__agent-run__start` `structuredContent`
-/// `{agent_id,sequence}` receipt binds the expected unbound agent through
-/// PostToolUse without echoing raw task input or unrelated values.
+/// confirm, an ambiguous `BatchOutcomeUnknown` batch receipt with a
+/// contradictory text mirror does not confirm, and a large exact
+/// `mcp__agent-run__start` `structuredContent` `{agent_id,sequence}` receipt
+/// binds the expected unbound agent through PostToolUse without echoing raw
+/// task input, its large marker, or unrelated values.
 #[test]
 #[ignore = "requires Run-owned BRIDGE_TEST_RUN synthetic unbound-agent fixture"]
 fn real_run_bind_via_pull() {
@@ -8081,6 +8083,7 @@ fn real_run_bind_via_pull() {
     ];
     const ORIGINAL_TASK: &str = "SYNTHETIC_ORIGINAL_TASK_INPUT_SENTINEL_71";
     const UNRELATED: &str = "SYNTHETIC_UNRELATED_TOOL_RESPONSE_SENTINEL_72";
+    const LARGE_TASK_MARKER: &str = "SYNTHETIC_LARGE_TASK_MARKER_73";
 
     let absolute_path = |name: &str| -> std::path::PathBuf {
         let value = std::env::var_os(name)
@@ -8146,7 +8149,7 @@ order = 10
 events = ["PostToolUse"]
 roles = ["root"]
 tool_projection = "run_bind_v1"
-tools.{harness_key} = ["mcp__agent-run__start"]
+tools.{harness_key} = ["mcp__agent-run__start", "mcp__agent-run__start_batch"]
 fields = ["session_id", "hook_event_name", "tool_name", "tool_use_id", "turn_id"]
 deadline_ms = 2500
 max_bytes = 16384
@@ -8170,7 +8173,12 @@ argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--tra
     let no_leaks = |label: &str, reply: &serde_json::Value| {
         let stdout = reply["stdout"].as_str().unwrap_or_default();
         let stderr = reply["stderr"].as_str().unwrap_or_default();
-        for value in [ORIGINAL_TASK, UNRELATED, uncertain_agent.as_str()] {
+        for value in [
+            ORIGINAL_TASK,
+            UNRELATED,
+            LARGE_TASK_MARKER,
+            uncertain_agent.as_str(),
+        ] {
             assert!(
                 !stdout.contains(value),
                 "{label} stdout leaked {value}: {reply}"
@@ -8228,6 +8236,46 @@ argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--tra
         assert!(!text.contains("is bound"), "{text}");
     }
 
+    let mirrored_jobs = json!({
+        "jobs": [{"agent_id": uncertain_agent, "sequence": 1}]
+    })
+    .to_string();
+    let ambiguous_payload = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": session,
+        "turn_id": "turn-bind-ambiguous",
+        "tool_use_id": "call-bind-ambiguous",
+        "tool_name": "mcp__agent-run__start_batch",
+        "tool_input": {
+            "task": ORIGINAL_TASK,
+            "unrelated": UNRELATED
+        },
+        "tool_response": {
+            "content": [{"type": "text", "text": mirrored_jobs}],
+            "structuredContent": {"code": "BatchOutcomeUnknown"}
+        }
+    });
+    let ambiguous = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        ambiguous_payload,
+    );
+    assert_eq!(ambiguous["status"], 0, "{ambiguous}");
+    no_leaks("ambiguous", &ambiguous);
+    let ambiguous_stdout = ambiguous["stdout"].as_str().unwrap_or_default();
+    assert!(
+        !ambiguous_stdout.contains("is bound")
+            && !ambiguous_stdout.contains("will be delivered to this chat"),
+        "ambiguous batch receipt must not confirm: {ambiguous}"
+    );
+
+    let large_task = format!(
+        "{ORIGINAL_TASK} {LARGE_TASK_MARKER} {}",
+        "x".repeat(80 * 1024)
+    );
+    assert!(large_task.len() > 64 * 1024);
     let valid_payload = json!({
         "hook_event_name": "PostToolUse",
         "session_id": session,
@@ -8235,7 +8283,7 @@ argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--tra
         "tool_use_id": "call-bind-valid",
         "tool_name": "mcp__agent-run__start",
         "tool_input": {
-            "task": ORIGINAL_TASK,
+            "task": large_task,
             "unrelated": UNRELATED
         },
         "tool_response": {
@@ -8244,6 +8292,7 @@ argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--tra
             "isError": false
         }
     });
+    assert!(valid_payload.to_string().len() > 64 * 1024);
     let valid = run_pull_hook(
         &mut harness,
         &hook_pull,
@@ -8276,7 +8325,12 @@ argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--tra
     );
 
     let daemon_text = log();
-    for value in [ORIGINAL_TASK, UNRELATED, uncertain_agent.as_str()] {
+    for value in [
+        ORIGINAL_TASK,
+        UNRELATED,
+        LARGE_TASK_MARKER,
+        uncertain_agent.as_str(),
+    ] {
         assert!(
             !daemon_text.contains(value),
             "daemon log leaked {value}: {daemon_text}"
