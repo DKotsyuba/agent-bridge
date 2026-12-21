@@ -24,6 +24,9 @@
 //!   unique to each attempt.
 //! - [`owner`]: the generic native-owner wake route for supervisor-owned live
 //!   Codex and Claude Code processes.
+//! - [`ingress`]: the opt-in, off-by-default producer ingress that serves
+//!   one other local account an exact publish, own-event status and narrowed
+//!   capabilities after a kernel peer UID and publisher check.
 //!
 //! Binaries: `bridge-hook` (installed as the harness hook command) and
 //! `bridge-native-daemon` (core service + carriers + channel).
@@ -43,6 +46,7 @@ pub mod codex;
 #[cfg(target_os = "linux")]
 pub(crate) mod codex_live;
 pub mod desktop;
+pub mod ingress;
 /// Shared native daemon configuration.
 pub mod native_config;
 pub mod native_mcp;

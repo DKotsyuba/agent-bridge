@@ -26,6 +26,7 @@ archive before assuming unreleased changes on `main` are included.
 - [Core contract v1](../crates/bridge-core/docs/producer-core-v1.md) — core producer authority, bounded root delivery, routes, and lifetimes
 - [Native ingress contract v1](../crates/bridge-adapters/docs/producer-native-v1.md) — adapter channel registration, evidence claims, and audience assertions
 - [Attempt binding v1](../crates/bridge-adapters/docs/attempt-binding-v1.md) — Linux managed-attempt private journal, B1/B2 wire, and owner v2 boundaries
+- [Cross-account producer ingress v1](../crates/bridge-adapters/docs/producer-ingress-v1.md) — opt-in socket for one producer account: peer UID, publisher binding, and the narrow publish/status surface
 
 ## Project and agent files
 

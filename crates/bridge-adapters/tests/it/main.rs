@@ -23,6 +23,8 @@ mod observations;
 mod owner;
 #[path = "../producer.rs"]
 mod producer;
+#[path = "../producer_ingress.rs"]
+mod producer_ingress;
 #[path = "../qualify_codex.rs"]
 mod qualify_codex;
 #[path = "../system_multi_uid.rs"]

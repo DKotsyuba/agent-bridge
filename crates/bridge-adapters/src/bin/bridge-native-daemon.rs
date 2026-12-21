@@ -29,7 +29,13 @@
 //! outside the registry lock, so an update that leaves the approved bytes
 //! unchanged qualifies again with no restart; until then the new identity is
 //! refused before any state changes. A different digest is cached once and stays
-//! refused (update its configured digest and restart). SIGTERM/SIGINT stop the
+//! refused (update its configured digest and restart).
+//!
+//! Optional `[[producer_ingress]]` entries (off when absent) are validated
+//! before anything starts and opened after the channel; each serves one other
+//! local account the narrow producer surface of
+//! [`bridge_adapters::ingress`]. A refused entry stops the daemon before it
+//! serves. SIGTERM/SIGINT stop new service work, then the ingresses and the
 //! channel, end the background refresh and drain the service.
 
 use std::process::ExitCode;
@@ -39,6 +45,7 @@ use std::time::Duration;
 
 use bridge_adapters::claude::{ClaudeLaterCarrier, ClaudeTiming};
 use bridge_adapters::codex::{CodexQueueCarrier, DEFAULT_HELPER_TIMEOUT};
+use bridge_adapters::ingress::{self, ProducerIngress};
 use bridge_adapters::native_config::NativeConfig;
 use bridge_adapters::registry::LEGACY_OWNER_RELAYS_PREFIX;
 use bridge_adapters::server::{ChannelServer, Custody, LateCustody, private_directory};
@@ -148,6 +155,15 @@ fn main() -> ExitCode {
         Ok(config) => config,
         Err(detail) => return fail("config_parse_failed", detail),
     };
+    // Checked before anything is bound or started; off when the table is absent.
+    if let Err(detail) = ingress::validate(
+        &config.producer_ingress,
+        &config.core,
+        &config.adapters.channel,
+    ) {
+        return fail("producer_ingress_invalid", detail);
+    }
+    let ingress_entries = config.producer_ingress;
     let Some(directory) = config.adapters.channel.parent() else {
         return fail("channel_invalid", "channel socket has no directory");
     };
@@ -245,6 +261,18 @@ fn main() -> ExitCode {
             return fail("channel_start_failed", &error.to_string());
         }
     };
+    let mut ingresses = Vec::with_capacity(ingress_entries.len());
+    for entry in &ingress_entries {
+        match ProducerIngress::start(entry, Arc::clone(&running)) {
+            Ok(ingress) => ingresses.push(ingress),
+            Err(error) => {
+                running.shutdown();
+                ingresses.into_iter().for_each(ProducerIngress::stop);
+                channel.stop();
+                return fail("producer_ingress_start_failed", &error.to_string());
+            }
+        }
+    }
     service::log_event("info", "native_daemon_started", &[]);
     let mut ticks = 0u32;
     while running.is_running() && !terminate.load(Ordering::SeqCst) {
@@ -258,6 +286,7 @@ fn main() -> ExitCode {
         }
     }
     running.shutdown();
+    ingresses.into_iter().for_each(ProducerIngress::stop);
     channel.stop();
     stop_executable_refresh(&registry);
     match Arc::try_unwrap(running) {

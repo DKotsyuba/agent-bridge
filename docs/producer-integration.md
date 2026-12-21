@@ -79,6 +79,19 @@ Configured host support is distinct from a qualification receipt, and a feature 
 not advertised is refused explicitly: check capabilities, do not infer them from DTO
 availability.
 
+`Client::new` accepts only a Bridge server that runs under the producer's own UID.
+A producer under another local account can use an operator-configured
+[cross-account producer ingress](../crates/bridge-adapters/docs/producer-ingress-v1.md):
+
+- Set both endpoints to the ingress socket.
+- Bind the daemon's UID with `Client::with_expected_server_uid(config, bridge_uid)`.
+  The kernel peer UID is checked before a byte is written.
+
+That ingress serves only narrowed capabilities, `status` of the producer's own
+events, and direct-address `message`/`keep_all` publications of kind
+`space.message`. Registration, routes, urgent publication, delivery scopes and
+native reads stay unavailable there.
+
 ## 3. Register before admitting work
 
 At the actual MCP frontend, preserve the framework-protected `_meta` object separately

@@ -264,7 +264,8 @@ let status = client.status(
 Reference specifications: [wire v1](../crates/bridge-protocol/docs/wire-v1.md),
 [core v1](../crates/bridge-core/docs/producer-core-v1.md),
 [native ingress v1](../crates/bridge-adapters/docs/producer-native-v1.md),
-[attempt binding v1](../crates/bridge-adapters/docs/attempt-binding-v1.md), and
+[attempt binding v1](../crates/bridge-adapters/docs/attempt-binding-v1.md),
+[cross-account producer ingress v1](../crates/bridge-adapters/docs/producer-ingress-v1.md), and
 [SDK guide](../crates/bridge-sdk/README.md).
 
 ## Message framing examples

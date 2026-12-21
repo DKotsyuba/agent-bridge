@@ -961,6 +961,10 @@ pub(crate) fn run(
     let text = fs::read_to_string(daemon_config).map_err(|_| "configuration unreadable")?;
     let mut config = NativeConfig::parse(&text)?;
     drop(text);
+    // The cross-account producer ingress is a standalone-daemon opt-in only.
+    if !config.producer_ingress.is_empty() {
+        return Err("producer ingress is not supported by the system service".into());
+    }
     let recipient_note = config.core.recipient_note.clone();
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("worker home unavailable")?);
     if let Some(path) = new_database {

@@ -49,6 +49,21 @@ close and retire; the adapter handles registration, optional audience assertions
 and explicitly granted exact native observations.
 Unsupported paths and features are refused explicitly.
 
+`Client::new` checks that each connected server runs under the caller's own
+effective UID. `Client::with_expected_server_uid(config, uid)` instead binds every
+exchange to exactly `uid`, for example a
+[cross-account producer ingress](../bridge-adapters/docs/producer-ingress-v1.md)
+owned by the Bridge account. Point both endpoints at that socket.
+
+- The kernel peer UID is compared before any credential or request byte is
+  written.
+- A mismatch or an unreadable peer UID is a `NotSent` transport error.
+- No peer PID or `/proc` read is needed, so the server may run in another PID
+  namespace.
+- This is OS user identity only, not process attestation.
+- `expected_server_uid()` reports the binding.
+- Managed-attempt methods keep their own checks.
+
 `observe_recipient(id, ObserveRecipientParams { address })` returns a canonical
 address and `RecipientObservationState`, preserving unknown and unavailable as
 distinct from idle. `resolve_recipient(id, ResolveRecipientParams { host,

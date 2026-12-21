@@ -33,6 +33,11 @@ pub struct NativeConfig {
     pub core: Config,
     /// Native adapter settings.
     pub adapters: AdapterConfig,
+    /// Opt-in producer ingress endpoints (`[[producer_ingress]]`); empty, and
+    /// so off, by default. Only the standalone daemon serves them; the Linux
+    /// system service refuses a non-empty table.
+    #[serde(default)]
+    pub producer_ingress: Vec<crate::ingress::IngressConfig>,
 }
 
 impl NativeConfig {
@@ -93,6 +98,57 @@ host_id = "test"
                 .expect("invalid recipient note");
             assert!(error.starts_with("recipient_note "));
             assert!(!error.contains("private") && !error.contains('é'));
+        }
+    }
+
+    /// The producer ingress table is optional and off when absent; entries are
+    /// strict and must be an array of tables.
+    #[test]
+    fn producer_ingress_is_opt_in_and_strict() {
+        let base = r#"
+database = "bridge.db"
+socket = "core.sock"
+[limits]
+max_admitted_events = 100
+[adapters]
+channel = "channel.sock"
+host_id = "test"
+"#;
+        assert!(
+            NativeConfig::parse(base)
+                .unwrap()
+                .producer_ingress
+                .is_empty()
+        );
+        let entry = r#"
+[[producer_ingress]]
+socket = "/run/space-bridge/ingress.sock"
+peer_uid = 2001
+socket_gid = 2001
+publisher = "agent-space"
+"#;
+        let parsed = NativeConfig::parse(&format!("{base}{entry}")).unwrap();
+        assert_eq!(
+            parsed.producer_ingress,
+            vec![crate::ingress::IngressConfig {
+                socket: "/run/space-bridge/ingress.sock".into(),
+                peer_uid: 2001,
+                socket_gid: 2001,
+                publisher: "agent-space".into(),
+            }]
+        );
+        for invalid in [
+            format!("{base}{entry}kinds = [\"*\"]\n"),
+            format!("{base}[[producer_ingress]]\nsocket = \"/run/x.sock\"\npeer_uid = 2001\n"),
+            format!(
+                "{base}{}",
+                entry.replace("2001\nsocket_gid", "-1\nsocket_gid")
+            ),
+            format!(
+                "{base}[producer_ingress]\nsocket = \"/run/x.sock\"\npeer_uid = 2001\nsocket_gid = 2001\npublisher = \"p\"\n"
+            ),
+        ] {
+            assert!(NativeConfig::parse(&invalid).is_err(), "{invalid}");
         }
     }
 }

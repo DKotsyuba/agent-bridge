@@ -621,3 +621,8 @@ producer onboarding, declaration of generic backend audiences, exact
 reserve/commit/finalize and retry rules, supported host grammar and the
 runtime-configured owned MCP qualification probe. No consumer migration or
 installed-service change is performed by this source feature.
+
+The standalone native daemon can also open an opt-in
+[cross-account producer ingress](docs/producer-ingress-v1.md) (`[[producer_ingress]]`).
+It serves one other local account and one publisher identity, and is off by
+default. The Linux system service refuses it.

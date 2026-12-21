@@ -168,6 +168,33 @@ pub struct PeerIdentity {
 /// blocking std form unchanged. Errors when the platform reports no PID or
 /// the socket is not connected; callers must refuse the connection.
 pub fn peer_identity(stream: &UnixStream) -> std::io::Result<PeerIdentity> {
+    let credentials = peer_credentials(stream)?;
+    let pid = credentials
+        .pid()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| std::io::Error::other("the kernel reported no peer pid"))?;
+    Ok(PeerIdentity {
+        pid,
+        uid: credentials.uid(),
+    })
+}
+
+/// Reads only the kernel-reported effective UID of a connected stream's peer.
+///
+/// Unlike [`peer_identity`] no peer PID is required, so a peer in a PID
+/// namespace this process cannot see still yields its UID. Reads no byte from
+/// the stream and returns it in blocking mode; any error means the caller must
+/// refuse the connection.
+pub fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    peer_credentials(stream).map(|credentials| credentials.uid())
+}
+
+/// Reads the connected peer's kernel credentials through a private
+/// current-thread tokio reactor, used only to call the stable `peer_cred` API.
+/// The clone shares the open file description, so the caller's stream is put
+/// back into blocking mode before returning.
+fn peer_credentials(stream: &UnixStream) -> std::io::Result<tokio::net::unix::UCred> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()?;
@@ -179,18 +206,8 @@ pub fn peer_identity(stream: &UnixStream) -> std::io::Result<PeerIdentity> {
         drop(tokio_stream.into_std()?);
         credentials
     })?;
-    // The clone shares the open file description; restore blocking mode
-    // for the caller's std stream.
     stream.set_nonblocking(false)?;
-    let pid = credentials
-        .pid()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .filter(|pid| *pid > 0)
-        .ok_or_else(|| std::io::Error::other("the kernel reported no peer pid"))?;
-    Ok(PeerIdentity {
-        pid,
-        uid: credentials.uid(),
-    })
+    Ok(credentials)
 }
 
 /// OS facts about one process, read at one instant.

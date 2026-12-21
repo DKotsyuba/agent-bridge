@@ -6,6 +6,21 @@ source, and the crates are not published to crates.io.
 
 ## Unreleased
 
+### Added
+
+- The standalone native daemon can open an opt-in cross-account producer
+  ingress (`[[producer_ingress]]`). It is off by default, and the Linux system
+  service refuses it. Each entry serves one other local account and one
+  publisher identity.
+  - The kernel peer UID is checked before a byte is read.
+  - Only narrowed capabilities, own-event status and direct-address
+    `message`/`keep_all` publications of kind `space.message` are served.
+  - Every other operation, selector or publication shape is refused without a
+    commit.
+- `Client::with_expected_server_uid` binds SDK exchanges to an explicit Bridge
+  server UID. The server's UID is checked before any byte is written.
+  `Client::new` keeps requiring the caller's own UID.
+
 ## [0.10.3] - 2026-12-06
 
 ### Fixed

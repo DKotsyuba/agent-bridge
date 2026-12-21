@@ -196,6 +196,37 @@ policies = ["keep_all"]
 direct_address = true
 ```
 
+### Producer ingress (opt-in)
+
+Off by default. The core socket stays private to the daemon user. A producer
+that runs as another local account can get its own socket, but only from the
+standalone `bridge-native-daemon`. The Linux `--system` service refuses this
+table.
+
+```toml
+[[producer_ingress]]
+socket = "/run/producer-ingress/ingress.sock"  # absolute; inside a provisioned directory
+peer_uid = 1601                                # the only kernel peer UID served; never 0
+socket_gid = 1601                              # group shared with that account; never 0
+publisher = "agent-space"                      # grant with [grant.producer_v1] that credentials must match
+```
+
+- **Directory.** Provision it yourself; Bridge does not create or change it.
+  It must be owned by the daemon user and not writable by group or others.
+  With group `socket_gid` and mode `2710`, the socket inherits that group.
+  Otherwise the daemon user must be a member of that group.
+- **Socket.** It is created with mode `0660`.
+- **Served operations.** Each connection's kernel peer UID is checked before
+  anything is read. Only narrowed `capabilities`, `status` of the publisher's
+  own events, and `publish` are served. A publication must use one canonical
+  address, `message`, `keep_all`, kind `space.message`, no urgency and no
+  delivery scope. The grant must allow all of these, including
+  `direct_address = true`.
+- **Client binding.** Producers bind the daemon's UID with
+  `Client::with_expected_server_uid`.
+
+See the [cross-account ingress contract](../crates/bridge-adapters/docs/producer-ingress-v1.md).
+
 ## Native adapters
 
 `bridge-native-daemon` adds an `[adapters]` table to the same file.
