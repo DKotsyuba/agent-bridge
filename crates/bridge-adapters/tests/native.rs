@@ -6018,3 +6018,473 @@ fn urgent_messages_reach_claude_and_codex_at_post_tool_use() {
         harness.stop();
     }
 }
+
+/// Replaces the lab's real channel with one that serves raw legacy hooks,
+/// optionally configured with opt-in Pull; retries the endpoint lock briefly
+/// while a concurrently forked fixture child still holds an inherited copy.
+fn start_pull_channel(lab: &mut Lab, config: Option<&str>) {
+    lab.channel.take().unwrap().stop();
+    let pull = config.map(|text| {
+        let uid = bridge_adapters::os::process_facts(std::process::id())
+            .and_then(|facts| facts.uid)
+            .expect("own uid");
+        bridge_adapters::server::pull::PullConfig::parse(text, uid).expect("valid pull config")
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let channel = loop {
+        match bridge_adapters::server::ChannelServer::start_with_pull(
+            &lab.socket,
+            Arc::clone(&lab.registry),
+            Arc::clone(&lab.storage) as Arc<dyn Custody>,
+            DispatchTiming::default(),
+            pull.clone(),
+        ) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => break other.expect("channel starts"),
+        }
+    };
+    lab.channel = Some(channel);
+}
+
+/// Runs the owned marked harness's raw channel peer once for `scenario` and
+/// returns its recorded first/second replies and flush confirmation.
+fn pull_exchange(
+    harness: &mut Harnessed,
+    lab: &Lab,
+    peer_hook: &std::path::Path,
+    scenario: serde_json::Value,
+) -> serde_json::Value {
+    let scenario_path = lab.socket.with_extension("pull-scenario");
+    let result_path = lab.socket.with_extension("pull-result");
+    std::fs::write(&scenario_path, scenario.to_string()).unwrap();
+    let _ = std::fs::remove_file(&result_path);
+    let reply = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": peer_hook,
+        "socket": &lab.socket,
+        "harness": Harness::CLAUDE_CODE,
+        "payload": {},
+    }));
+    assert_eq!(reply["status"], 0, "{reply}");
+    assert!(
+        eventually(10_000, || lab
+            .channel
+            .as_ref()
+            .is_some_and(|channel| channel.load() == (0, 0))),
+        "the channel exchange did not finish: {reply}"
+    );
+    serde_json::from_slice(&std::fs::read(&result_path).expect("raw pull peer wrote its result"))
+        .expect("raw pull peer result JSON")
+}
+
+/// Owned raw wire peer for the pull regression test: inert in ordinary test
+/// runs, and when re-executed by the marked fixture harness under the test's
+/// scenario file it drives one hook/plan/complete/flushed exchange and records
+/// the exact replies without a model or native session.
+#[test]
+fn pull_raw_channel_peer() {
+    let Some(socket) = std::env::var_os("BRIDGE_TEST_PULL_SOCKET") else {
+        return;
+    };
+    let socket = std::path::PathBuf::from(socket);
+    let harness = std::env::var("BRIDGE_TEST_PULL_HARNESS").expect("harness name");
+    let scenario: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(socket.with_extension("pull-scenario")).expect("scenario file"),
+    )
+    .expect("scenario JSON");
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(&socket).expect("connect channel");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut request = json!({
+        "op": "hook",
+        "harness": harness,
+        "payload": scenario["payload"],
+    });
+    if let Some(generation) = scenario.get("offer").and_then(serde_json::Value::as_u64) {
+        request["pull"] = json!({"v": 1, "gen": generation});
+    }
+    writeln!(stream, "{request}").expect("request write");
+    stream.flush().expect("request flush");
+    let mut reader = BufReader::new(stream.try_clone().expect("reader clone"));
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("response read");
+    let first: serde_json::Value = serde_json::from_str(&line).expect("response JSON");
+    let mut second = serde_json::Value::Null;
+    let mut flushed = false;
+    if first["result"] == "pull_plan" && scenario["complete"].as_bool().unwrap_or(true) {
+        let pulls = first["pulls"].as_array().expect("plan pulls");
+        assert_eq!(pulls.len(), 1, "expected one synthetic producer: {first}");
+        let pull = &pulls[0];
+        let items: Vec<serde_json::Value> = scenario["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|text| json!({"kind": "memory.brief", "text": text}))
+            .collect();
+        let mut reply = json!({
+            "protocol": "bridge.pull.v1",
+            "request_id": pull["request"]["request_id"],
+            "status": scenario["status"].as_str().unwrap_or("ok"),
+            "items": items,
+            "diag": {"code": "ok", "ms": 1},
+        });
+        if let Some(cookie) = scenario.get("cookie") {
+            reply["cookie"] = cookie.clone();
+        }
+        let complete = json!({
+            "op": "pull_complete",
+            "event_key": first["event_key"],
+            "results": [{"producer": pull["producer"], "ms": 1, "reply": reply}],
+        });
+        writeln!(stream, "{complete}").expect("complete write");
+        stream.flush().expect("complete flush");
+        line.clear();
+        reader.read_line(&mut line).expect("reply read");
+        second = serde_json::from_str(&line).expect("reply JSON");
+        if second["result"] == "inject" && scenario["flush"].as_bool().unwrap_or(false) {
+            writeln!(
+                stream,
+                "{}",
+                json!({"op": "flushed", "digest": second["digest"]})
+            )
+            .expect("flush write");
+            stream.flush().expect("flush confirmation");
+            // The server closes only after recording the confirmed outcome and cookie.
+            line.clear();
+            let _ = reader.read_line(&mut line);
+            flushed = true;
+        }
+    }
+    let result = json!({"first": first, "second": second, "flushed": flushed});
+    std::fs::write(socket.with_extension("pull-result"), result.to_string()).expect("result write");
+}
+
+/// Real channel Pull regression: a synthetic SessionStart memory item and its
+/// cookie become visible after a verified flush and report `same_context` on
+/// the next prompt; shadow plans, unconfirmed replies and abandoned plans leave
+/// the stored cookie untouched; a pull item and a real push frame share one
+/// flushed envelope with the exact separator; a no-offer hook and a daemon
+/// without Pull stay on the ordinary channel reply.
+#[test]
+fn pull_channel_commits_session_start_cookie_only_after_verified_flush() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut lab = Lab::new("pull");
+    let producer_exe = std::fs::canonicalize("/usr/bin/env")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let config = format!(
+        r#"version = 1
+deliver_generations = [12]
+shadow_generations = [11]
+budget_bytes = 8192
+[harness.claude-code]
+events = ["SessionStart", "UserPromptSubmit"]
+host_timeout_ms = {{ SessionStart = 4000, UserPromptSubmit = 4000 }}
+[[producer]]
+name = "memory"
+order = 10
+events = ["SessionStart", "UserPromptSubmit"]
+fields = ["session_id", "hook_event_name"]
+deadline_ms = 1000
+max_bytes = 4096
+argv.claude-code = ["{producer_exe}", "memory"]
+"#
+    );
+    start_pull_channel(&mut lab, Some(&config));
+
+    let peer_bin = lab.dir.0.join("bridge-fixture-pull-peer");
+    std::fs::copy(std::env::current_exe().unwrap(), &peer_bin).unwrap();
+    std::fs::set_permissions(&peer_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let peer_hook = lab.dir.0.join("bridge-fixture-pull-hook");
+    let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    std::fs::write(
+        &peer_hook,
+        format!(
+            "#!/bin/sh\nBRIDGE_TEST_PULL_SOCKET=\"$1\" BRIDGE_TEST_PULL_HARNESS=\"$2\" exec {} --exact {} --nocapture\n",
+            shell_quote(peer_bin.to_string_lossy().as_ref()),
+            shell_quote(&exact_test("pull_raw_channel_peer")),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&peer_hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    let session = "ses-pull";
+    let address = lab.claude_address(session).to_canonical_string();
+    let payload =
+        |event: &str| json!({"hook_event_name": event, "session_id": session, "cwd": "/ignored"});
+    let mut exchange =
+        |scenario: serde_json::Value| pull_exchange(&mut harness, &lab, &peer_hook, scenario);
+
+    // SessionStart delivery: the memory item is printed and only the matching
+    // flushed confirmation commits its cookie.
+    let delivered = exchange(json!({
+        "payload": payload("SessionStart"),
+        "offer": 12,
+        "complete": true,
+        "status": "ok",
+        "items": ["remembered brief"],
+        "cookie": "m1",
+        "flush": true,
+    }));
+    assert_eq!(delivered["first"]["result"], "pull_plan", "{delivered}");
+    let pulls = delivered["first"]["pulls"].as_array().unwrap();
+    assert_eq!(pulls.len(), 1, "{delivered}");
+    assert_eq!(pulls[0]["producer"], "memory");
+    assert_eq!(pulls[0]["fields"], json!(["session_id", "hook_event_name"]));
+    assert_eq!(pulls[0]["argv"], json!([producer_exe.as_str(), "memory"]));
+    let request = &pulls[0]["request"];
+    assert_eq!(request["protocol"], "bridge.pull.v1");
+    assert_eq!(request["mode"], "deliver");
+    assert_eq!(request["event"]["name"], "SessionStart");
+    assert_eq!(request["actor"]["address"], address);
+    assert_eq!(request["actor"]["harness"], "claude-code");
+    assert_eq!(request["actor"]["role"], "root");
+    assert!(request.get("last_delivered").is_none(), "{request}");
+    let generation = request["actor"]["context_gen"].clone();
+    assert_eq!(delivered["second"]["result"], "inject", "{delivered}");
+    assert_eq!(delivered["flushed"], true, "{delivered}");
+    let stdout: serde_json::Value =
+        serde_json::from_str(delivered["second"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        stdout["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    assert_eq!(
+        stdout["hookSpecificOutput"]["additionalContext"],
+        "remembered brief"
+    );
+
+    // The next prompt reports the committed cookie in the same context.
+    let same = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(same["first"]["result"], "pull_plan", "{same}");
+    let request = &same["first"]["pulls"][0]["request"];
+    assert_eq!(request["event"]["name"], "UserPromptSubmit");
+    assert_eq!(request["mode"], "deliver");
+    assert_eq!(request["actor"]["context_gen"], generation);
+    assert_eq!(request["last_delivered"]["cookie"], "m1");
+    assert_eq!(request["last_delivered"]["same_context"], true);
+    assert_eq!(same["second"]["result"], "ok", "{same}");
+    assert_eq!(same["flushed"], false);
+
+    // A shadow plan delivers nothing and cannot replace the stored cookie.
+    let shadow = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 11,
+        "complete": true,
+        "status": "ok",
+        "items": ["shadow text"],
+        "cookie": "shadow-cookie",
+    }));
+    assert_eq!(shadow["first"]["result"], "pull_plan", "{shadow}");
+    let request = &shadow["first"]["pulls"][0]["request"];
+    assert_eq!(request["mode"], "shadow");
+    assert_eq!(request["last_delivered"]["cookie"], "m1");
+    assert_eq!(shadow["second"]["result"], "ok", "{shadow}");
+    assert_eq!(shadow["flushed"], false);
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+
+    // An item delivered without the matching flush stores nothing.
+    let unflushed = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "ok",
+        "items": ["unflushed text"],
+        "cookie": "unflushed-cookie",
+        "flush": false,
+    }));
+    assert_eq!(unflushed["first"]["result"], "pull_plan", "{unflushed}");
+    assert_eq!(unflushed["second"]["result"], "inject", "{unflushed}");
+    assert_eq!(unflushed["flushed"], false);
+    let stdout: serde_json::Value =
+        serde_json::from_str(unflushed["second"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        stdout["hookSpecificOutput"]["additionalContext"],
+        "unflushed text"
+    );
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+
+    // A plan the hook never completes is abandoned and stores nothing.
+    let abandoned = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": false,
+    }));
+    assert_eq!(abandoned["first"]["result"], "pull_plan", "{abandoned}");
+    assert_eq!(
+        abandoned["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(abandoned["second"], serde_json::Value::Null);
+    assert_eq!(abandoned["flushed"], false);
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+
+    // Positive no-offer control: the same hook without an offer keeps the
+    // ordinary channel reply and leaves the cookie in place.
+    let plain = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+    }));
+    assert_eq!(plain["first"]["result"], "ok", "{plain}");
+    assert_eq!(plain["second"], serde_json::Value::Null);
+    assert_eq!(plain["flushed"], false);
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+
+    // Positive combined control: one hook reply carries the pull item ahead of
+    // a real push frame in one envelope, with the exact blank-line separator;
+    // its matching flush settles the push attempt and commits the new cookie.
+    let event = "evt-combined";
+    let target = lab.claude_address(session);
+    lab.publish(event, &target, Mode::Inject, "combined push payload");
+    assert!(lab.attempt(event).is_none());
+    let combined = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "ok",
+        "items": ["combined pull item"],
+        "cookie": "combined-cookie",
+        "flush": true,
+    }));
+    assert_eq!(combined["first"]["result"], "pull_plan", "{combined}");
+    assert_eq!(
+        combined["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(combined["second"]["result"], "inject", "{combined}");
+    assert_eq!(combined["flushed"], true, "{combined}");
+    let raw = combined["second"]["stdout"].as_str().unwrap();
+    assert!(!raw.contains('\n'), "one JSON envelope line: {raw}");
+    let stdout: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(stdout.as_object().unwrap().len(), 1, "{stdout}");
+    assert_eq!(
+        stdout["hookSpecificOutput"].as_object().unwrap().len(),
+        2,
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    let attempt = lab.attempt(event).expect("push frame attempt");
+    let push = attempt.recipient_text();
+    assert!(push.contains("combined push payload"), "{push}");
+    let expected = format!("combined pull item\n\n{push}");
+    assert_eq!(
+        stdout["hookSpecificOutput"]["additionalContext"],
+        expected.as_str()
+    );
+    assert_eq!(attempt.state, AttemptState::HookSubmitted);
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "combined-cookie"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+    assert_eq!(probe["second"]["result"], "ok", "{probe}");
+
+    // Positive old-daemon control: without a Pull configuration the same
+    // offered hook is served as an ordinary hook and receives no plan.
+    start_pull_channel(&mut lab, None);
+    let old = pull_exchange(
+        &mut harness,
+        &lab,
+        &peer_hook,
+        json!({
+            "payload": payload("UserPromptSubmit"),
+            "offer": 12,
+            "complete": true,
+            "status": "ok",
+            "items": ["never delivered"],
+            "cookie": "old-cookie",
+        }),
+    );
+    assert_eq!(old["first"]["result"], "ok", "{old}");
+    assert_eq!(old["second"], serde_json::Value::Null);
+    assert_eq!(old["flushed"], false);
+    harness.stop();
+}
