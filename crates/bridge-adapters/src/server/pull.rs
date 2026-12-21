@@ -30,6 +30,13 @@
 //! holds no registry or storage lock while it waits, and it never logs or
 //! stores item text or projected native fields.
 //!
+//! Tool input reaches only a producer configured with `tool_projection =
+//! "search_v1"`, at a root Claude Code `PreToolUse` of one of its exact tools.
+//! For that plan entry the daemon names the reserved selectors of the current
+//! tool (`SEARCH_TOOLS`) next to `tool_name`, and the hook alone fills them
+//! from its own payload; the daemon never reads, stores or logs tool input,
+//! and configured `fields` can never name a tool selector.
+//!
 //! Cookies, context generations and tool-call deduplication live in bounded
 //! memory only. A cookie belongs to one address, actor and producer. It is
 //! written by compare-and-set, only while the binding epoch, the context
@@ -133,6 +140,13 @@ const MAX_ARG_BYTES: usize = 1024;
 /// Most tool names of one producer and harness.
 const MAX_TOOLS: usize = 32;
 
+/// The only opt-in tool input projection, `tool_projection = "search_v1"`.
+const SEARCH_V1: &str = "search_v1";
+
+/// The `search_v1` tools and, for each, the reserved `tool_input` keys the hook
+/// may project (required key first); the daemon only names them.
+const SEARCH_TOOLS: [(&str, &[&str]); 2] = [("Bash", &["command"]), ("Grep", &["pattern", "path"])];
+
 /// Largest pull configuration file in bytes.
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
@@ -187,7 +201,8 @@ pub(crate) struct PlannedPull {
     /// [`trusted_executable`].
     pub argv: Vec<String>,
     /// Top-level native payload fields the hook copies into `request.native` with
-    /// [`project_native`].
+    /// [`project_native`]; for a `search_v1` producer also the reserved
+    /// selectors of the current tool, which the hook alone fills.
     pub fields: Vec<String>,
     /// The complete request except `native`, which is empty.
     pub request: PullRequestV1,
@@ -446,6 +461,9 @@ struct RawProducer {
     enabled: bool,
     /// Command by harness.
     argv: BTreeMap<String, Vec<String>>,
+    /// Opt-in reserved tool input; only [`SEARCH_V1`].
+    #[serde(default)]
+    tool_projection: Option<String>,
 }
 
 /// The default event budget.
@@ -486,6 +504,9 @@ struct Producer {
     max_bytes: u32,
     /// Trusted command by harness.
     argv: BTreeMap<String, Vec<String>>,
+    /// `search_v1`: a root Claude Code `PreToolUse` producer of exact search
+    /// tools that also receives the current tool's reserved input.
+    search: bool,
 }
 
 impl Producer {
@@ -501,6 +522,25 @@ impl Producer {
                         .get(harness)
                         .is_some_and(|names| names.iter().any(|name| name == "*" || name == tool))
                 }))
+    }
+
+    /// The fields of this producer's plan entry for an event of `tool`: the
+    /// configured selectors, and for a `search_v1` producer the reserved
+    /// selectors of exactly that tool, with `tool_name` added once. Planning
+    /// guarantees a `search_v1` producer serves only its exact search tools.
+    fn plan_fields(&self, tool: Option<&str>) -> Vec<String> {
+        let mut fields = self.fields.clone();
+        let search = SEARCH_TOOLS
+            .iter()
+            .find(|(name, _)| self.search && tool == Some(*name));
+        if let Some((name, keys)) = search {
+            if !fields.iter().any(|field| field == "tool_name") {
+                fields.push("tool_name".into());
+            }
+            fields.push(format!("tool_match:{name}"));
+            fields.extend(keys.iter().map(|key| format!("tool_input.{key}")));
+        }
+        fields
     }
 }
 
@@ -604,6 +644,17 @@ impl PullConfig {
             }
         }
         producers.sort_by(|a, b| (a.order, &a.name).cmp(&(b.order, &b.name)));
+        // The hook projects one tool's input for at most one producer.
+        for (tool, _) in SEARCH_TOOLS {
+            let claude = Harness::CLAUDE_CODE.as_str();
+            let claims = producers
+                .iter()
+                .filter(|p| p.search && p.serves(claude, HookKind::PreToolUse, true, Some(tool)))
+                .count();
+            if claims > 1 {
+                return Err("at most one pull search_v1 producer per tool");
+            }
+        }
         for (harness, kinds) in &events {
             for (kind, _) in kinds {
                 let (count, bytes) = producers
@@ -696,6 +747,31 @@ fn producer(
     } else if !raw.tools.is_empty() {
         return Err("pull producer tools need a tool event");
     }
+    // Tool input is opt-in and narrow: root Claude Code `PreToolUse` only, of
+    // exact, distinct search tools (no wildcard). The tools match the argv
+    // harnesses (checked above), so Claude Code is the only harness.
+    let search = match raw.tool_projection.as_deref() {
+        None => false,
+        Some(SEARCH_V1) => {
+            let tools = raw.tools.get(Harness::CLAUDE_CODE.as_str());
+            if kinds != [HookKind::PreToolUse]
+                || raw.roles != ["root"]
+                || raw.argv.len() != 1
+                || tools.is_none_or(|names| {
+                    !distinct(names)
+                        || names
+                            .iter()
+                            .any(|name| SEARCH_TOOLS.iter().all(|(tool, _)| name != tool))
+                })
+            {
+                return Err(
+                    "pull search_v1 producer must be root claude-code PreToolUse of distinct Bash or Grep tools",
+                );
+            }
+            true
+        }
+        Some(_) => return Err("pull producer tool_projection must be search_v1"),
+    };
     if !raw.enabled {
         return Ok(None);
     }
@@ -714,6 +790,7 @@ fn producer(
         deadline_ms: raw.deadline_ms,
         max_bytes: raw.max_bytes,
         argv: raw.argv,
+        search,
     }))
 }
 
@@ -960,7 +1037,9 @@ impl PullState {
     /// exhausted, the same actor event already waits, or the tool call was
     /// planned before. A root admission whose payload marks a child context
     /// gets no plan, so a child session never reaches a root-only producer.
-    /// Payload content is never compared.
+    /// A `search_v1` producer is planned only with a nonblank call id, and its
+    /// entry names the reserved selectors of the current tool. Payload content
+    /// is never compared.
     pub(crate) fn plan(
         &self,
         harness: Harness,
@@ -1001,6 +1080,13 @@ impl PullState {
                     root,
                     payload.tool_name.as_deref(),
                 )
+                    // The hook projects search input only for a nonblank call
+                    // id and refuses the whole plan otherwise.
+                    && (!producer.search
+                        || payload
+                            .tool_use_id
+                            .as_deref()
+                            .is_some_and(|call| !call.trim().is_empty()))
             })
             .take(MAX_PLAN_PULLS)
             .collect();
@@ -1063,7 +1149,7 @@ impl PullState {
                 pulls.push(PlannedPull {
                     producer: producer.name.clone(),
                     argv: producer.argv[harness_name].clone(),
-                    fields: producer.fields.clone(),
+                    fields: producer.plan_fields(payload.tool_name.as_deref()),
                     request,
                 });
             }
@@ -1506,6 +1592,7 @@ mod tests {
             deadline_ms: 2500,
             max_bytes,
             argv: argv(name),
+            search: false,
         };
         let mut nudge = producer("nudge", 40, vec![HookKind::PreToolUse], 1024);
         nudge.child = true;
@@ -2594,5 +2681,297 @@ argv.claude-code = ["{exe}", "memory"]
         ));
         assert_eq!(sink.drains.load(Ordering::SeqCst), 1);
         assert_eq!(stored(), [false, true]);
+    }
+
+    /// A configuration with a `search_v1` producer for Bash and Grep (order
+    /// 20) and a generic root `PreToolUse` producer (`nudge`, order 40) for
+    /// Claude Code Grep and Codex Bash.
+    fn search_toml() -> String {
+        let exe = system_executable();
+        format!(
+            r#"version = 1
+deliver_generations = [12]
+[harness.claude-code]
+events = ["UserPromptSubmit", "PreToolUse"]
+host_timeout_ms = {{ UserPromptSubmit = 8000, PreToolUse = 5000 }}
+[harness.codex]
+events = ["PreToolUse"]
+host_timeout_ms = {{ PreToolUse = 5000 }}
+[[producer]]
+name = "search"
+order = 20
+events = ["PreToolUse"]
+tools.claude-code = ["Bash", "Grep"]
+tool_projection = "search_v1"
+fields = ["session_id", "cwd"]
+deadline_ms = 1500
+max_bytes = 2048
+argv.claude-code = ["{exe}", "search"]
+[[producer]]
+name = "nudge"
+order = 40
+events = ["PreToolUse"]
+tools.claude-code = ["Grep"]
+tools.codex = ["Bash"]
+fields = ["tool_name"]
+deadline_ms = 1500
+max_bytes = 1024
+argv.claude-code = ["{exe}"]
+argv.codex = ["{exe}"]
+"#
+        )
+    }
+
+    /// `search_v1` is an exact opt-in: a root Claude Code `PreToolUse`
+    /// producer of distinct Bash or Grep tools, at most one producer per tool;
+    /// configured fields never name a tool selector, whatever the producer.
+    #[test]
+    fn search_projection_configuration_is_exact_and_exclusive() {
+        let exe = system_executable();
+        let base = search_toml();
+        let parsed = PullConfig::parse(&base, 4242).unwrap();
+        let search: Vec<_> = parsed.producers.iter().map(|p| p.search).collect();
+        assert_eq!(search, [true, false]);
+        let grep = format!(
+            "[[producer]]\nname = \"grep\"\norder = 21\nevents = [\"PreToolUse\"]\ntools.claude-code = [\"Grep\"]\ntool_projection = \"search_v1\"\nfields = []\ndeadline_ms = 1500\nmax_bytes = 1024\nargv.claude-code = [\"{exe}\"]\n"
+        );
+        let split = base.replace("[\"Bash\", \"Grep\"]", "[\"Bash\"]") + &grep;
+        assert_eq!(PullConfig::parse(&split, 4242).unwrap().producers.len(), 3);
+        let disabled_overlap = format!(
+            "{base}{}",
+            grep.replace("order = 21", "order = 21\nenabled = false")
+        );
+        assert_eq!(
+            PullConfig::parse(&disabled_overlap, 4242)
+                .unwrap()
+                .producers
+                .len(),
+            2
+        );
+        let generic = |field: &str| {
+            format!(
+                "{base}[[producer]]\nname = \"plain\"\norder = 30\nevents = [\"UserPromptSubmit\"]\nfields = [\"{field}\"]\ndeadline_ms = 1500\nmax_bytes = 1024\nargv.claude-code = [\"{exe}\"]\n"
+            )
+        };
+        let only_search = |from: &str, to: &str| {
+            assert_eq!(base.matches(from).count(), 1, "{from}");
+            base.replace(from, to)
+        };
+        let mut invalid = vec![
+            only_search("\"search_v1\"", "\"search_v2\""),
+            only_search("\"search_v1\"", "\"\""),
+            only_search("order = 20", "order = 20\nroles = [\"root\", \"child\"]"),
+            only_search("order = 20", "order = 20\nroles = [\"child\"]"),
+            only_search(
+                "order = 20\nevents = [\"PreToolUse\"]",
+                "order = 20\nevents = [\"PreToolUse\", \"UserPromptSubmit\"]",
+            ),
+            only_search(
+                "order = 20\nevents = [\"PreToolUse\"]",
+                "order = 20\nevents = [\"PostToolUse\"]",
+            ),
+            only_search("[\"Bash\", \"Grep\"]", "[\"*\"]"),
+            only_search("[\"Bash\", \"Grep\"]", "[\"Bash\", \"*\"]"),
+            only_search("[\"Bash\", \"Grep\"]", "[\"Bash\", \"Read\"]"),
+            only_search("[\"Bash\", \"Grep\"]", "[\"Bash\", \"Bash\"]"),
+            only_search("[\"Bash\", \"Grep\"]", "[\"bash\"]"),
+            only_search(
+                "[\"Bash\", \"Grep\"]\ntool_projection",
+                "[\"Bash\", \"Grep\"]\ntools.codex = [\"Bash\"]\ntool_projection",
+            )
+            .replace(
+                &format!("[\"{exe}\", \"search\"]"),
+                &format!("[\"{exe}\", \"search\"]\nargv.codex = [\"{exe}\"]"),
+            ),
+            only_search(
+                "tools.claude-code = [\"Bash\", \"Grep\"]",
+                "tools.codex = [\"Bash\", \"Grep\"]",
+            )
+            .replace(
+                &format!("argv.claude-code = [\"{exe}\", \"search\"]"),
+                &format!("argv.codex = [\"{exe}\", \"search\"]"),
+            ),
+            format!("{base}{grep}"),
+            split.replace(
+                "[\"Grep\"]\ntool_projection",
+                "[\"Grep\", \"Bash\"]\ntool_projection",
+            ),
+            base.replace("order = 40", "order = 40\ntool_projection = \"search_v1\""),
+        ];
+        for selector in [
+            "tool_match:Bash",
+            "tool_match:Grep",
+            "tool_input.command",
+            "tool_input.pattern",
+            "tool_input.path",
+            "tool_input",
+            "tool_response",
+            "tool_response.stdout",
+        ] {
+            invalid.push(only_search(
+                "\"cwd\"]",
+                &format!("\"cwd\", \"{selector}\"]"),
+            ));
+            invalid.push(generic(selector));
+        }
+        for text in &invalid {
+            let error = PullConfig::parse(text, 4242).expect_err(text);
+            assert!(!error.contains(&exe), "{error}");
+        }
+    }
+
+    /// A `search_v1` plan entry names exactly the current tool's reserved
+    /// selectors, which the hook's own plan check accepts and fills from its
+    /// payload (only the selected keys). It is planned only for a root Claude
+    /// Code `PreToolUse` of a configured tool with a nonblank call id; other
+    /// producers keep their fields; Bash and Grep share the producer's cookie.
+    #[test]
+    fn search_plans_match_the_hook_exactly() {
+        let state = PullState::new(PullConfig::parse(&search_toml(), 4242).unwrap());
+        let root = admission(HookKind::PreToolUse, "s1");
+        let native = |tool: &str, call: &str, input: serde_json::Value| {
+            serde_json::json!({
+                "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": "/w",
+                "tool_name": tool, "tool_use_id": call, "tool_input": input,
+            })
+        };
+        let plan_for = |harness: Harness, actor: &HookAdmission, value: &serde_json::Value| {
+            let payload: HookPayload = serde_json::from_value(value.clone()).unwrap();
+            state.plan(harness, actor, &payload, deliver(), 3)
+        };
+        let fields = |planned: &Planned<'_>| -> Vec<Vec<String>> {
+            planned
+                .plan()
+                .pulls
+                .iter()
+                .map(|p| p.fields.clone())
+                .collect()
+        };
+        let bash = native(
+            "Bash",
+            "call-1",
+            serde_json::json!({"command": "cargo test", "description": "private"}),
+        );
+        let planned = plan_for(Harness::CLAUDE_CODE, &root, &bash).unwrap();
+        assert_eq!(
+            fields(&planned),
+            [[
+                "session_id",
+                "cwd",
+                "tool_name",
+                "tool_match:Bash",
+                "tool_input.command"
+            ]]
+        );
+        let jobs =
+            crate::client::pull::plan_jobs(planned.plan(), Harness::CLAUDE_CODE, &bash).unwrap();
+        assert_eq!(
+            serde_json::Value::Object(jobs[0].request.native.clone()),
+            serde_json::json!({
+                "session_id": "s1", "cwd": "/w", "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+            })
+        );
+        // Bash and Grep share the producer's cookie of this actor.
+        let pulled = play(planned, Some(3), |plan| {
+            Some(vec![reply(
+                &plan.pulls[0],
+                PullStatus::Ok,
+                &["hint"],
+                cookie("c1"),
+            )])
+        })
+        .unwrap();
+        flush(&state, pulled, 3);
+        let grep = native(
+            "Grep",
+            "call-2",
+            serde_json::json!({"pattern": "fn main", "path": "/w/src", "glob": "*.rs"}),
+        );
+        let planned = plan_for(Harness::CLAUDE_CODE, &root, &grep).unwrap();
+        assert_eq!(
+            fields(&planned),
+            [
+                vec![
+                    "session_id",
+                    "cwd",
+                    "tool_name",
+                    "tool_match:Grep",
+                    "tool_input.pattern",
+                    "tool_input.path",
+                ],
+                vec!["tool_name"],
+            ]
+        );
+        let last = planned.plan().pulls[0].request.last_delivered.clone();
+        assert_eq!(last.and_then(|last| last.cookie).unwrap().as_str(), "c1");
+        let jobs =
+            crate::client::pull::plan_jobs(planned.plan(), Harness::CLAUDE_CODE, &grep).unwrap();
+        assert_eq!(
+            jobs[0].request.native["tool_input"],
+            serde_json::json!({"pattern": "fn main", "path": "/w/src"})
+        );
+        assert!(!jobs[1].request.native.contains_key("tool_input"));
+        drop(planned);
+        // A blank call id plans no search entry; other producers stay.
+        let blank = native("Grep", " ", serde_json::json!({"pattern": "x"}));
+        let planned = plan_for(Harness::CLAUDE_CODE, &root, &blank).unwrap();
+        assert_eq!(fields(&planned), [["tool_name"]]);
+        crate::client::pull::plan_jobs(planned.plan(), Harness::CLAUDE_CODE, &blank).unwrap();
+        drop(planned);
+        let blank_bash = native("Bash", "", serde_json::json!({"command": "ls"}));
+        assert!(plan_for(Harness::CLAUDE_CODE, &root, &blank_bash).is_none());
+        // Only an exact configured tool, a root actor and Claude Code.
+        let read = native("Read", "call-3", serde_json::json!({"file_path": "/w"}));
+        assert!(plan_for(Harness::CLAUDE_CODE, &root, &read).is_none());
+        let lower = native("bash", "call-4", serde_json::json!({"command": "ls"}));
+        assert!(plan_for(Harness::CLAUDE_CODE, &root, &lower).is_none());
+        let child = admission(HookKind::PreToolUse, "agent-7");
+        let child_bash = native("Bash", "call-5", serde_json::json!({"command": "ls"}));
+        assert!(plan_for(Harness::CLAUDE_CODE, &child, &child_bash).is_none());
+        let mut codex = admission(HookKind::PreToolUse, "s1");
+        codex.address = bridge_core::NativeAddress::new(
+            "host".to_owned(),
+            Harness::CODEX,
+            "store".to_owned(),
+            "s1".to_owned(),
+        )
+        .unwrap();
+        let codex_bash = native("Bash", "call-6", serde_json::json!({"command": "ls"}));
+        let planned = plan_for(Harness::CODEX, &codex, &codex_bash).unwrap();
+        assert_eq!(fields(&planned), [["tool_name"]]);
+        drop(planned);
+        // A root admission whose payload marks a child gets no plan at all.
+        let marked = PullAsk {
+            child_marked: true,
+            ..deliver()
+        };
+        let payload: HookPayload =
+            serde_json::from_value(native("Bash", "call-7", serde_json::json!({}))).unwrap();
+        assert!(
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &payload, marked, 3)
+                .is_none()
+        );
+        assert_eq!(state.memory().active, 0);
+        // A configured `tool_name` is never repeated, which the hook refuses.
+        let mut config = PullConfig::parse(&search_toml(), 4242).unwrap();
+        config.producers[0].fields.insert(0, "tool_name".into());
+        let named = PullState::new(config);
+        let payload: HookPayload = serde_json::from_value(bash.clone()).unwrap();
+        let planned = named
+            .plan(Harness::CLAUDE_CODE, &root, &payload, deliver(), 3)
+            .unwrap();
+        assert_eq!(
+            planned.plan().pulls[0].fields,
+            [
+                "tool_name",
+                "session_id",
+                "cwd",
+                "tool_match:Bash",
+                "tool_input.command"
+            ]
+        );
+        crate::client::pull::plan_jobs(planned.plan(), Harness::CLAUDE_CODE, &bash).unwrap();
     }
 }
