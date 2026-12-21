@@ -54,13 +54,19 @@ struct IngressLab {
 }
 
 impl IngressLab {
-    /// Starts the core with two v1 publishers and an operator, and an ingress
-    /// for [`PUBLISHER`] serving the peer UID `peer` maps this user's UID to.
+    /// Starts the core with the standard grants and an ingress for
+    /// [`PUBLISHER`] serving the peer UID `peer` maps this user's UID to.
     fn start(peer: fn(u32) -> u32) -> IngressLab {
+        IngressLab::start_with_grants(peer, grants())
+    }
+
+    /// Starts the core with `grants` and an ingress for [`PUBLISHER`] serving
+    /// the peer UID `peer` maps this user's UID to.
+    fn start_with_grants(peer: fn(u32) -> u32, grants: Vec<GrantConfig>) -> IngressLab {
         let dir = TempDir::new("ingress");
         let uid = std::fs::metadata(&dir.0).unwrap().uid();
         let directory = ingress_directory(&dir.0, "in");
-        let core_config = core_config(&dir.0);
+        let core_config = core_config_with_grants(&dir.0, grants);
         let running = Arc::new(bridge_core::service::start(core_config.clone()).unwrap());
         let config = IngressConfig {
             socket: directory.join("i.sock"),
@@ -169,13 +175,32 @@ fn grants() -> Vec<GrantConfig> {
     ]
 }
 
-/// Core settings with a private database and socket under `root`.
-fn core_config(root: &Path) -> bridge_core::Config {
+/// One publisher grant with configured `native_scopes`, wildcard recipients
+/// and registration enabled.
+fn scoped_grants(scopes: &[String]) -> Vec<GrantConfig> {
+    vec![
+        serde_json::from_value(json!({
+            "token": TOKEN, "publisher": PUBLISHER, "recipients": ["*"],
+            "kinds": [INGRESS_KIND, "*"], "modes": ["message", "inject"],
+            "policies": ["keep_all", "batch"],
+            "producer_v1": {
+                "registration": true,
+                "direct_address": true,
+                "delivery_scopes": true,
+                "native_scopes": scopes
+            }
+        }))
+        .unwrap(),
+    ]
+}
+
+/// Core settings with a private database and socket under `root` and `grants`.
+fn core_config_with_grants(root: &Path, grants: Vec<GrantConfig>) -> bridge_core::Config {
     bridge_core::Config {
         database: root.join("core.db"),
         socket: root.join("core.sock"),
         limits: bridge_core::Limits::new(100),
-        grants: grants(),
+        grants,
         universal_limits: bridge_core::UniversalLimits::default(),
         recipient_note: None,
     }
@@ -241,6 +266,7 @@ fn exact_publication_status_and_narrowed_capabilities_are_served() {
         .unwrap();
     assert!(full.operations.iter().any(|op| op == "close_route"));
     assert!(full.features.delivery_scopes);
+    assert!(full.grant.native_scopes.is_empty());
     let narrowed = client.capabilities("caps").unwrap();
     let advertised = [
         "capabilities",
@@ -267,7 +293,11 @@ fn exact_publication_status_and_narrowed_capabilities_are_served() {
     assert_eq!(narrowed.grant.allowed_kinds, vec![INGRESS_KIND.to_owned()]);
     assert_eq!(narrowed.grant.allowed_modes, vec![Mode::Message]);
     assert_eq!(narrowed.grant.allowed_policies, vec![PolicyKind::KeepAll]);
-    assert!(narrowed.grant.reply_policies.is_empty() && narrowed.grant.native_scopes.is_empty());
+    assert!(narrowed.grant.reply_policies.is_empty());
+    assert!(
+        narrowed.grant.native_scopes.is_empty(),
+        "legacy empty native scopes stay empty"
+    );
     assert!(narrowed.grant.direct_address);
     assert_eq!(
         narrowed.features,
@@ -336,6 +366,68 @@ fn exact_publication_status_and_narrowed_capabilities_are_served() {
         other => panic!("expected a not-sent mismatch, got {other:?}"),
     }
     assert!(!lab.committed(TOKEN, "space-evt-2"));
+}
+
+/// A nonempty grant `native_scopes` list bounds direct publication on the
+/// ingress and stays advertised exactly as core reports it, while the other
+/// narrowing (including registration) is preserved: an out-of-scope Space
+/// publication is refused as not committed and an allowed prefix works.
+#[test]
+fn configured_native_scopes_bound_publication_and_stay_advertised() {
+    let scopes = vec![
+        "lab-host/claude-code/claude-lab".to_owned(),
+        "lab-host/claude-code/lab-other".to_owned(),
+    ];
+    let lab = IngressLab::start_with_grants(|own| own, scoped_grants(&scopes));
+    let client = lab.client(TOKEN);
+    let full = Client::new(sdk_config(&lab.core, TOKEN))
+        .unwrap()
+        .capabilities("caps-core-scoped")
+        .unwrap();
+    assert_eq!(full.grant.native_scopes, scopes);
+    assert!(full.operations.iter().any(|op| op == "register_call"));
+
+    let narrowed = client.capabilities("caps-scoped").unwrap();
+    assert_eq!(narrowed.grant.native_scopes, scopes);
+    assert!(narrowed.grant.direct_address);
+    assert!(narrowed.grant.reply_policies.is_empty());
+    assert!(narrowed.reply_policies.is_empty());
+    assert_eq!(
+        narrowed.features,
+        Features {
+            consume_assertion: false,
+            delivery_scopes: false,
+            host_observations: false,
+        }
+    );
+    assert!(narrowed.operations.iter().all(|op| op != "register_call"));
+    for op in ["capabilities", "status", "publish"] {
+        assert!(narrowed.operations.iter().any(|o| o == op), "{op}");
+    }
+
+    let allowed = client
+        .publish("scope-allowed", exact("scope-allowed"))
+        .unwrap();
+    assert_eq!(allowed.receipt.destination.address, ADDRESS);
+    assert!(lab.committed(TOKEN, "scope-allowed"));
+
+    let mut outside = exact("scope-outside");
+    outside.destination = Destination::Address {
+        address: "lab-host/claude-code/outside-lab/session-1".into(),
+    };
+    let error = refused(client.execute("scope-outside", Operation::Publish(outside)));
+    assert_eq!(
+        (error.class, error.reason.as_str()),
+        (ErrorClass::Forbidden, "publication_not_allowed")
+    );
+    assert_eq!(error.effect, Some(MutationEffect::NotCommitted));
+    assert_eq!(
+        error.reconciliation,
+        Some(ReconciliationKey::Event {
+            event_id: "scope-outside".into()
+        })
+    );
+    assert!(!lab.committed(TOKEN, "scope-outside"));
 }
 
 /// Every other publication shape is forbidden with `not_committed` and its

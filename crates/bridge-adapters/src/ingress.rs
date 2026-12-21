@@ -14,9 +14,10 @@
 //! - Only `capabilities` (narrowed to this surface), `publish` and `status`
 //!   of an own event are served. A publication must name one explicit
 //!   canonical address, use `message` mode and `keep_all`, not be urgent, have
-//!   kind [`INGRESS_KIND`] and carry no delivery scope. Core grant, replay,
-//!   expiry and custody rules still apply. Every other operation, selector or
-//!   publication shape is `forbidden` and commits nothing.
+//!   kind [`INGRESS_KIND`] and carry no delivery scope. Core grant, native
+//!   scope, replay, expiry and custody rules still apply. Every other
+//!   operation, selector or publication shape is `forbidden` and commits
+//!   nothing.
 //!
 //! The socket lives in an existing operator-provisioned directory owned by the
 //! daemon user that no group or other user can write. It is created with mode
@@ -826,9 +827,10 @@ fn admissible(params: &PublishParams) -> bool {
 
 /// Narrows core capabilities to what this ingress admits: only the advertised
 /// operations, `message`, `keep_all` and [`INGRESS_KIND`] (when the grant
-/// allows them), no reply policies, native scopes, evidence variants, native
-/// contracts, open routes or optional features. Other limits, versions,
-/// retention and the grant's `direct_address` fact are kept.
+/// allows them), no reply policies, evidence variants, native contracts, open
+/// routes or optional features. Other limits, versions, retention and the
+/// grant's `direct_address` and `native_scopes` facts are kept, since core
+/// applies nonempty native scopes to direct-address publication.
 fn narrow(mut capabilities: Capabilities) -> Capabilities {
     capabilities
         .operations
@@ -856,7 +858,6 @@ fn narrow(mut capabilities: Capabilities) -> Capabilities {
         Vec::new()
     };
     grant.reply_policies.clear();
-    grant.native_scopes.clear();
     capabilities.features = Features {
         consume_assertion: false,
         delivery_scopes: false,
