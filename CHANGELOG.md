@@ -47,6 +47,22 @@ source, and the crates are not published to crates.io.
   text. No live native-host qualification has been run; checks are synthetic.
   See
   [opt-in search_v1 tool projection](docs/configuration.md#opt-in-search_v1-tool-projection).
+- Pull `tool_projection = "run_bind_v1"` lets an opt-in root Claude Code or
+  Codex `PostToolUse` producer of exact Agent Run start tools receive one
+  compact admission receipt (`{agent_id, sequence}`, blocked start, or ordered
+  batch jobs) as `native.tool_response`. The hook projects only from its own
+  payload, the initial hook frame and daemon carry no raw tool data or receipt,
+  and only the matched producer sees it; failed or uncertain receipts are
+  omitted while the producer still runs with ordinary call selectors, and a
+  plan mismatch or older hook refuses the plan whole. Existing
+  `agent-run hook bind --quiet` remains an independent binding-only fallback
+  sharing one binding with Pull in either order. A paired synthetic Codex
+  `PostToolUse` check passed on real binaries with one accepted and one
+  uncertain start; live receipt readiness is not claimed (fixes remain pending
+  for serialized Codex batch envelopes and contradictory machine mirrors, and
+  the hook keeps its 64 KiB local input cap), nor live activation or full
+  parity. See
+  [run_bind_v1 receipt projection](docs/configuration.md#opt-in-run_bind_v1-receipt-projection).
 
 ### Fixed
 
@@ -80,7 +96,8 @@ source, and the crates are not published to crates.io.
   the unreported start of its offer (capturing kernel listen wait without
   charging `spent_ms` twice, while re-charging accept-to-plan time
   conservatively), cuts each producer child's budget to whole milliseconds
-  left, and starts none below 100 ms. Reply writes count accepted bytes: zero
+  left, and starts none only when no whole millisecond remains; the daemon's
+  100 ms floor applies to planning only. Reply writes count accepted bytes: zero
   progress defers reserved push frames as known_unsent and skips `ok` pull
   cookies, while any partial or ambiguous write stays unknown; in-memory cookie
   limits are LRU 1024 addresses, 64 oldest-evicted cookies per address, and

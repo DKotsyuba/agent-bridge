@@ -291,8 +291,9 @@ need their `tool_use_id`) and source, this harness, and the same mode and actor
 as the others; a child-marked payload is planned only for the `child` role; and
 each command has 1–32 arguments of at most 1024 bytes. A plan the hook did not
 offer for is never run. The hook then copies only the planned string selectors
-from its own payload into each request; `prompt`, `tool_input` and
-`tool_response` are never copied.
+from its own payload into each request; `prompt` and raw `tool_input` or
+`tool_response` are never copied. The only additions are the opt-in reserved
+projections below, each for one matched producer.
 
 Producers run in parallel, at most five, directly (never through a shell), as the
 hook's user with its environment and working directory, each in its own process
@@ -303,15 +304,45 @@ request line and end of input and must write one reply line and exit
 successfully within its request deadline; the hook counts the plan deadline
 from the unreported start of its offer—the first attempt's start, or the end of
 a retried offer's reported `spent_ms`—cuts each request deadline to the whole
-milliseconds left, and with less than 100 ms left starts no producer and
-reports every producer timed out at once with zero elapsed. A run whose reply is
-not complete and whose producer has
+milliseconds left, and starts no producer only when no whole millisecond
+remains, reporting every producer timed out at once with zero elapsed; the
+daemon's 100 ms floor bounds planning, not the plan. A run whose reply is not
+complete and whose producer has
 not exited by then, or whose output is oversized, is killed with its whole process
 group and reaped; only a reply valid for its own request from a successful exit is
 reported, every other run as a closed failure class. The hook then sends one `pull_complete` with one result per planned
 producer on the same connection and handles the following `ok`, `inject` (print,
 flush, `flushed`) or refusal exactly as an ordinary hook reply. It never retries
 a plan, and one producer's request or reply never reaches another producer.
+
+### Run receipt projection (`run_bind_v1`)
+
+A root Claude Code or Codex `PostToolUse` producer configured with
+`tool_projection = "run_bind_v1"` receives one compact Agent Run admission
+receipt as `native.tool_response`; the exact opt-in tools, fields, TOML and
+currently recognized receipt shapes are in
+[the configuration rules](../../../docs/configuration.md#opt-in-run_bind_v1-receipt-projection).
+The initial hook frame carries only registry selectors and never raw
+`tool_input`, `tool_response`, MCP text or receipt values. The hook alone
+projects the receipt from its own payload and sends it only to the one matched
+producer; the plan names only `tool_match:<tool>` and
+`tool_response.run_bind_v1`, the daemon never parses, stores or logs the
+receipt, and other producers receive none of it. While an inexact `start_batch`
+entry is marked at its position, a failed, uncertain, missing, malformed or
+disagreeing result gives no receipt whole; the producer still runs with its
+ordinary call selectors. A plan with wrong fields, tool, host, role, child
+marker, session or call id is refused whole, and a hook predating the
+projection refuses it too, so nothing runs and queued push waits. The hook
+reads at most 64 KiB of native hook input; larger input fails locally before
+projection. Bridge alone delivers proactive context; Run owns binding and
+confirmation. The existing `agent-run hook bind --quiet` remains an independent
+binding-only fallback (no context output, `{}` on stdout, existing failure
+status) and shares one binding with Pull in either order; `agent-run hook
+bridge-pull` refuses OpenCode and `--quiet`. Live receipt readiness is not
+claimed: fixes remain pending for serialized Codex batch envelopes and
+contradictory machine mirrors, and the 64 KiB local input cap remains. Only the
+paired synthetic Codex `PostToolUse` check on real binaries (one accepted and
+one uncertain start) is verified; no live activation or full parity is claimed.
 
 ## Native-owner busy delivery fences
 
