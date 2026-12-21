@@ -8,22 +8,12 @@
 //! any human-readable line stay in the hook and are never logged.
 
 use bridge_core::Harness;
-use bridge_protocol::NativeAddress;
 use bridge_protocol::pull::PullRequestV1;
+use bridge_protocol::{NativeAddress, decode_strict_object};
 use serde_json::{Map, Value, json};
 
 /// The field that reserves a normalized Run receipt as `native.tool_response`.
 pub(super) const RUN_BIND_FIELD: &str = "tool_response.run_bind_v1";
-
-/// Native tool names a `run_bind_v1` producer may match, one producer each.
-const RUN_BIND_TOOLS: [&str; 6] = [
-    "mcp__agent-run__start",
-    "mcp__agent-run__resume",
-    "mcp__agent-run__start_batch",
-    "mcp__agent_run__start",
-    "mcp__agent_run__resume",
-    "mcp__agent_run__start_batch",
-];
 
 /// Most jobs of one batch receipt, Run's own batch bound.
 const MAX_BATCH_JOBS: usize = 20;
@@ -46,6 +36,18 @@ enum Call {
     Batch,
 }
 
+impl Call {
+    /// Selects the receipt shape for one exact native tool name.
+    fn for_tool(tool: &str) -> Option<Self> {
+        match tool {
+            "mcp__agent-run__start" | "mcp__agent_run__start" => Some(Self::Start),
+            "mcp__agent-run__resume" | "mcp__agent_run__resume" => Some(Self::Resume),
+            "mcp__agent-run__start_batch" | "mcp__agent_run__start_batch" => Some(Self::Batch),
+            _ => None,
+        }
+    }
+}
+
 /// One normalized receipt read from one machine location.
 #[derive(PartialEq, Eq)]
 enum Receipt {
@@ -60,6 +62,36 @@ enum Receipt {
 
 /// A receipt refused whole: nothing of it is projected.
 struct Refused;
+
+/// Suppresses admission evidence when the opt-in Run event contains duplicate
+/// keys. The caller has already parsed valid JSON, so raw CR and LF can only
+/// be whitespace. Rechecking without them leaves multiline hook input valid.
+pub(in crate::client) fn discard_ambiguous_receipt(input: &[u8], payload: &mut Value) {
+    if payload["hook_event_name"] != "PostToolUse"
+        || payload["tool_name"]
+            .as_str()
+            .and_then(Call::for_tool)
+            .is_none()
+    {
+        return;
+    }
+    let compact;
+    let input = if input.contains(&b'\n') || input.contains(&b'\r') {
+        compact = input
+            .iter()
+            .copied()
+            .filter(|byte| !matches!(byte, b'\n' | b'\r'))
+            .collect::<Vec<_>>();
+        compact.as_slice()
+    } else {
+        input
+    };
+    if decode_strict_object(input, super::super::MAX_HOOK_INPUT_BYTES).is_err()
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.remove("tool_response");
+    }
+}
 
 /// The `run_bind_v1` portion of a planned producer whose sorted tool fields
 /// were `[matched, RUN_BIND_FIELD]`. Returns the matched tool and the
@@ -80,17 +112,17 @@ struct Refused;
 ///
 /// A static, value-free reason when the fields or the event do not match; the
 /// caller refuses the whole plan.
-pub(super) fn projection(
-    matched: &str,
+pub(super) fn projection<'plan>(
+    matched: &'plan str,
     fields: &[String],
     harness: Harness,
     request: &PullRequestV1,
     payload: &Value,
-) -> Result<(&'static str, Option<Value>), &'static str> {
+) -> Result<(&'plan str, Option<Value>), &'static str> {
     let tool = matched
         .strip_prefix("tool_match:")
-        .and_then(|tool| RUN_BIND_TOOLS.into_iter().find(|known| *known == tool))
         .ok_or("plan tool fields are not an exact supported set")?;
+    let call = Call::for_tool(tool).ok_or("plan tool fields are not an exact supported set")?;
     let mut ordinary: Vec<&str> = fields
         .iter()
         .map(String::as_str)
@@ -100,7 +132,13 @@ pub(super) fn projection(
     let exact = matches!(
         ordinary[..],
         ["hook_event_name", "session_id", "tool_name", "tool_use_id"]
-            | ["hook_event_name", "session_id", "tool_name", "tool_use_id", "turn_id"]
+            | [
+                "hook_event_name",
+                "session_id",
+                "tool_name",
+                "tool_use_id",
+                "turn_id"
+            ]
     );
     if !exact || fields.len() != ordinary.len() + 2 {
         return Err("plan run bind fields are not the exact set");
@@ -129,64 +167,78 @@ pub(super) fn projection(
     {
         return Err("plan run bind does not match the hook event");
     }
-    Ok((tool, receipt(tool, payload.get("tool_response"))))
+    Ok((
+        tool,
+        payload
+            .get("tool_response")
+            .and_then(|value| receipt(call, value)),
+    ))
 }
 
-/// The normalized receipt of one Run tool call, or `None` unless every
-/// machine location agrees on one exact positive receipt.
-///
-/// Locations: a `tool_response` that is a content-block array; an MCP result
-/// object (`content`, `structuredContent`, `isError`), refused whole when it
-/// is not explicitly successful; or any other object, read as the structured
-/// content itself. Structured content gives `{agent_id, sequence}` (start,
-/// resume), the blocked-start marker (start) or `receipt.jobs` (batch, each
-/// entry's `index` its position). A text block is parsed only when it is one
-/// complete JSON object of at most [`MAX_RECEIPT_TEXT_BYTES`]; only the
-/// blocked-start marker and exactly `{"jobs":[{agent_id, sequence}, ...]}`
-/// count, anything else (human text included) is ignored. Malformed markers,
-/// shapes of another tool, disagreeing mirrors, more than [`MAX_BATCH_JOBS`]
-/// jobs or more than [`MAX_RECEIPT_BYTES`] encoded give `None`.
-fn receipt(tool: &str, response: Option<&Value>) -> Option<Value> {
-    let call = match tool.rsplit("__").next()? {
-        "start" => Call::Start,
-        "resume" => Call::Resume,
-        "start_batch" => Call::Batch,
-        _ => return None,
+/// A JSON-encoded Codex result or a parsed MCP response. All recognized
+/// mirrors must agree. Text blocks can supply a batch or restart marker;
+/// single admissions require structured content.
+fn receipt(call: Call, response: &Value) -> Option<Value> {
+    let decoded;
+    let response = if let Some(text) = response.as_str() {
+        decoded = decode_strict_object(text.as_bytes(), super::super::MAX_HOOK_INPUT_BYTES).ok()?;
+        if !["content", "structuredContent"]
+            .iter()
+            .any(|key| decoded.get(*key).is_some())
+        {
+            return None;
+        }
+        &decoded
+    } else {
+        response
     };
-    let (structured, blocks) = locations(response?)?;
-    let mut found = Vec::new();
-    if let Some(structured) = structured {
-        found.extend(from_structured(call, structured).ok()?);
-    }
+    let (structured, blocks) = locations(response)?;
+    let mut found = structured
+        .map(|value| machine_receipt(call, value, false))
+        .transpose()
+        .ok()?
+        .flatten();
+    let structured_present = found.is_some();
     for block in blocks {
-        found.extend(from_text(call, block).ok()?);
+        let Some(text) = block.get("text").and_then(Value::as_str).filter(|text| {
+            block.get("type").and_then(Value::as_str) == Some("text")
+                && text.trim_start().starts_with('{')
+        }) else {
+            continue;
+        };
+        let value = decode_strict_object(text.as_bytes(), MAX_RECEIPT_TEXT_BYTES).ok()?;
+        let Some(mirror) = machine_receipt(call, &value, true).ok()? else {
+            continue;
+        };
+        if found.as_ref().is_some_and(|known| *known != mirror) {
+            return None;
+        }
+        found = Some(mirror);
     }
-    let (first, rest) = found.split_first()?;
-    if rest.iter().any(|other| other != first) {
+    let found = found?;
+    if !structured_present && matches!(found, Receipt::Single(..)) {
         return None;
     }
-    let value = first.to_value();
-    let size = serde_json::to_vec(&value).ok()?.len();
-    (size <= MAX_RECEIPT_BYTES).then_some(value)
+    let value = found.to_value();
+    (serde_json::to_vec(&value).ok()?.len() <= MAX_RECEIPT_BYTES).then_some(value)
 }
 
-/// The structured content and content blocks of `response` (see
-/// [`receipt`]), or `None` when it is no successful result.
+/// Returns the structured content and blocks of a direct response or MCP
+/// success envelope. Error envelopes and unknown envelope fields are refused.
 fn locations(response: &Value) -> Option<(Option<&Value>, &[Value])> {
-    const ENVELOPE: [&str; 5] = [
-        "content",
-        "structuredContent",
-        "isError",
-        "structured_content",
-        "is_error",
-    ];
+    const ENVELOPE: [&str; 4] = ["content", "structuredContent", "isError", "is_error"];
     match response {
         Value::Array(blocks) => Some((None, blocks)),
         Value::Object(object) if ENVELOPE.iter().any(|key| object.contains_key(*key)) => {
-            let failed = ["isError", "is_error"]
-                .iter()
-                .any(|key| object.get(*key).is_some_and(|flag| flag != &Value::Bool(false)));
-            if failed {
+            if object
+                .keys()
+                .any(|key| key != "_meta" && !ENVELOPE.contains(&key.as_str()))
+                || ["isError", "is_error"].iter().any(|key| {
+                    object
+                        .get(*key)
+                        .is_some_and(|flag| flag != &Value::Bool(false))
+                })
+            {
                 return None;
             }
             let blocks = match object.get("content") {
@@ -201,89 +253,70 @@ fn locations(response: &Value) -> Option<(Option<&Value>, &[Value])> {
     }
 }
 
-/// The receipt in structured content, `Ok(None)` when it holds none.
-fn from_structured(call: Call, value: &Value) -> Result<Option<Receipt>, Refused> {
-    let Some(object) = value.as_object() else {
-        return Ok(None);
-    };
+/// Matches one machine location to the tool's allowlisted receipt shape.
+/// Unrelated text objects can be ignored. A supplied structured value or a
+/// text object with receipt or error fields must match the expected shape.
+fn machine_receipt(call: Call, value: &Value, text: bool) -> Result<Option<Receipt>, Refused> {
+    let object = value.as_object().ok_or(Refused)?;
     if blocked_start(object) {
         return restart(call, object).map(Some);
     }
-    match call {
-        Call::Start | Call::Resume => {
-            if !object.contains_key("agent_id") && !object.contains_key("sequence") {
-                return Ok(None);
-            }
-            let (id, sequence) = (object.len() == 2)
-                .then(|| selectors(object))
-                .flatten()
-                .ok_or(Refused)?;
-            Ok(Some(Receipt::Single(id, sequence)))
+    if matches!(call, Call::Start | Call::Resume)
+        && object.len() == 2
+        && let Some((id, sequence)) = selectors(object)
+    {
+        return Ok(Some(Receipt::Single(id, sequence)));
+    }
+    if call == Call::Batch {
+        if text
+            && object.len() == 1
+            && let Some(jobs) = object.get("jobs")
+        {
+            return batch(jobs, false).map(Some);
         }
-        Call::Batch => {
-            let Some(receipt) = object.get("receipt") else {
-                return Ok(None);
-            };
-            let jobs = receipt
-                .get("jobs")
-                .and_then(Value::as_array)
-                .ok_or(Refused)?;
-            batch(jobs, |position, job| {
-                job.get("index").and_then(Value::as_u64) == u64::try_from(position).ok()
+        if !text
+            && object
+                .keys()
+                .all(|key| matches!(key.as_str(), "receipt" | "replayed" | "warnings"))
+            && let Some(receipt) = object.get("receipt").and_then(Value::as_object)
+            && receipt.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "version" | "store_id" | "request_id" | "jobs" | "preconditions"
+                )
             })
-            .map(Some)
+            && let Some(jobs) = receipt.get("jobs")
+        {
+            return batch(jobs, true).map(Some);
         }
     }
-}
-
-/// The receipt mirrored in one text content block, `Ok(None)` when the block
-/// is not one of the two JSON receipt mirrors.
-fn from_text(call: Call, block: &Value) -> Result<Option<Receipt>, Refused> {
-    let text = block
-        .as_object()
-        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-        .and_then(|block| block.get("text"))
-        .and_then(Value::as_str);
-    let Some(text) = text.filter(|text| {
-        text.len() <= MAX_RECEIPT_TEXT_BYTES && text.trim_start().starts_with('{')
-    }) else {
-        return Ok(None);
-    };
-    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(text) else {
-        return Ok(None);
-    };
-    if blocked_start(&object) {
-        return restart(call, &object).map(Some);
-    }
-    match object.get("jobs") {
-        Some(jobs) if object.len() == 1 => {
-            let jobs = jobs
-                .as_array()
-                .filter(|_| call == Call::Batch)
-                .ok_or(Refused)?;
-            batch(jobs, |_, job| job.as_object().is_some_and(|job| job.len() == 2)).map(Some)
-        }
-        _ => Ok(None),
+    let machine_fields = [
+        "agent_id", "sequence", "receipt", "jobs", "accepted", "code", "error", "isError",
+        "is_error",
+    ];
+    if text && !machine_fields.iter().any(|key| object.contains_key(*key)) {
+        Ok(None)
+    } else {
+        Err(Refused)
     }
 }
 
 /// Whether `object` claims to be a blocked-start receipt.
 fn blocked_start(object: &Map<String, Value>) -> bool {
-    object.contains_key("agent_run_restart_id") || object.get("accepted") == Some(&Value::Bool(false))
+    object.contains_key("agent_run_restart_id")
+        || object.get("accepted") == Some(&Value::Bool(false))
 }
 
 /// The exact blocked-start receipt of a `start` call: `accepted` false, a
 /// positive `agent_run_restart_id` within `i64`, an optional string
 /// `message`, nothing else.
 fn restart(call: Call, object: &Map<String, Value>) -> Result<Receipt, Refused> {
-    let known = object
-        .iter()
-        .all(|(key, value)| match key.as_str() {
-            "accepted" => value == &Value::Bool(false),
-            "agent_run_restart_id" => true,
-            "message" => value.is_string(),
-            _ => false,
-        });
+    let known = object.iter().all(|(key, value)| match key.as_str() {
+        "accepted" => value == &Value::Bool(false),
+        "agent_run_restart_id" => true,
+        "message" => value.is_string(),
+        _ => false,
+    });
     let id = object
         .get("agent_run_restart_id")
         .and_then(Value::as_u64)
@@ -296,21 +329,37 @@ fn restart(call: Call, object: &Map<String, Value>) -> Result<Receipt, Refused> 
     }
 }
 
-/// Batch entries in order: an entry is kept when it is an object that `placed`
-/// accepts and whose selectors are exact, and marked otherwise.
-fn batch(jobs: &[Value], placed: impl Fn(usize, &Value) -> bool) -> Result<Receipt, Refused> {
+/// Preserves batch order, rejecting invalid structured indexes. An unusable
+/// selector pair is reduced to an empty slot for Run's per-job handling.
+fn batch(jobs: &Value, indexed: bool) -> Result<Receipt, Refused> {
+    let jobs = jobs.as_array().ok_or(Refused)?;
     if jobs.is_empty() || jobs.len() > MAX_BATCH_JOBS {
         return Err(Refused);
     }
     let entries = jobs
         .iter()
         .enumerate()
-        .map(|(position, job)| {
-            job.as_object()
-                .filter(|_| placed(position, job))
-                .and_then(selectors)
+        .map(|(index, job)| {
+            if indexed && job.get("index").and_then(Value::as_u64) != u64::try_from(index).ok() {
+                return Err(Refused);
+            }
+            Ok(job
+                .as_object()
+                .filter(|job| {
+                    if indexed {
+                        job.keys().all(|key| {
+                            matches!(
+                                key.as_str(),
+                                "index" | "agent_id" | "sequence" | "execution_ref" | "pin_id"
+                            )
+                        })
+                    } else {
+                        job.len() == 2
+                    }
+                })
+                .and_then(selectors))
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
     Ok(Receipt::Batch(entries))
 }
 
@@ -357,11 +406,10 @@ fn stamp(bytes: &[u8]) -> bool {
         number(11..13),
         number(13..15),
     );
-    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = parts
-    else {
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = parts else {
         return false;
     };
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
     let days = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -398,12 +446,22 @@ impl Receipt {
 #[cfg(test)]
 mod tests {
     //! Synthetic receipts shaped like Agent Run's MCP results; no live Run.
-    use super::*;
+    use super::{receipt as project_receipt, *};
 
+    /// Projects a response for an exact tool name.
+    fn receipt(tool: &str, response: Option<&Value>) -> Option<Value> {
+        project_receipt(Call::for_tool(tool)?, response?)
+    }
+
+    /// One admitted agent in the synthetic receipts.
     const ID: &str = "ag-20261221-155958-d15d3979e7";
+    /// A distinct admitted agent in the synthetic receipts.
     const ID2: &str = "ag-20240229-235959-0123456789";
+    /// The dashed start tool.
     const START: &str = "mcp__agent-run__start";
+    /// The underscored resume tool.
     const RESUME: &str = "mcp__agent_run__resume";
+    /// The dashed batch tool.
     const BATCH: &str = "mcp__agent-run__start_batch";
 
     /// One text content block.
@@ -440,8 +498,10 @@ mod tests {
                 text("agent-run start_batch accepted\n- agent_id=ag-... private"),
                 text(&json!({ "jobs": compact }).to_string()),
             ],
-            Some(json!({"receipt": {"version": 1, "store_id": "private-store",
-                "request_id": "private-request", "jobs": receipt}, "replayed": false})),
+            Some(
+                json!({"receipt": {"version": 1, "store_id": "private-store",
+                "request_id": "private-request", "jobs": receipt}, "replayed": false}),
+            ),
         )
     }
 
@@ -460,9 +520,18 @@ mod tests {
     fn single_receipts_come_only_from_structured_content() {
         let single = json!({"agent_id": ID, "sequence": 3});
         let human = text(&format!("ACCEPTED start {ID2} sequence 9"));
-        for tool in [START, RESUME, "mcp__agent_run__start", "mcp__agent-run__resume"] {
+        for tool in [
+            START,
+            RESUME,
+            "mcp__agent_run__start",
+            "mcp__agent-run__resume",
+        ] {
             let envelope = result(vec![human.clone()], Some(single.clone()));
-            assert_eq!(receipt(tool, Some(&envelope)), Some(single.clone()), "{tool}");
+            assert_eq!(
+                receipt(tool, Some(&envelope)),
+                Some(single.clone()),
+                "{tool}"
+            );
             assert_eq!(receipt(tool, Some(&single)), Some(single.clone()), "{tool}");
         }
         // Text alone, even an exact compact JSON block, is not a single receipt.
@@ -477,6 +546,93 @@ mod tests {
         // The structured receipt wins over unrelated human text either way.
         let mirrored = result(vec![text(&single.to_string())], Some(single.clone()));
         assert_eq!(receipt(START, Some(&mirrored)), Some(single));
+    }
+
+    /// Codex can forward a complete JSON-encoded MCP result.
+    #[test]
+    fn codex_json_envelopes_keep_machine_receipts() {
+        let single = json!({"agent_id": ID, "sequence": 3});
+        let envelope = result(vec![text("presentation")], Some(single.clone()));
+        assert_eq!(
+            receipt(START, Some(&json!(envelope.to_string()))),
+            Some(single)
+        );
+        let batch = batch_result(&[(ID, 3)]);
+        assert_eq!(
+            receipt(BATCH, Some(&json!(batch.to_string()))),
+            Some(json!({"jobs": [{"agent_id": ID, "sequence": 3}]}))
+        );
+        assert_eq!(
+            receipt(START, Some(&json!(restart_result(7).to_string()))),
+            Some(json!({"accepted": false, "agent_run_restart_id": 7}))
+        );
+        assert_eq!(
+            receipt(
+                START,
+                Some(&json!(envelope["structuredContent"].to_string()))
+            ),
+            None
+        );
+        let duplicate = json!(
+            r#"{"isError":true,"isError":false,"structuredContent":{"accepted":false,"agent_run_restart_id":7}}"#
+        );
+        assert_eq!(receipt(START, Some(&duplicate)), None);
+    }
+
+    /// Competing machine values and error receipts cannot be bypassed by a
+    /// valid selector elsewhere in the result.
+    #[test]
+    fn conflicting_machine_mirrors_fail_closed() {
+        let single = json!({"agent_id": ID, "sequence": 3});
+        let different = text(&json!({"agent_id": ID2, "sequence": 3}).to_string());
+        assert_eq!(
+            receipt(START, Some(&result(vec![different], Some(single)))),
+            None
+        );
+
+        let batch = batch_result(&[(ID, 3)]);
+        let mirror = batch["content"][1].clone();
+        for structured in [json!({"code": "BatchOutcomeUnknown"}), json!({"jobs": []})] {
+            assert_eq!(
+                receipt(BATCH, Some(&result(vec![mirror.clone()], Some(structured)))),
+                None
+            );
+        }
+        let duplicate =
+            text(r#"{"accepted":false,"agent_run_restart_id":1,"agent_run_restart_id":2}"#);
+        assert_eq!(receipt(START, Some(&Value::Array(vec![duplicate]))), None);
+    }
+
+    /// Rechecking native JSON drops ambiguous receipts without altering
+    /// valid multiline input or the registry fields.
+    #[test]
+    fn duplicate_native_keys_suppress_run_receipts() {
+        let input = br#"{
+            "hook_event_name":"PostToolUse", "tool_name":"mcp__agent-run__start",
+            "session_id":"root", "tool_response":{"agent_id":"ag-20261221-155958-d15d3979e7",
+            "sequence":1}
+        }"#;
+        let mut valid: Value = serde_json::from_slice(input).unwrap();
+        discard_ambiguous_receipt(input, &mut valid);
+        assert!(receipt(START, valid.get("tool_response")).is_some());
+        let original = std::str::from_utf8(input).unwrap();
+        for duplicate in [
+            original.replace(
+                r#""session_id":"root""#,
+                r#""session_id":"other","session_id":"root""#,
+            ),
+            original.replace(r#""sequence":1"#, r#""sequence":2,"sequence":1"#),
+            original.replace(
+                r#""tool_response":{"#,
+                r#""tool_response":null,"tool_response":{"#,
+            ),
+        ] {
+            let mut payload: Value = serde_json::from_str(&duplicate).unwrap();
+            assert_eq!(payload, valid);
+            discard_ambiguous_receipt(duplicate.as_bytes(), &mut payload);
+            assert_eq!(payload["session_id"], "root");
+            assert!(payload.get("tool_response").is_none());
+        }
     }
 
     /// Failed, unknown or malformed results give no receipt: an error flag,
@@ -495,9 +651,15 @@ mod tests {
             failed(("isError", json!("false"))),
             failed(("isError", Value::Null)),
             failed(("is_error", json!(true))),
-            result(vec![], Some(json!({"code": "SequenceMismatch", "latest_sequence": 2}))),
+            result(
+                vec![],
+                Some(json!({"code": "SequenceMismatch", "latest_sequence": 2})),
+            ),
             result(vec![], Some(json!({"code": "BatchOutcomeUnknown"}))),
-            result(vec![], Some(json!({"agent_id": ID, "sequence": 3, "run_id": "r"}))),
+            result(
+                vec![],
+                Some(json!({"agent_id": ID, "sequence": 3, "run_id": "r"})),
+            ),
             result(vec![], Some(json!({"agent_id": ID}))),
             result(vec![], Some(json!({"sequence": 3}))),
             json!({"content": "not blocks", "structuredContent": single}),
@@ -510,7 +672,13 @@ mod tests {
         }
         assert_eq!(receipt(START, None), None);
         assert_eq!(receipt("mcp__agent-run__cancel", Some(&single)), None);
-        for sequence in [json!(0), json!(-1), json!(4_294_967_296_u64), json!("3"), json!(1.5)] {
+        for sequence in [
+            json!(0),
+            json!(-1),
+            json!(4_294_967_296_u64),
+            json!("3"),
+            json!(1.5),
+        ] {
             let value = json!({"agent_id": ID, "sequence": sequence});
             assert_eq!(receipt(RESUME, Some(&value)), None, "{sequence}");
         }
@@ -551,9 +719,15 @@ mod tests {
     #[test]
     fn blocked_start_receipts_are_exact_and_agree() {
         let marker = json!({"accepted": false, "agent_run_restart_id": 7});
-        assert_eq!(receipt(START, Some(&restart_result(7))), Some(marker.clone()));
-        let text_only = Value::Array(vec![text(&json!({"accepted": false,
-            "agent_run_restart_id": 7, "message": "m"}).to_string())]);
+        assert_eq!(
+            receipt(START, Some(&restart_result(7))),
+            Some(marker.clone())
+        );
+        let text_only = Value::Array(vec![text(
+            &json!({"accepted": false,
+            "agent_run_restart_id": 7, "message": "m"})
+            .to_string(),
+        )]);
         assert_eq!(receipt(START, Some(&text_only)), Some(marker.clone()));
         let mut disagree = restart_result(7);
         disagree["structuredContent"]["agent_run_restart_id"] = json!(8);
@@ -562,7 +736,10 @@ mod tests {
         let mut accepted = restart_result(7);
         accepted["structuredContent"]["accepted"] = json!(true);
         let mut no_flag = restart_result(7);
-        no_flag["structuredContent"].as_object_mut().unwrap().remove("accepted");
+        no_flag["structuredContent"]
+            .as_object_mut()
+            .unwrap()
+            .remove("accepted");
         let mixed = result(
             vec![text(&marker.to_string())],
             Some(json!({"agent_id": ID, "sequence": 1})),
@@ -596,7 +773,10 @@ mod tests {
         assert_eq!(receipt(BATCH, Some(&both)), Some(expected.clone()));
         let mut structured_only = both.clone();
         structured_only["content"] = json!([both["content"][0]]);
-        assert_eq!(receipt(BATCH, Some(&structured_only)), Some(expected.clone()));
+        assert_eq!(
+            receipt(BATCH, Some(&structured_only)),
+            Some(expected.clone())
+        );
         let text_only = both["content"].clone();
         assert_eq!(receipt(BATCH, Some(&text_only)), Some(expected.clone()));
         // The same inexact entry in both mirrors is marked at its index.
@@ -607,13 +787,17 @@ mod tests {
                 {"invalid_agent_id": true}, {"invalid_agent_id": true}]}))
         );
         // An empty job or one with extra keys is marked, not bound.
-        let loose = Value::Array(vec![text(&json!({"jobs": [{},
+        let loose = Value::Array(vec![text(
+            &json!({"jobs": [{},
             {"agent_id": ID, "sequence": 2, "run_id": "r"}, {"agent_id": ID2, "sequence": 1}]})
-            .to_string())]);
+            .to_string(),
+        )]);
         assert_eq!(
             receipt(BATCH, Some(&loose)),
-            Some(json!({"jobs": [{"invalid_agent_id": true}, {"invalid_agent_id": true},
-                {"agent_id": ID2, "sequence": 1}]}))
+            Some(
+                json!({"jobs": [{"invalid_agent_id": true}, {"invalid_agent_id": true},
+                {"agent_id": ID2, "sequence": 1}]})
+            )
         );
     }
 
@@ -623,12 +807,16 @@ mod tests {
     fn inexact_batches_give_no_receipt() {
         let jobs = [(ID, 2), (ID2, 1)];
         let mut swapped = batch_result(&jobs);
-        swapped["content"][1] = text(&json!({"jobs": [
-            {"agent_id": ID2, "sequence": 1}, {"agent_id": ID, "sequence": 2}]}).to_string());
+        swapped["content"][1] = text(
+            &json!({"jobs": [
+            {"agent_id": ID2, "sequence": 1}, {"agent_id": ID, "sequence": 2}]})
+            .to_string(),
+        );
         let mut misplaced = batch_result(&jobs);
         misplaced["structuredContent"]["receipt"]["jobs"][0]["index"] = json!(1);
         let mut shorter = batch_result(&jobs);
-        shorter["content"][1] = text(&json!({"jobs": [{"agent_id": ID, "sequence": 2}]}).to_string());
+        shorter["content"][1] =
+            text(&json!({"jobs": [{"agent_id": ID, "sequence": 2}]}).to_string());
         let mut no_jobs = batch_result(&jobs);
         no_jobs["structuredContent"]["receipt"]
             .as_object_mut()
@@ -643,8 +831,9 @@ mod tests {
             batch_result(&[]),
             batch_result(&many),
             Value::Array(vec![text(r#"{"jobs": "none"}"#)]),
-            Value::Array(vec![text(&json!({"accepted": false, "agent_run_restart_id": 7})
-                .to_string())]),
+            Value::Array(vec![text(
+                &json!({"accepted": false, "agent_run_restart_id": 7}).to_string(),
+            )]),
         ];
         for response in &refused {
             assert_eq!(receipt(BATCH, Some(response)), None, "{response}");
@@ -658,7 +847,10 @@ mod tests {
             "{{\"jobs\":[{{\"agent_id\":\"{ID}\",\"sequence\":2}}],\"pad\":\"{}\"}}",
             " ".repeat(MAX_RECEIPT_TEXT_BYTES)
         );
-        assert_eq!(receipt(BATCH, Some(&Value::Array(vec![text(&padded)]))), None);
+        assert_eq!(
+            receipt(BATCH, Some(&Value::Array(vec![text(&padded)]))),
+            None
+        );
         let long = format!(
             "{}{}",
             json!({"jobs": [{"agent_id": ID, "sequence": 2}]}),

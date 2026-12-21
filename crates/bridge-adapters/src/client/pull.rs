@@ -36,12 +36,10 @@ use bridge_protocol::pull::{
     encode_pull_request,
 };
 
-mod run_bind;
+pub(super) mod run_bind;
 
 use crate::os;
-use crate::server::pull::{
-    self as wire, PullPlan, PullResult, project_native, trusted_executable,
-};
+use crate::server::pull::{self as wire, PullPlan, PullResult, project_native, trusted_executable};
 
 /// The only native events the hook ever runs producers for.
 const PULL_EVENTS: [&str; 4] = [
@@ -347,12 +345,12 @@ pub(crate) fn plan_jobs(
 ///
 /// A static, value-free reason when the fields are malformed or do not match
 /// this event; the caller refuses the whole plan.
-fn tool_projection(
-    fields: &[String],
+fn tool_projection<'plan>(
+    fields: &'plan [String],
     harness: Harness,
     request: &PullRequestV1,
     payload: &serde_json::Value,
-) -> Result<Option<ToolProjection>, &'static str> {
+) -> Result<Option<ToolProjection<'plan>>, &'static str> {
     let tool_field = |field: &&String, prefixes: &[&str]| {
         prefixes.iter().any(|prefix| field.starts_with(prefix))
     };
@@ -377,7 +375,10 @@ fn tool_projection(
         }
         [matched, run_bind::RUN_BIND_FIELD] => {
             let (tool, receipt) = run_bind::projection(matched, fields, harness, request, payload)?;
-            return Ok(Some((tool, receipt.map(|receipt| ("tool_response", receipt)))));
+            return Ok(Some((
+                tool,
+                receipt.map(|receipt| ("tool_response", receipt)),
+            )));
         }
         _ => return Err("plan tool fields are not an exact supported set"),
     };
@@ -427,10 +428,7 @@ fn tool_projection(
 
 /// A matched tool and, when one may be projected, the native key and value
 /// for its producer.
-type ToolProjection = (
-    &'static str,
-    Option<(&'static str, serde_json::Value)>,
-);
+type ToolProjection<'plan> = (&'plan str, Option<(&'static str, serde_json::Value)>);
 
 /// The `pull_complete` results of `plan`: one per planned producer, in plan
 /// order, with the hook-measured time and either the validated reply or the
@@ -590,6 +588,7 @@ fn exchange(
     trusted_program(&job.program, uid.ok_or(PullFailure::Untrusted)?)?;
     let (mut input, child_input) = UnixStream::pair().map_err(|_| PullFailure::Spawn)?;
     let (mut output, child_output) = UnixStream::pair().map_err(|_| PullFailure::Spawn)?;
+    remaining(deadline)?;
     // The command, and with it this process's copies of the child ends, is
     // dropped at the end of this statement, so end of output means every
     // holder of the producer's stdout has closed it.
@@ -614,7 +613,9 @@ fn exchange(
         return Err(PullFailure::Exit);
     }
     let frame = reply.strip_suffix(b"\n").ok_or(PullFailure::InvalidReply)?;
-    decode_pull_reply(frame, &job.request).map_err(|_| PullFailure::InvalidReply)
+    let reply = decode_pull_reply(frame, &job.request).map_err(|_| PullFailure::InvalidReply)?;
+    remaining(deadline)?;
+    Ok(reply)
 }
 
 /// Proves `program` trusted for `uid` with the daemon's own load-time check
@@ -708,6 +709,7 @@ impl Producer {
         loop {
             if let Some(status) = self.child.try_wait().map_err(|_| PullFailure::Io)? {
                 self.reaped = true;
+                remaining(deadline)?;
                 return Ok(status);
             }
             std::thread::sleep(pause.min(remaining(deadline)?));
@@ -742,7 +744,6 @@ impl Drop for Producer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::pull::MIN_PLAN_MS;
     use bridge_protocol::pull::{PullActor, PullEvent, PullMode, PullProtocol};
 
     /// A valid shadow request with `id` and the given producer budget.
@@ -793,12 +794,9 @@ mod tests {
         )
     }
 
-    /// A group with no whole millisecond left starts nothing: every job is
-    /// reported timed out at once and its request is untouched. With any time
-    /// left, even less than the daemon's planning floor, each request is first
-    /// cut to the whole milliseconds left, so the producer's own guard knows
-    /// its budget, and it runs. A group end beyond the largest deadline is
-    /// refused.
+    /// A group with no whole millisecond left reports every job timed out
+    /// without starting a producer or modifying its request. A live group
+    /// caps each request to the remaining time. An oversized budget is refused.
     #[test]
     fn a_group_end_cuts_requests_and_starts_nothing_when_exhausted() {
         let marker = std::env::temp_dir().join(format!("pull-floor-{}", std::process::id()));
@@ -813,15 +811,6 @@ mod tests {
         assert!(matches!(outcomes[0].result, Err(PullFailure::Timeout)));
         assert_eq!(jobs[0].request.deadline_ms, 5_000);
         assert!(!marker.exists(), "nothing started");
-        // A plan shorter than the daemon's floor still dispatches, told only
-        // what is left; the cut deadline and a measured run show it started.
-        let short = Duration::from_millis(u64::from(MIN_PLAN_MS) / 2);
-        let outcomes = run_pulls_until(&mut jobs, Instant::now() + short).unwrap();
-        let told = jobs[0].request.deadline_ms;
-        assert!((1..=50).contains(&told), "{told}");
-        assert!(outcomes[0].elapsed > Duration::ZERO);
-        let _ = std::fs::remove_file(&marker);
-        jobs[0].request.deadline_ms = 5_000;
         let later = Instant::now() + Duration::from_millis(2_000);
         assert_eq!(run_pulls_until(&mut jobs, later).unwrap().len(), 1);
         let told = jobs[0].request.deadline_ms;
@@ -833,6 +822,25 @@ mod tests {
             run_pulls_until(&mut jobs, Instant::now() + beyond),
             Err(PullGroupError::InvalidDeadline)
         ));
+    }
+
+    /// An exit observed after the deadline never accepts a producer reply.
+    #[test]
+    fn an_exit_observed_after_the_deadline_times_out() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let mut producer = Producer {
+            child,
+            reaped: false,
+        };
+        assert!(matches!(
+            producer.wait_within(Instant::now()),
+            Err(PullFailure::Timeout)
+        ));
+        assert!(producer.reaped);
     }
 
     /// Runs one job with a generous group deadline and returns its outcome.

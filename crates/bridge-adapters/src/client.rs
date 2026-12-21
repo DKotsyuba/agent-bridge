@@ -299,7 +299,7 @@ impl ChannelClient {
         if input.len() > MAX_HOOK_INPUT_BYTES {
             return HookRun::Failed("hook payload too large".into());
         }
-        let payload: serde_json::Value = match serde_json::from_slice(input) {
+        let mut payload: serde_json::Value = match serde_json::from_slice(input) {
             Ok(value @ serde_json::Value::Object(_)) => value,
             _ => return HookRun::Failed("hook payload is not a JSON object".into()),
         };
@@ -312,7 +312,10 @@ impl ChannelClient {
                 harness,
                 payload: wire,
             }),
-            Some(generation) => self.offer_pull(harness, wire, &payload, generation),
+            Some(generation) => {
+                pull::run_bind::discard_ambiguous_receipt(input, &mut payload);
+                self.offer_pull(harness, wire, &payload, generation)
+            }
         };
         let (response, mut stream, _reader) = match exchanged {
             Ok(exchange) => exchange,
@@ -707,16 +710,20 @@ mod tests {
         plan["deadline_ms"] = 50.into();
         plan["pulls"][0]["request"]["deadline_ms"] = 50.into();
         let reply = r#"{"protocol":"bridge.pull.v1","request_id":"ev-1:alpha","status":"empty","diag":{"code":"ok","ms":1}}"#;
-        plan["pulls"][0]["argv"][2] = format!(r#"cat > "$1"; printf '%s\n' '{reply}'"#).into();
+        plan["pulls"][0]["argv"][2] = format!(
+            r#"IFS= read -r line && printf '%s\n' "$line" > "$1" && printf '%s\n' '{reply}'"#
+        )
+        .into();
         let ok = r#"{"result":"ok"}"#.to_owned();
         let served = daemon(&dir, vec![Some(plan.to_string()), Some(ok), None]);
         let mut out = Vec::new();
         let run = client(&dir).run_hook_with_pull(Harness::CODEX, &payload(), &mut out, 7);
         let lines = served.join().unwrap();
-        let request = std::fs::read_to_string(&seen).unwrap();
+        let request = std::fs::read_to_string(&seen);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(run, HookRun::Admitted);
-        let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(&request.expect("producer recorded the request")).unwrap();
         let told = request["deadline_ms"].as_u64().unwrap();
         assert!((1..=50).contains(&told), "{told}");
         let complete: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
