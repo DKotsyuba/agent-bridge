@@ -6153,6 +6153,54 @@ fn start_pull_channel(lab: &mut Lab, config: Option<&str>) {
     lab.channel = Some(channel);
 }
 
+/// Trusted Pull configuration for the raw channel peer regressions: generation
+/// 12 delivers, generation 11 shadows, and one synthetic `memory` producer runs
+/// the given executable.
+fn pull_peer_config(producer_exe: &str) -> String {
+    format!(
+        r#"version = 1
+deliver_generations = [12]
+shadow_generations = [11]
+budget_bytes = 8192
+[harness.claude-code]
+events = ["SessionStart", "UserPromptSubmit"]
+host_timeout_ms = {{ SessionStart = 4000, UserPromptSubmit = 4000 }}
+[[producer]]
+name = "memory"
+order = 10
+events = ["SessionStart", "UserPromptSubmit"]
+fields = ["session_id", "hook_event_name"]
+deadline_ms = 1000
+max_bytes = 4096
+argv.claude-code = ["{producer_exe}", "memory"]
+"#
+    )
+}
+
+/// Copies the current test binary as the marked raw peer executable and writes
+/// the shell wrapper the fixture harness runs to re-execute
+/// [`pull_raw_channel_peer`] against the test's channel socket.
+fn pull_peer_hook(lab: &Lab) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let peer_bin = lab.dir.0.join("bridge-fixture-pull-peer");
+    std::fs::copy(std::env::current_exe().unwrap(), &peer_bin).unwrap();
+    std::fs::set_permissions(&peer_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let peer_hook = lab.dir.0.join("bridge-fixture-pull-hook");
+    let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    std::fs::write(
+        &peer_hook,
+        format!(
+            "#!/bin/sh\nBRIDGE_TEST_PULL_SOCKET=\"$1\" BRIDGE_TEST_PULL_HARNESS=\"$2\" exec {} --exact {} --nocapture\n",
+            shell_quote(peer_bin.to_string_lossy().as_ref()),
+            shell_quote(&exact_test("pull_raw_channel_peer")),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&peer_hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    peer_hook
+}
+
 /// Runs the owned marked harness's raw channel peer once for `scenario` and
 /// returns its recorded first/second replies and flush confirmation.
 fn pull_exchange(
@@ -6184,10 +6232,12 @@ fn pull_exchange(
         .expect("raw pull peer result JSON")
 }
 
-/// Owned raw wire peer for the pull regression test: inert in ordinary test
+/// Owned raw wire peer for the pull regression tests: inert in ordinary test
 /// runs, and when re-executed by the marked fixture harness under the test's
-/// scenario file it drives one hook/plan/complete/flushed exchange and records
-/// the exact replies without a model or native session.
+/// scenario file it drives one hook/plan/complete/flushed exchange, optionally
+/// sending byte-identical completion repeats or a conflicting completion in the
+/// confirmation slot before the matching flush, and records the exact replies
+/// without a model or native session.
 #[test]
 fn pull_raw_channel_peer() {
     let Some(socket) = std::env::var_os("BRIDGE_TEST_PULL_SOCKET") else {
@@ -6225,6 +6275,7 @@ fn pull_raw_channel_peer() {
     let first: serde_json::Value = serde_json::from_str(&line).expect("response JSON");
     let mut second = serde_json::Value::Null;
     let mut flushed = false;
+    let mut extra = Vec::new();
     if first["result"] == "pull_plan" && scenario["complete"].as_bool().unwrap_or(true) {
         let pulls = first["pulls"].as_array().expect("plan pulls");
         assert_eq!(pulls.len(), 1, "expected one synthetic producer: {first}");
@@ -6251,26 +6302,53 @@ fn pull_raw_channel_peer() {
             "event_key": first["event_key"],
             "results": [{"producer": pull["producer"], "ms": 1, "reply": reply}],
         });
-        writeln!(stream, "{complete}").expect("complete write");
+        let complete_line = complete.to_string();
+        writeln!(stream, "{complete_line}").expect("complete write");
         stream.flush().expect("complete flush");
         line.clear();
         reader.read_line(&mut line).expect("reply read");
         second = serde_json::from_str(&line).expect("reply JSON");
         if second["result"] == "inject" && scenario["flush"].as_bool().unwrap_or(false) {
-            writeln!(
+            // Byte-identical repeats on the same connection occupy the
+            // confirmation slot before the hook's matching `flushed`.
+            for _ in 0..scenario["repeats"].as_u64().unwrap_or(0) {
+                let _ = writeln!(stream, "{complete_line}").and_then(|()| stream.flush());
+            }
+            // A conflicting completion changes the reply bytes while naming the
+            // same event and producer.
+            if scenario["conflict"].as_bool().unwrap_or(false) {
+                let mut conflict = complete.clone();
+                conflict["results"][0]["reply"]["cookie"] = json!("conflicting-cookie");
+                let _ = writeln!(stream, "{conflict}").and_then(|()| stream.flush());
+            }
+            let sent = writeln!(
                 stream,
                 "{}",
                 json!({"op": "flushed", "digest": second["digest"]})
             )
-            .expect("flush write");
-            stream.flush().expect("flush confirmation");
-            // The server closes only after recording the confirmed outcome and cookie.
-            line.clear();
-            let _ = reader.read_line(&mut line);
-            flushed = true;
+            .and_then(|()| stream.flush());
+            flushed = sent.is_ok();
+            // The server closes only after recording the outcome and cookie,
+            // and sends no reply to repeated or conflicting completions.
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if !line.trim().is_empty() {
+                            extra.push(line.trim().to_string());
+                        }
+                    }
+                }
+            }
         }
     }
-    let result = json!({"first": first, "second": second, "flushed": flushed});
+    let result = json!({
+        "first": first,
+        "second": second,
+        "flushed": flushed,
+        "extra": extra,
+    });
     std::fs::write(socket.with_extension("pull-result"), result.to_string()).expect("result write");
 }
 
@@ -6282,48 +6360,13 @@ fn pull_raw_channel_peer() {
 /// hook and a daemon without Pull stay on the ordinary channel reply.
 #[test]
 fn pull_channel_commits_session_start_cookie_only_after_verified_flush() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut lab = Lab::new("pull");
     let producer_exe = std::fs::canonicalize("/usr/bin/env")
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let config = format!(
-        r#"version = 1
-deliver_generations = [12]
-shadow_generations = [11]
-budget_bytes = 8192
-[harness.claude-code]
-events = ["SessionStart", "UserPromptSubmit"]
-host_timeout_ms = {{ SessionStart = 4000, UserPromptSubmit = 4000 }}
-[[producer]]
-name = "memory"
-order = 10
-events = ["SessionStart", "UserPromptSubmit"]
-fields = ["session_id", "hook_event_name"]
-deadline_ms = 1000
-max_bytes = 4096
-argv.claude-code = ["{producer_exe}", "memory"]
-"#
-    );
-    start_pull_channel(&mut lab, Some(&config));
-
-    let peer_bin = lab.dir.0.join("bridge-fixture-pull-peer");
-    std::fs::copy(std::env::current_exe().unwrap(), &peer_bin).unwrap();
-    std::fs::set_permissions(&peer_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let peer_hook = lab.dir.0.join("bridge-fixture-pull-hook");
-    let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
-    std::fs::write(
-        &peer_hook,
-        format!(
-            "#!/bin/sh\nBRIDGE_TEST_PULL_SOCKET=\"$1\" BRIDGE_TEST_PULL_HARNESS=\"$2\" exec {} --exact {} --nocapture\n",
-            shell_quote(peer_bin.to_string_lossy().as_ref()),
-            shell_quote(&exact_test("pull_raw_channel_peer")),
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&peer_hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    start_pull_channel(&mut lab, Some(&pull_peer_config(&producer_exe)));
+    let peer_hook = pull_peer_hook(&lab);
     let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
     let session = "ses-pull";
     let address = lab.claude_address(session).to_canonical_string();
@@ -6595,6 +6638,230 @@ argv.claude-code = ["{producer_exe}", "memory"]
     assert_eq!(old["first"]["result"], "ok", "{old}");
     assert_eq!(old["second"], serde_json::Value::Null);
     assert_eq!(old["flushed"], false);
+    harness.stop();
+}
+
+/// Same-connection Pull completion replay: after one accepted completion, two
+/// byte-identical repeats before the matching flush are consumed with no second
+/// reply, Push drain, or cookie effect; a conflicting completion or a third
+/// repeat is rejected as an unknown hand-off, leaves the previous cookie, and
+/// is never retried.
+#[test]
+fn pull_complete_repeats_do_not_repeat_effects_and_conflicts_are_rejected() {
+    let mut lab = Lab::new("pr");
+    let producer_exe = std::fs::canonicalize("/usr/bin/env")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    start_pull_channel(&mut lab, Some(&pull_peer_config(&producer_exe)));
+    let peer_hook = pull_peer_hook(&lab);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    let session = "ses-pull-replay";
+    let address = lab.claude_address(session).to_canonical_string();
+    let payload =
+        |event: &str| json!({"hook_event_name": event, "session_id": session, "cwd": "/ignored"});
+    let mut exchange =
+        |scenario: serde_json::Value| pull_exchange(&mut harness, &lab, &peer_hook, scenario);
+
+    // Establish the session binding and the first committed cookie.
+    let started = exchange(json!({
+        "payload": payload("SessionStart"),
+        "offer": 12,
+        "complete": true,
+        "status": "ok",
+        "items": ["initial brief"],
+        "cookie": "m1",
+        "flush": true,
+    }));
+    assert_eq!(started["first"]["result"], "pull_plan", "{started}");
+    assert_eq!(
+        started["first"]["pulls"][0]["request"]["actor"]["address"],
+        address
+    );
+    assert_eq!(started["second"]["result"], "inject", "{started}");
+    assert_eq!(started["flushed"], true, "{started}");
+
+    // Positive: the accepted completion is followed by two byte-identical
+    // repeats on the same connection before the matching flush.
+    let event = "evt-replay";
+    let target = lab.claude_address(session);
+    lab.publish(event, &target, Mode::Inject, "replay push payload");
+    assert!(lab.attempt(event).is_none());
+    let replay = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "ok",
+        "items": ["replay pull item"],
+        "cookie": "replay-cookie",
+        "repeats": 2,
+        "flush": true,
+    }));
+    assert_eq!(replay["first"]["result"], "pull_plan", "{replay}");
+    assert_eq!(
+        replay["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(replay["second"]["result"], "inject", "{replay}");
+    assert_eq!(replay["flushed"], true, "{replay}");
+    assert_eq!(replay["extra"], json!([]), "{replay}");
+    let raw = replay["second"]["stdout"].as_str().unwrap();
+    assert!(!raw.contains('\n'), "one JSON envelope line: {raw}");
+    let stdout: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(stdout.as_object().unwrap().len(), 1, "{stdout}");
+    assert_eq!(
+        stdout["hookSpecificOutput"].as_object().unwrap().len(),
+        2,
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    let attempt = lab.attempt(event).expect("push frame attempt");
+    let push = attempt.recipient_text();
+    assert!(push.contains("replay push payload"), "{push}");
+    let expected = format!("replay pull item\n\n{push}");
+    let context = stdout["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert_eq!(context, expected.as_str());
+    assert_eq!(context.matches("replay push payload").count(), 1);
+    assert_eq!(attempt.state, AttemptState::HookSubmitted);
+    let evidence = lab
+        .storage
+        .lock()
+        .unwrap()
+        .delivery_evidence(PUBLISHER, event)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        evidence.delivery,
+        bridge_core::recovery::DeliveryState::HookSubmitted
+    );
+    assert_eq!(evidence.attempts_made, 1);
+    let emitted: Vec<_> = evidence
+        .tiers
+        .iter()
+        .filter(|entry| entry.tier == bridge_core::recovery::EvidenceTier::HookEmitted)
+        .map(|entry| entry.attempt_seq)
+        .collect();
+    assert_eq!(emitted, [attempt.fence.attempt_seq]);
+
+    // The next prompt reports the cookie committed by that one matching flush.
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "replay-cookie"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+    assert_eq!(probe["second"]["result"], "ok", "{probe}");
+    assert_eq!(probe["flushed"], false);
+    assert_eq!(lab.attempt(event).unwrap().fence, attempt.fence);
+    assert_eq!(
+        lab.storage
+            .lock()
+            .unwrap()
+            .delivery_evidence(PUBLISHER, event)
+            .unwrap()
+            .unwrap()
+            .attempts_made,
+        1
+    );
+
+    // Negative: a conflicting completion and a third byte-identical repeat are
+    // both rejected as confirmations: one envelope, unknown hand-off, no cookie
+    // commit, and no retry of the uncertain Push effect.
+    for (event, conflict, repeats, cookie, push_payload) in [
+        (
+            "evt-conflict",
+            true,
+            0,
+            "conflict-cookie",
+            "conflict push payload",
+        ),
+        (
+            "evt-third-repeat",
+            false,
+            3,
+            "third-cookie",
+            "third push payload",
+        ),
+    ] {
+        lab.publish(event, &target, Mode::Inject, push_payload);
+        assert!(lab.attempt(event).is_none());
+        let rejected = exchange(json!({
+            "payload": payload("UserPromptSubmit"),
+            "offer": 12,
+            "complete": true,
+            "status": "ok",
+            "items": ["rejected pull item"],
+            "cookie": cookie,
+            "conflict": conflict,
+            "repeats": repeats,
+            "flush": true,
+        }));
+        assert_eq!(rejected["first"]["result"], "pull_plan", "{rejected}");
+        assert_eq!(
+            rejected["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+            "replay-cookie"
+        );
+        assert_eq!(rejected["second"]["result"], "inject", "{rejected}");
+        assert_eq!(rejected["extra"], json!([]), "{rejected}");
+        let raw = rejected["second"]["stdout"].as_str().unwrap();
+        assert!(!raw.contains('\n'), "one JSON envelope line: {raw}");
+        let stdout: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(stdout.as_object().unwrap().len(), 1, "{stdout}");
+        let attempt = lab.attempt(event).expect("push frame attempt");
+        let push = attempt.recipient_text();
+        let expected = format!("rejected pull item\n\n{push}");
+        let context = stdout["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert_eq!(context, expected.as_str());
+        assert_eq!(context.matches(push_payload).count(), 1);
+        assert!(eventually(10_000, || lab.attempt(event).is_some_and(
+            |attempt| attempt.state == AttemptState::OutcomeUnknown
+        )));
+        let evidence = lab
+            .storage
+            .lock()
+            .unwrap()
+            .delivery_evidence(PUBLISHER, event)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            evidence.delivery,
+            bridge_core::recovery::DeliveryState::Review
+        );
+        assert_eq!(evidence.attempts_made, 1);
+        let probe = exchange(json!({
+            "payload": payload("UserPromptSubmit"),
+            "offer": 12,
+            "complete": true,
+            "status": "empty",
+        }));
+        assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+        assert_eq!(
+            probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+            "replay-cookie"
+        );
+        assert_eq!(probe["second"]["result"], "ok", "{probe}");
+        assert_eq!(lab.attempt(event).unwrap().fence, attempt.fence);
+        assert_eq!(
+            lab.attempt(event).unwrap().state,
+            AttemptState::OutcomeUnknown
+        );
+    }
     harness.stop();
 }
 
