@@ -530,3 +530,215 @@ fn bridge_hook_token_reply_roundtrips_original_local_input() {
         );
     }
 }
+
+/// Runs the real `bridge-hook` against a private synthetic Unix listener left
+/// open until the hook exits, returning any request frames it attempted.
+fn unanswered_hook(
+    harness: &str,
+    extra_args: &[&str],
+    input: &Value,
+) -> (std::process::Output, Vec<String>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let dir = TempDir::new("wire");
+    let channel_dir = dir.0.join("c");
+    bridge_adapters::server::private_directory(&channel_dir).unwrap();
+    let socket = channel_dir.join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = Command::new(hook_exe())
+        .arg(&socket)
+        .arg(harness)
+        .args(extra_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.to_string().as_bytes()).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let mut frames = Vec::new();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut line = String::new();
+                let _ = BufReader::new(stream).read_line(&mut line);
+                frames.push(line.trim_end().to_owned());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("hook socket accept failed: {error}"),
+        }
+    }
+    (output, frames)
+}
+
+/// A large opted-in eligible Run `PostToolUse` is accepted locally while its
+/// registry frame stays under the old 64 KiB bound with no raw sentinels; an
+/// input over 1 MiB is refused before any socket exchange.
+#[test]
+fn bridge_hook_large_opted_in_run_post_tool_use_is_projected_and_bounded() {
+    const AGENT: &str = "ag-20261221-155958-d15d3979e7";
+    const TASK_MARKER: &str = "SYNTHETIC_LARGE_RUN_TASK_SENTINEL_81";
+    const RESPONSE_MARKER: &str = "SYNTHETIC_RUN_TOOL_RESPONSE_SENTINEL_82";
+    let run_payload = |task_bytes: usize| -> Value {
+        let task = format!(
+            "{TASK_MARKER}{}",
+            "x".repeat(task_bytes - TASK_MARKER.len())
+        );
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-run-large",
+            "tool_use_id": "call-run-large",
+            "tool_name": "mcp__agent-run__start",
+            "tool_input": {"task": task},
+            "tool_response": {
+                "content": [{"type": "text", "text": RESPONSE_MARKER}],
+                "structuredContent": {"agent_id": AGENT, "sequence": 1},
+                "isError": false
+            }
+        })
+    };
+    let large = run_payload(80 * 1024);
+    assert!(large.to_string().len() > 64 * 1024);
+    let (output, frames) = scripted_hook(
+        "codex",
+        &["--pull-gen", "12"],
+        &large,
+        vec![r#"{"result":"ok"}"#.into()],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "large input printed {:?}",
+        output.stdout
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "large input wrote {:?}",
+        output.stderr
+    );
+    assert_eq!(frames.len(), 1);
+    assert!(
+        frames[0].len() < 64 * 1024,
+        "registry frame must stay under old bound: {} bytes",
+        frames[0].len()
+    );
+    let frame = frame_with_keys(&frames[0], &["op", "harness", "payload", "pull"]);
+    assert_eq!(frame["harness"], "Codex");
+    assert_eq!(frame["pull"], json!({"v": 1, "gen": 12}));
+    assert_eq!(
+        frame["payload"],
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-run-large",
+            "tool_use_id": "call-run-large",
+            "tool_name": "mcp__agent-run__start"
+        }),
+        "{frame}"
+    );
+    for sentinel in [TASK_MARKER, RESPONSE_MARKER, AGENT] {
+        assert!(
+            !frames[0].contains(sentinel),
+            "local sentinel {sentinel} leaked in frame: {}",
+            frames[0]
+        );
+    }
+
+    let over = run_payload(1024 * 1024 + 4096);
+    assert!(over.to_string().len() > 1024 * 1024);
+    let (output, frames) = unanswered_hook("codex", &["--pull-gen", "12"], &over);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        frames.is_empty(),
+        "over 1 MiB must be refused before exchange: {frames:?}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("systemMessage"), "{stdout:?}");
+    assert!(stderr.contains("bridge-hook:"), "{stderr:?}");
+}
+
+/// Ordinary non-opted hooks keep the 64 KiB input bound: an input of exactly
+/// 64 KiB is admitted with a reduced frame, and 64 KiB + 1 byte is refused
+/// before any socket exchange.
+#[test]
+fn bridge_hook_preserves_plain_64_kib_input_bound() {
+    const PADDING_MARKER: &str = "SYNTHETIC_PLAIN_PADDING_SENTINEL_91";
+    const PROMPT_MARKER: &str = "SYNTHETIC_PLAIN_PROMPT_SENTINEL_92";
+    let plain_payload = |total: usize| -> Value {
+        let mut value = json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "session-size-boundary",
+            "cwd": "/synthetic/size-boundary",
+            "source": "startup",
+            "prompt": PROMPT_MARKER,
+            "padding": ""
+        });
+        let base = value.to_string().len();
+        let pad = total - base;
+        assert!(pad > PADDING_MARKER.len());
+        let padding = format!("{PADDING_MARKER}{}", "z".repeat(pad - PADDING_MARKER.len()));
+        value["padding"] = Value::String(padding);
+        assert_eq!(value.to_string().len(), total);
+        value
+    };
+    let accepted = plain_payload(64 * 1024);
+    let (output, frames) = scripted_hook(
+        "claude-code",
+        &[],
+        &accepted,
+        vec![r#"{"result":"ok"}"#.into()],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].len() < 64 * 1024);
+    let frame = frame_with_keys(&frames[0], &["op", "harness", "payload"]);
+    assert_eq!(frame["harness"], "ClaudeCode");
+    assert_eq!(
+        frame["payload"],
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "session-size-boundary",
+            "source": "startup"
+        }),
+        "{frame}"
+    );
+    for sentinel in [PADDING_MARKER, PROMPT_MARKER] {
+        assert!(
+            !frames[0].contains(sentinel),
+            "plain sentinel {sentinel} leaked in frame: {}",
+            frames[0]
+        );
+    }
+
+    let refused = plain_payload(64 * 1024 + 1);
+    let (output, frames) = unanswered_hook("claude-code", &[], &refused);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        frames.is_empty(),
+        "plain input over 64 KiB must be refused before exchange: {frames:?}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("systemMessage"), "{stdout:?}");
+    assert!(stderr.contains("bridge-hook:"), "{stderr:?}");
+}
