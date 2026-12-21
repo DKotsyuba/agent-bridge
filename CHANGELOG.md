@@ -61,7 +61,14 @@ source, and the crates are not published to crates.io.
   never permits redelivery. A Pull reply delayed past its safe reply time after
   push reservation sends no delivery payload, defers reserved frames, attempts
   only an empty `ok` control reply, skips `ok` pull cookies, and keeps an
-  `empty` cookie committed at assembly. See
+  `empty` cookie committed at assembly. A Pull hook clamps producer runs from
+  the unreported start of its offer (capturing kernel listen wait without
+  charging `spent_ms` twice, while re-charging accept-to-plan time
+  conservatively), cuts each producer child's budget to whole milliseconds
+  left, and starts none below 100 ms. Reply writes count accepted bytes: zero
+  progress defers reserved push frames as known_unsent, while any partial or
+  ambiguous write stays unknown; in-memory cookie limits are LRU 1024 addresses,
+  64 oldest-evicted cookies per address, and 4096 remembered tool calls. See
   [Pull configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
 
 ## [0.10.3] - 2026-12-06
