@@ -91,6 +91,7 @@ def preflight(source):
                 and not info.st_mode & 0o022, "lab root and ancestors must be protected")
     require(stat.S_IMODE(ROOT.stat().st_mode) == 0o700 and not any(ROOT.iterdir()),
             "lab root must be empty and mode 0700")
+    require(os.access("/usr/bin/printenv", os.X_OK), "guest needs /usr/bin/printenv")
     for label, uid, _ in ACCOUNTS:
         name = f"bridge-lab-{label}"
         account = pwd.getpwnam(name)
@@ -362,9 +363,10 @@ def coordinator(phase):
             result = command("systemctl", "stop", UNIT, timeout=90)
             if result.returncode:
                 check_unit_absent()
-            if completed and phase == "shadow":
-                require(stop_result.read_text().splitlines() == ["success"],
-                        "systemd reported an unclean positive shutdown (see shadow.log)")
+            if completed:
+                expected = "success" if phase == "shadow" else "exit-code"
+                require(stop_result.read_text().splitlines() == [expected],
+                        f"unexpected systemd result for {phase} unit (see {phase}.stop)")
         except (OSError, RuntimeError, subprocess.SubprocessError):
             if completed:
                 raise
@@ -384,10 +386,21 @@ def wait_for(check, message, *, timeout=20):
     """Wait for observable readiness or an expected failure with a fixed deadline."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if check():
-            return
+        result = check()
+        if result:
+            return result
         time.sleep(0.05)
     raise RuntimeError(message)
+
+
+def process_start_tick(pid):
+    """Read the process incarnation from Linux stat, or None after it is reaped."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+    except FileNotFoundError:
+        return None
+    # Field 22, after removing fields 1 (pid) and 2 (parenthesized comm).
+    return int(fields[19])
 
 
 def check_shadow_results(accounts, log):
@@ -411,7 +424,7 @@ def check_shadow_results(accounts, log):
 
 
 def check_positive(accounts, log, push_profile):
-    """Prove correct account-local shadow execution and ordinary Push coexist."""
+    """Prove shadow and Push coexist, and return the ready process incarnations."""
     def ready():
         """Resolve coordinator activation from its protected status snapshot."""
         require(not any(row["event"] == "system_service_failed" for row in log_records(log)),
@@ -424,15 +437,22 @@ def check_positive(accounts, log, push_profile):
             return False
         require(set(state["accounts"]) == {account.name for account in accounts},
                 "unexpected account set in coordinator status")
+        pids = [state["service_pid"]]
         for account in accounts:
             row = state["accounts"][account.name]
             require(row["uid"] == account.uid and row["state"] == "ready"
                     and row["worker_pid"] > 0 and row["relay_pid"] > 0,
                     "account worker or relay is absent")
-        return True
+            pids.extend((row["worker_pid"], row["relay_pid"]))
+        require(pids[0] > 0 and len(set(pids)) == len(pids),
+                "coordinator, worker, and relay PIDs must be distinct")
+        processes = {pid: process_start_tick(pid) for pid in pids}
+        require(all(tick is not None for tick in processes.values()),
+                "ready coordinator, worker, or relay exited before capture")
+        return processes
 
-    wait_for(ready, "coordinator did not become ready within 75 seconds (see shadow.log)",
-             timeout=75)
+    processes = wait_for(ready, "coordinator did not become ready within 75 seconds (see shadow.log)",
+                         timeout=75)
     with ExitStack() as stack:
         harnesses = [stack.enter_context(account.harness()) for account in accounts]
         for account, process, other in zip(accounts, harnesses, reversed(accounts)):
@@ -452,6 +472,7 @@ def check_positive(accounts, log, push_profile):
             require(account.marker.read_text().splitlines() == [str(account.uid)] * 2,
                     "missing or unexpected account producer invocations")
     check_shadow_results(accounts, log)
+    return processes
 
 
 def main():
@@ -480,11 +501,11 @@ def main():
     accounts = [Account(*spec, relay, relay_hash.hexdigest()) for spec in ACCOUNTS]
     write(ROOT / "system.toml", "version = 1\n" + "".join(a.system_entry() for a in accounts))
     with coordinator("shadow") as log:
-        check_positive(accounts, log, args.push_profile)
-    shutdown = log_records(log)
-    require(not any(row["event"] == "system_service_failed" for row in shutdown)
-            and sum(row["event"] == "root_relay_stopped" for row in shutdown) == len(accounts),
-            "positive coordinator or relay shutdown failed (see shadow.log)")
+        processes = check_positive(accounts, log, args.push_profile)
+    require(not any(row["event"] == "system_service_failed" for row in log_records(log)),
+            "positive coordinator shutdown failed (see shadow.log)")
+    wait_for(lambda: all(process_start_tick(pid) != tick for pid, tick in processes.items()),
+             "a positive coordinator, worker, or relay process survived shutdown", timeout=5)
     accounts[0].configure_pull("deliver")
     with coordinator("deliver") as log:
         def refused():

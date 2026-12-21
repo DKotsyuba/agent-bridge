@@ -225,8 +225,8 @@ Run this opt-in acceptance fixture in a fresh, disposable Linux VM with its
 network disconnected and no host directories mounted. The guest needs systemd
 as PID 1 on unified cgroup v2, normal procfs access between same-UID processes,
 systemd's `systemctl`, `systemd-run` and `systemd-detect-virt`, glibc's
-`getent`, util-linux's `setpriv`, Python 3.10+ at `/usr/bin/python3`, and
-`/bin/sh`. Copy the candidate's Linux `bridge-native-daemon`,
+`getent`, util-linux's `setpriv`, coreutils' `/usr/bin/printenv`, Python
+3.10+ at `/usr/bin/python3`, and `/bin/sh`. Copy the candidate's Linux `bridge-native-daemon`,
 `bridge-root-relay`, `bridge-hook`, and `bridge-fixture` into the guest.
 Their architecture, ELF interpreter and runtime libraries must match the guest.
 
@@ -257,8 +257,10 @@ The [fixture](../scripts/test-system-shadow.py) starts and stops its own transie
 `agent-bridge.service`. Systemd supplies the real cgroup, invocation identity
 and protected status directory. `KillMode=mixed` gives the coordinator the
 first shutdown signal so it can quiesce and stop its workers. The fixture
-requires systemd to report a successful positive shutdown. The script permits traversal of the lab root
-while keeping each account's state private. It uses distinct account-local
+requires systemd to report a successful positive shutdown and checks that
+the coordinator, both workers, and both relays from its ready snapshot have
+exited. The script permits traversal of the lab root while keeping each
+account's state private. It uses distinct account-local
 generations, rejects foreign channel access and generation offers, checks
 validated shadow replies and ordinary Push output, and requires the worker's
 explicit deliver-configuration refusal on the second startup. Logs stay in the
