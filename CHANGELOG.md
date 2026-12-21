@@ -39,7 +39,9 @@ source, and the crates are not published to crates.io.
   tools, daemon-added reserved tool selectors for the current tool only, and
   reserved selectors refused in configured `fields`. The hook projects only a
   nonblank `command`, or `pattern` with optional `path`, up to 4096 UTF-8 bytes
-  each and all-or-nothing; older hooks omit `tool_input`. No live native-host
+  each and all-or-nothing; older hooks omit `tool_input`. The initial hook frame
+  still carries the parsed native payload for admission, while plans and
+  `pull_complete` extra fields carry no projected values. No live native-host
   qualification has been run; checks are synthetic. See
   [opt-in search_v1 tool projection](docs/configuration.md#opt-in-search_v1-tool-projection).
 
@@ -57,8 +59,9 @@ source, and the crates are not published to crates.io.
   handoff deadline, or left by a disconnecting hook before any reply byte, is
   deferred known_unsent through core's normal retry and expiry rules; expiry
   never permits redelivery. A Pull reply delayed past its safe reply time after
-  push reservation writes nothing, defers reserved frames, skips `ok` pull
-  cookies, and keeps an `empty` cookie committed at assembly. See
+  push reservation sends no delivery payload, defers reserved frames, attempts
+  only an empty `ok` control reply, skips `ok` pull cookies, and keeps an
+  `empty` cookie committed at assembly. See
   [Pull configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
 
 ## [0.10.3] - 2026-12-06
