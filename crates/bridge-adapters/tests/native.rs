@@ -6891,6 +6891,7 @@ fn real_memory_cli_primary_session_start_matches_legacy_brief() {
     let bridge_state = private("bridge-state");
     let legacy_state = private("legacy-state");
     let legacy_search_state = private("legacy-search-state");
+    let legacy_grep_state = private("legacy-grep-state");
     let socket_dir = private("memory-socket");
     let store = private("store");
     let workspace = private("atlas");
@@ -7059,6 +7060,7 @@ fn real_memory_cli_primary_session_start_matches_legacy_brief() {
     drop(resident);
 
     let session = "ses-memory-pull";
+    let grep_session = "ses-memory-grep-first";
     let cwd = workspace.to_string_lossy().into_owned();
     let legacy_envelope = memory_hook(
         &legacy_state,
@@ -7100,6 +7102,37 @@ fn real_memory_cli_primary_session_start_matches_legacy_brief() {
         .to_owned();
     assert!(legacy_hint.starts_with("Memory · atlas:"), "{legacy_hint}");
     assert!(legacy_hint.contains("memory_search"), "{legacy_hint}");
+    let legacy_grep_envelope = memory_hook(
+        &legacy_grep_state,
+        &["hook", "search", "--host", "claude"],
+        &json!({
+            "cwd": cwd,
+            "session_id": grep_session,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Grep",
+            "tool_input": {"pattern": "LIMIT", "path": "src/lib.rs", "output_mode": "content"}
+        }),
+    );
+    assert_eq!(
+        legacy_grep_envelope["hookSpecificOutput"]["hookEventName"],
+        "PreToolUse"
+    );
+    let legacy_grep_hint = legacy_grep_envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("legacy Grep search hint")
+        .to_owned();
+    assert!(
+        legacy_grep_hint.starts_with("Memory · atlas:"),
+        "{legacy_grep_hint}"
+    );
+    assert!(
+        legacy_grep_hint.contains("memory_search"),
+        "{legacy_grep_hint}"
+    );
+    assert!(
+        legacy_grep_hint.contains("memory_show"),
+        "{legacy_grep_hint}"
+    );
 
     let pull_config = dir.0.join("pull.toml");
     let pull_text = format!(
@@ -7324,6 +7357,83 @@ executable_markers = ["bridge-fixture"]
     assert!(
         eventually(5_000, || {
             pull_codes().iter().map(String::as_str).collect::<Vec<_>>() == ["ok", "empty"]
+        }),
+        "{}",
+        log()
+    );
+
+    let grep_bound = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": grep_session,
+            "cwd": cwd,
+            "source": "startup"
+        }),
+    );
+    assert_eq!(grep_bound["status"], 0, "{grep_bound}");
+    assert_eq!(grep_bound["stdout"], "", "{grep_bound}");
+    let first_grep = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": {
+            "hook_event_name": "PreToolUse",
+            "session_id": grep_session,
+            "cwd": cwd,
+            "tool_use_id": "call-grep-first",
+            "tool_name": "Grep",
+            "tool_input": {"pattern": "LIMIT", "path": "src/lib.rs", "output_mode": "content"}
+        }
+    }));
+    assert_eq!(first_grep["status"], 0, "{first_grep}");
+    let grep_stdout = first_grep["stdout"].as_str().unwrap().trim_end();
+    assert!(!grep_stdout.contains('\n'), "one envelope: {grep_stdout}");
+    let grep_envelope: serde_json::Value = serde_json::from_str(grep_stdout).unwrap();
+    assert_eq!(
+        grep_envelope.as_object().unwrap().len(),
+        1,
+        "{grep_envelope}"
+    );
+    assert_eq!(
+        grep_envelope["hookSpecificOutput"]["hookEventName"], "PreToolUse",
+        "{grep_envelope}"
+    );
+    let grep_hint = grep_envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("projected Grep hint");
+    assert!(grep_hint.contains("Memory · atlas:"), "{grep_hint}");
+    assert!(grep_hint.contains("memory_search"), "{grep_hint}");
+    assert_eq!(
+        grep_hint, legacy_grep_hint,
+        "projected Grep hint differs from legacy search"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let grep_repeat = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": {
+            "hook_event_name": "PreToolUse",
+            "session_id": grep_session,
+            "cwd": cwd,
+            "tool_use_id": "call-bash-after-grep",
+            "tool_name": "Bash",
+            "tool_input": grep_command.clone()
+        }
+    }));
+    assert_eq!(grep_repeat["status"], 0, "{grep_repeat}");
+    assert_eq!(
+        grep_repeat["stdout"], "",
+        "Bash must stay suppressed after Grep: {grep_repeat}"
+    );
+    assert!(
+        eventually(5_000, || {
+            pull_codes().iter().map(String::as_str).collect::<Vec<_>>()
+                == ["ok", "empty", "ok", "empty"]
         }),
         "{}",
         log()
