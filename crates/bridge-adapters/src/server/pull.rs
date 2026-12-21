@@ -1,0 +1,2239 @@
+//! Opt-in Pull, daemon side: plans producer runs for one admitted native hook,
+//! checks what the hook reports back and assembles the delivered items ahead of
+//! the push frames in that hook's single reply.
+//!
+//! Pull is off unless the standalone daemon configuration names a trusted pull
+//! configuration ([`PullConfig::load`]) and the hook offers pull with a
+//! configured generation. Every other hook is served exactly as without pull.
+//!
+//! Exchange on the hook's own channel connection, one JSON line each:
+//!
+//! 1. hook: `{"op":"hook","harness":..,"payload":..,"pull":{"v":1,"gen":..}}`
+//!    (`PullHookRequest`); a daemon without pull ignores `pull`;
+//! 2. daemon: an ordinary channel reply, or `{"result":"pull_plan",..}`
+//!    (`PullPlan`);
+//! 3. hook, after a plan only: `{"op":"pull_complete",..}` with at most one
+//!    `PullResult` per planned producer, within the plan deadline;
+//! 4. daemon: the ordinary `inject` (pull items, then push frames) or `ok`;
+//!    after `inject` the hook prints, flushes and answers `flushed` as for push.
+//!
+//! The daemon never starts a producer: the hook runs the plan's argv as its own
+//! user, and that argv comes only from the trusted configuration. The daemon
+//! holds no registry or storage lock while it waits, and it never logs or
+//! stores item text or projected native fields.
+//!
+//! Cookies, context generations and tool-call deduplication live in bounded
+//! memory only. A cookie belongs to one address, actor and producer. It is
+//! written by compare-and-set, only while the binding epoch, the context
+//! generation and the cookie version are still those the plan read, and
+//! `same_context` reports whether the stored cookie's epoch and generation are
+//! the current ones. An `ok` reply's cookie is written only after the matching
+//! `flushed` of the reply that carried all its items; an `empty` reply's cookie
+//! is written at once; shadow plans write nothing. A restart forgets everything,
+//! so producers deliver again (at least once) rather than lose a state block.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::{BufReader, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use bridge_core::Harness;
+use bridge_core::service::log_event;
+use bridge_protocol::pull::{
+    MAX_PULL_DEADLINE_MS, PullActor, PullCookie, PullCookieUpdate, PullEvent, PullLastDelivered,
+    PullMode, PullProtocol, PullReplyV1, PullRequestV1, PullStatus,
+};
+use serde::{Deserialize, Serialize};
+
+use super::{ChannelRequest, ChannelResponse, ChannelState, lock_registry, read_line};
+use crate::registry::{ActorRole, HookAdmission, HookKind, HookPayload};
+
+/// The only pull offer version this daemon understands.
+pub(crate) const PULL_OFFER_V1: u32 = 1;
+
+/// Most producers one plan names; the hook runs them in parallel.
+pub(crate) const MAX_PLAN_PULLS: usize = 5;
+
+/// Time beyond a plan's deadline the daemon still waits for `pull_complete`.
+pub(crate) const PULL_COMPLETE_GRACE_MS: u64 = 1000;
+
+/// Default and largest total item text of one event. Escaped twice it stays
+/// small enough that the largest push frame still fits beside it in the bounded
+/// hook reply, so pull never starves push.
+const MAX_BUDGET_BYTES: u32 = 24 * 1024;
+
+/// Host hook time kept back for assembly, printing and confirmation.
+const HOST_MARGIN_MS: u32 = 1500;
+
+/// Shortest plan deadline worth starting.
+const MIN_PLAN_MS: u32 = 100;
+
+/// Longest native host hook timeout the configuration accepts.
+const MAX_HOST_TIMEOUT_MS: u32 = 600_000;
+
+/// Most plans waiting for their hooks; beyond it hooks are served without pull.
+const MAX_ACTIVE_PLANS: usize = 64;
+
+/// Most addresses whose context generation and cookies are remembered.
+const MAX_ADDRESSES: usize = 1024;
+
+/// Most cookies remembered for one address (actors times producers).
+const MAX_COOKIES_PER_ADDRESS: usize = 64;
+
+/// Most tool calls remembered for one-shot deduplication.
+const MAX_SEEN_CALLS: usize = 4096;
+
+/// Most producers in one configuration.
+const MAX_PRODUCERS: usize = 16;
+
+/// Most generations in each of the deliver and shadow sets.
+const MAX_GENERATIONS: usize = 16;
+
+/// The only native fields a producer may project, each only as a JSON string.
+/// `prompt`, `tool_input`, `tool_response` and every other native field are
+/// never projected.
+const SELECTOR_FIELDS: [&str; 11] = [
+    "session_id",
+    "hook_event_name",
+    "source",
+    "cwd",
+    "transcript_path",
+    "turn_id",
+    "tool_name",
+    "tool_use_id",
+    "agent_id",
+    "agent_transcript_path",
+    "agent_type",
+];
+
+/// Most argv entries of one producer command.
+const MAX_ARGS: usize = 32;
+
+/// Largest argv entry in bytes.
+const MAX_ARG_BYTES: usize = 1024;
+
+/// Most tool names of one producer and harness.
+const MAX_TOOLS: usize = 32;
+
+/// Largest pull configuration file in bytes.
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
+/// A hook's opt-in offer to run a pull plan for its event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PullOffer {
+    /// Offer version; only [`PULL_OFFER_V1`] is understood.
+    pub v: u32,
+    /// Hook-set generation rendered into the native hook command; wire key `gen`.
+    #[serde(rename = "gen")]
+    pub generation: u64,
+}
+
+/// First request line of a hook offering pull. It serializes with `"op":"hook"`,
+/// so a daemon without pull serves it as a plain hook.
+#[derive(Debug, Serialize)]
+#[serde(tag = "op", rename = "hook")]
+#[allow(
+    dead_code,
+    reason = "hook-side API for the hook client wiring that follows"
+)]
+pub(crate) struct PullHookRequest {
+    /// Harness that ran the hook.
+    pub harness: Harness,
+    /// The native hook payload as the harness wrote it.
+    pub payload: serde_json::Value,
+    /// The offer.
+    pub pull: PullOffer,
+}
+
+/// The producers a hook must run for one event, in delivery order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PullPlan {
+    /// Per-event correlation key; `pull_complete` echoes it.
+    pub event_key: String,
+    /// Time for all runs, in milliseconds from receipt of the plan.
+    pub deadline_ms: u32,
+    /// One to [`MAX_PLAN_PULLS`] producer runs.
+    pub pulls: Vec<PlannedPull>,
+}
+
+/// One producer run of a plan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlannedPull {
+    /// Configured producer name.
+    pub producer: String,
+    /// Absolute command from the trusted configuration, executed directly (never
+    /// through a shell) after the hook re-checks `argv[0]` with
+    /// [`trusted_executable`].
+    pub argv: Vec<String>,
+    /// Top-level native payload fields the hook copies into `request.native` with
+    /// [`project_native`].
+    pub fields: Vec<String>,
+    /// The complete request except `native`, which is empty.
+    pub request: PullRequestV1,
+}
+
+/// Wire envelope of a plan: `{"result":"pull_plan",..}`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+enum PlanReply {
+    /// The plan.
+    PullPlan(PullPlan),
+}
+
+/// What the daemon answered a hook that offered pull.
+#[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "hook-side API for the hook client wiring that follows"
+)]
+pub(crate) enum HookReply {
+    /// An ordinary reply, handled exactly as without pull.
+    Channel(ChannelResponse),
+    /// Run the plan, then send `pull_complete` on the same connection.
+    Plan(PullPlan),
+}
+
+/// Decodes the daemon's first reply to a hook that offered pull.
+///
+/// # Errors
+///
+/// The line is not JSON, or neither a plan nor an ordinary channel reply.
+#[allow(
+    dead_code,
+    reason = "hook-side API for the hook client wiring that follows"
+)]
+pub(crate) fn decode_hook_reply(line: &str) -> Result<HookReply, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(line)?;
+    if value.get("result").and_then(serde_json::Value::as_str) == Some("pull_plan") {
+        let PlanReply::PullPlan(plan) = serde_json::from_value(value)?;
+        return Ok(HookReply::Plan(plan));
+    }
+    serde_json::from_value(value).map(HookReply::Channel)
+}
+
+/// Closed reason a planned run produced no usable reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PullFailure {
+    /// `argv[0]` failed the hook's trust check; nothing was started.
+    Untrusted,
+    /// The command could not be started.
+    SpawnFailed,
+    /// The deadline passed; the run was killed.
+    Timeout,
+    /// The run exited unsuccessfully or by a signal.
+    ExitNonzero,
+    /// No reply line, an undecodable reply or a correlation mismatch.
+    ReplyInvalid,
+    /// The reply line or its item text exceeded its bound.
+    ReplyOversize,
+}
+
+impl PullFailure {
+    /// Stable diagnostic code, equal to the wire name.
+    fn code(self) -> &'static str {
+        match self {
+            PullFailure::Untrusted => "untrusted",
+            PullFailure::SpawnFailed => "spawn_failed",
+            PullFailure::Timeout => "timeout",
+            PullFailure::ExitNonzero => "exit_nonzero",
+            PullFailure::ReplyInvalid => "reply_invalid",
+            PullFailure::ReplyOversize => "reply_oversize",
+        }
+    }
+}
+
+/// What one planned run produced, as the hook observed it. Exactly one of
+/// `reply` and `failure` is present; anything else counts as an invalid reply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PullResult {
+    /// The planned producer name.
+    pub producer: String,
+    /// Wall time of the run measured by the hook, in milliseconds.
+    pub ms: u64,
+    /// The reply decoded against its request; absent when the run failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<PullReplyV1>,
+    /// Why there is no reply; absent when `reply` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<PullFailure>,
+}
+
+/// Copies the listed top-level native fields of `payload` into a request's
+/// `native` object, hook-locally, whatever the plan lists: only supported
+/// selector fields whose value is a string. Absent, unsupported or non-string
+/// fields stay out; `prompt`, `tool_input` and `tool_response` are never copied.
+#[allow(
+    dead_code,
+    reason = "hook-side API for the hook client wiring that follows"
+)]
+pub(crate) fn project_native(
+    payload: &serde_json::Value,
+    fields: &[String],
+) -> serde_json::Map<String, serde_json::Value> {
+    fields
+        .iter()
+        .filter_map(|field| {
+            let value = payload.get(field)?;
+            (SELECTOR_FIELDS.contains(&field.as_str()) && value.is_string())
+                .then(|| (field.clone(), value.clone()))
+        })
+        .collect()
+}
+
+/// Checks that `path` is the canonical absolute path of an executable regular
+/// file that only `uid` or root can replace (see [`trusted_path`]). The daemon
+/// applies it to every configured command at load; the hook re-applies it
+/// immediately before it starts one.
+///
+/// # Errors
+///
+/// A value-free reason the path is not trusted.
+pub(crate) fn trusted_executable(path: &Path, uid: u32) -> Result<(), &'static str> {
+    trusted_path(path, uid, true)
+}
+
+/// Checks that `path` names, by its canonical absolute path, a regular file
+/// (with an execute bit when `executable`) that only `uid` or root can replace:
+/// the file and every ancestor directory are owned by `uid` or root and are
+/// neither group- nor world-writable.
+fn trusted_path(path: &Path, uid: u32, executable: bool) -> Result<(), &'static str> {
+    if !path.is_absolute() || std::fs::canonicalize(path).ok().as_deref() != Some(path) {
+        return Err("path must be absolute and canonical");
+    }
+    let trusted = |metadata: &std::fs::Metadata| {
+        (metadata.uid() == uid || metadata.uid() == 0) && metadata.mode() & 0o022 == 0
+    };
+    let metadata = std::fs::metadata(path).map_err(|_| "path is unreadable")?;
+    if !metadata.is_file() || (executable && metadata.mode() & 0o111 == 0) {
+        return Err("path is not an executable or regular file");
+    }
+    if !trusted(&metadata) {
+        return Err("file owner or mode is not trusted");
+    }
+    for directory in path.ancestors().skip(1) {
+        let metadata = std::fs::metadata(directory).map_err(|_| "directory is unreadable")?;
+        if !trusted(&metadata) {
+            return Err("directory owner or mode is not trusted");
+        }
+    }
+    Ok(())
+}
+
+/// What a `hook` request line asks of Pull: its valid offer, and whether its
+/// native payload marks a child context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PullAsk {
+    /// The offer.
+    offer: PullOffer,
+    /// The payload carries a non-null `agent_id` or `agent_transcript_path`,
+    /// whatever fields any producer projects.
+    child_marked: bool,
+}
+
+/// The Pull ask of a parsed `hook` request line, or `None` without a valid
+/// offer (served as without pull).
+pub(super) fn ask_of(request: &serde_json::Value) -> Option<PullAsk> {
+    let offer = offer_of(request)?;
+    let payload = request.get("payload");
+    let child_marked = ["agent_id", "agent_transcript_path"].iter().any(|key| {
+        payload
+            .and_then(|payload| payload.get(key))
+            .is_some_and(|value| !value.is_null())
+    });
+    Some(PullAsk {
+        offer,
+        child_marked,
+    })
+}
+
+/// The pull offer of a parsed `hook` request line. An absent offer is silent;
+/// a malformed one is logged and ignored, so the hook is served as without pull.
+fn offer_of(request: &serde_json::Value) -> Option<PullOffer> {
+    let offer = request.get("pull")?;
+    match serde_json::from_value::<PullOffer>(offer.clone()) {
+        Ok(offer) if offer.v == PULL_OFFER_V1 => Some(offer),
+        _ => {
+            log_event("warn", "pull_offer_invalid", &[]);
+            None
+        }
+    }
+}
+
+/// Raw pull configuration file; every table refuses unknown keys.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    /// Schema version; only 1.
+    version: u32,
+    /// Offer generations that receive deliver plans.
+    #[serde(default)]
+    deliver_generations: Vec<u64>,
+    /// Offer generations that receive shadow plans.
+    #[serde(default)]
+    shadow_generations: Vec<u64>,
+    /// Total item text of one event.
+    #[serde(default = "default_budget")]
+    budget_bytes: u32,
+    /// Pull events and host hook timeouts by harness.
+    #[serde(default)]
+    harness: BTreeMap<String, RawHarness>,
+    /// Producers.
+    #[serde(default)]
+    producer: Vec<RawProducer>,
+}
+
+/// Raw `[harness.<name>]` table.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHarness {
+    /// Native events pull may run on.
+    events: Vec<String>,
+    /// The native host hook timeout of every listed event.
+    host_timeout_ms: BTreeMap<String, u32>,
+}
+
+/// Raw `[[producer]]` entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProducer {
+    /// Producer name.
+    name: String,
+    /// Delivery order; ties by name.
+    order: u32,
+    /// Native events the producer answers.
+    events: Vec<String>,
+    /// Actor roles the producer answers.
+    #[serde(default = "default_roles")]
+    roles: Vec<String>,
+    /// Exact native tool names (or `*`) by harness, for tool events.
+    #[serde(default)]
+    tools: BTreeMap<String, Vec<String>>,
+    /// Projected top-level native fields.
+    fields: Vec<String>,
+    /// Requested answer time.
+    deadline_ms: u32,
+    /// Largest item text of one reply.
+    max_bytes: u32,
+    /// Whether the producer is planned at all.
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+    /// Command by harness.
+    argv: BTreeMap<String, Vec<String>>,
+}
+
+/// The default event budget.
+fn default_budget() -> u32 {
+    MAX_BUDGET_BYTES
+}
+
+/// Producers answer root actors unless they opt into children.
+fn default_roles() -> Vec<String> {
+    vec!["root".into()]
+}
+
+/// Producers are enabled unless they say otherwise.
+fn enabled_by_default() -> bool {
+    true
+}
+
+/// One validated, enabled producer.
+#[derive(Debug, Clone)]
+struct Producer {
+    /// Unique name, `[a-z][a-z0-9-]{0,63}`.
+    name: String,
+    /// Delivery order.
+    order: u32,
+    /// Pull events it answers.
+    events: Vec<HookKind>,
+    /// Answers root actors.
+    root: bool,
+    /// Answers child actors (explicit opt-in).
+    child: bool,
+    /// Exact tool names (or `*`) by harness, for tool events.
+    tools: BTreeMap<String, Vec<String>>,
+    /// Projected native fields.
+    fields: Vec<String>,
+    /// Requested answer time, clamped per event.
+    deadline_ms: u32,
+    /// Largest item text of one reply.
+    max_bytes: u32,
+    /// Trusted command by harness.
+    argv: BTreeMap<String, Vec<String>>,
+}
+
+impl Producer {
+    /// Whether this producer answers `kind` of an actor of `harness` (`root` or
+    /// child); tool events also need a configured tool name.
+    fn serves(&self, harness: &str, kind: HookKind, root: bool, tool: Option<&str>) -> bool {
+        self.events.contains(&kind)
+            && self.argv.contains_key(harness)
+            && if root { self.root } else { self.child }
+            && (!is_tool_event(kind)
+                || tool.is_some_and(|tool| {
+                    self.tools
+                        .get(harness)
+                        .is_some_and(|names| names.iter().any(|name| name == "*" || name == tool))
+                }))
+    }
+}
+
+/// Validated opt-in pull configuration of the standalone daemon.
+#[derive(Debug, Clone)]
+pub struct PullConfig {
+    /// Offer generations that receive deliver plans.
+    deliver: BTreeSet<u64>,
+    /// Offer generations that receive shadow plans.
+    shadow: BTreeSet<u64>,
+    /// Total item text of one event.
+    budget: u32,
+    /// Pull events and their plan deadline ceilings by harness.
+    events: BTreeMap<String, Vec<(HookKind, u32)>>,
+    /// Enabled producers in delivery order.
+    producers: Vec<Producer>,
+}
+
+impl PullConfig {
+    /// Reads the pull configuration at `path` for a daemon running as `uid`.
+    ///
+    /// The file must be trusted like a configured command (see
+    /// `trusted_executable`, without the execute bit) and at most 256 KiB.
+    ///
+    /// # Errors
+    ///
+    /// A value-free reason the file is untrusted, unreadable or invalid.
+    pub fn load(path: &Path, uid: u32) -> Result<Self, &'static str> {
+        trusted_path(path, uid, false)?;
+        let mut text = String::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut text))
+            .map_err(|_| "pull configuration is unreadable")?;
+        if text.len() as u64 > MAX_CONFIG_BYTES {
+            return Err("pull configuration is too large");
+        }
+        Self::parse(&text, uid)
+    }
+
+    /// Parses and validates pull configuration text for a daemon running as
+    /// `uid`, including the trust of every enabled command.
+    ///
+    /// # Errors
+    ///
+    /// A value-free reason; configuration values are never quoted.
+    pub fn parse(text: &str, uid: u32) -> Result<Self, &'static str> {
+        let raw: RawConfig = toml::from_str(text)
+            .map_err(|_| "pull configuration is invalid; the message is withheld")?;
+        if raw.version != 1 {
+            return Err("pull version must be 1");
+        }
+        let deliver: BTreeSet<u64> = raw.deliver_generations.iter().copied().collect();
+        let shadow: BTreeSet<u64> = raw.shadow_generations.iter().copied().collect();
+        if deliver.len() != raw.deliver_generations.len()
+            || shadow.len() != raw.shadow_generations.len()
+            || deliver.len() > MAX_GENERATIONS
+            || shadow.len() > MAX_GENERATIONS
+            || !deliver.is_disjoint(&shadow)
+        {
+            return Err("pull generations must be distinct, disjoint and at most 16 each");
+        }
+        if raw.budget_bytes == 0 || raw.budget_bytes > MAX_BUDGET_BYTES {
+            return Err("pull budget_bytes must be 1..=24576");
+        }
+        let mut events = BTreeMap::new();
+        for (harness, table) in &raw.harness {
+            if harness != Harness::CLAUDE_CODE.as_str() && harness != Harness::CODEX.as_str() {
+                return Err("pull harness must be claude-code or codex");
+            }
+            if !distinct(&table.events) || table.host_timeout_ms.len() != table.events.len() {
+                return Err("pull harness events and host_timeout_ms must match one to one");
+            }
+            let mut kinds = Vec::new();
+            for name in &table.events {
+                let kind = pull_event(name).ok_or(
+                    "pull events must be SessionStart, UserPromptSubmit, PreToolUse or PostToolUse",
+                )?;
+                let host = *table
+                    .host_timeout_ms
+                    .get(name)
+                    .ok_or("pull harness events and host_timeout_ms must match one to one")?;
+                let ceiling = host
+                    .checked_sub(HOST_MARGIN_MS)
+                    .filter(|ceiling| *ceiling >= MIN_PLAN_MS && host <= MAX_HOST_TIMEOUT_MS)
+                    .ok_or("pull host_timeout_ms must be 1600..=600000")?;
+                kinds.push((kind, ceiling.min(MAX_PULL_DEADLINE_MS)));
+            }
+            events.insert(harness.clone(), kinds);
+        }
+        if raw.producer.len() > MAX_PRODUCERS {
+            return Err("at most 16 pull producers");
+        }
+        let mut names = BTreeSet::new();
+        let mut producers = Vec::new();
+        for entry in raw.producer {
+            if !names.insert(entry.name.clone()) {
+                return Err("pull producer names must be distinct");
+            }
+            if let Some(producer) = producer(entry, &events, raw.budget_bytes, uid)? {
+                producers.push(producer);
+            }
+        }
+        producers.sort_by(|a, b| (a.order, &a.name).cmp(&(b.order, &b.name)));
+        for (harness, kinds) in &events {
+            for (kind, _) in kinds {
+                let (count, bytes) = producers
+                    .iter()
+                    .filter(|producer| {
+                        producer.argv.contains_key(harness) && producer.events.contains(kind)
+                    })
+                    .fold((0, 0), |(count, bytes), producer| {
+                        (count + 1, bytes + u64::from(producer.max_bytes))
+                    });
+                if count > MAX_PLAN_PULLS || bytes > u64::from(raw.budget_bytes) {
+                    return Err("pull producers of one event exceed 5 or budget_bytes");
+                }
+            }
+        }
+        Ok(PullConfig {
+            deliver,
+            shadow,
+            budget: raw.budget_bytes,
+            events,
+            producers,
+        })
+    }
+}
+
+/// Validates one producer entry against the configured harness `events`, the
+/// event `budget` and the daemon `uid`; a disabled entry is checked for shape
+/// only and dropped.
+fn producer(
+    raw: RawProducer,
+    events: &BTreeMap<String, Vec<(HookKind, u32)>>,
+    budget: u32,
+    uid: u32,
+) -> Result<Option<Producer>, &'static str> {
+    if !name_ok(&raw.name, b'-') {
+        return Err("pull producer name must match [a-z][a-z0-9-]{0,63}");
+    }
+    let kinds: Vec<HookKind> = raw
+        .events
+        .iter()
+        .map(|name| pull_event(name))
+        .collect::<Option<_>>()
+        .filter(|kinds: &Vec<HookKind>| !kinds.is_empty() && distinct(&raw.events))
+        .ok_or("pull producer events must be distinct pull events")?;
+    if raw.roles.is_empty()
+        || !distinct(&raw.roles)
+        || raw
+            .roles
+            .iter()
+            .any(|role| role != "root" && role != "child")
+    {
+        return Err("pull producer roles must be distinct root or child");
+    }
+    if !distinct(&raw.fields)
+        || raw
+            .fields
+            .iter()
+            .any(|field| !SELECTOR_FIELDS.contains(&field.as_str()))
+    {
+        return Err("pull producer fields must be distinct supported native fields");
+    }
+    if raw.deadline_ms == 0 || raw.deadline_ms > MAX_PULL_DEADLINE_MS {
+        return Err("pull producer deadline_ms must be 1..=60000");
+    }
+    if raw.max_bytes == 0 || raw.max_bytes > budget {
+        return Err("pull producer max_bytes must be 1..=budget_bytes");
+    }
+    if raw.argv.is_empty() || raw.argv.keys().any(|harness| !events.contains_key(harness)) {
+        return Err("pull producer argv must name configured harnesses");
+    }
+    if raw.argv.values().any(|argv| {
+        argv.is_empty()
+            || argv.len() > MAX_ARGS
+            || argv
+                .iter()
+                .any(|arg| arg.len() > MAX_ARG_BYTES || arg.contains('\0'))
+    }) {
+        return Err("pull producer argv must hold 1..=32 entries of at most 1024 bytes");
+    }
+    if kinds.iter().any(|kind| is_tool_event(*kind)) {
+        if raw.tools.keys().ne(raw.argv.keys())
+            || raw.tools.values().any(|names| {
+                names.is_empty()
+                    || names.len() > MAX_TOOLS
+                    || names.iter().any(|name| !label_ok(name))
+            })
+        {
+            return Err("pull producer tool events need tools for exactly its argv harnesses");
+        }
+    } else if !raw.tools.is_empty() {
+        return Err("pull producer tools need a tool event");
+    }
+    if !raw.enabled {
+        return Ok(None);
+    }
+    for argv in raw.argv.values() {
+        trusted_executable(Path::new(&argv[0]), uid)
+            .map_err(|_| "pull producer executable is not trusted")?;
+    }
+    Ok(Some(Producer {
+        name: raw.name,
+        order: raw.order,
+        events: kinds,
+        root: raw.roles.iter().any(|role| role == "root"),
+        child: raw.roles.iter().any(|role| role == "child"),
+        tools: raw.tools,
+        fields: raw.fields,
+        deadline_ms: raw.deadline_ms,
+        max_bytes: raw.max_bytes,
+        argv: raw.argv,
+    }))
+}
+
+/// The pull event named `name`; only these four events ever pull.
+fn pull_event(name: &str) -> Option<HookKind> {
+    [
+        HookKind::SessionStart,
+        HookKind::UserPromptSubmit,
+        HookKind::PreToolUse,
+        HookKind::PostToolUse,
+    ]
+    .into_iter()
+    .find(|kind| kind.as_str() == name)
+}
+
+/// Whether `kind` is a tool event, deduplicated by its native call id.
+fn is_tool_event(kind: HookKind) -> bool {
+    matches!(kind, HookKind::PreToolUse | HookKind::PostToolUse)
+}
+
+/// Whether `name` matches `[a-z][a-z0-9<extra>]{0,63}`.
+fn name_ok(name: &str, extra: u8) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == extra)
+}
+
+/// Whether `label` is 1–64 bytes without control characters.
+fn label_ok(label: &str) -> bool {
+    !label.is_empty() && label.len() <= 64 && !label.chars().any(char::is_control)
+}
+
+/// Whether every entry of `items` is distinct.
+fn distinct(items: &[String]) -> bool {
+    items.iter().collect::<BTreeSet<_>>().len() == items.len()
+}
+
+/// Lowercase hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// One actor event: address, native actor id, event name and tool call id
+/// (empty for events without one).
+type ActorEvent = (String, String, &'static str, String);
+
+/// Bounded in-memory pull bookkeeping; never persisted, never holds item text.
+#[derive(Default)]
+struct Memory {
+    /// Plans waiting for their hooks.
+    active: usize,
+    /// Every actor event with a waiting plan.
+    busy: HashSet<ActorEvent>,
+    /// Planned tool calls in arrival order, for one-shot deduplication.
+    seen_order: VecDeque<ActorEvent>,
+    /// The same tool calls for lookup.
+    seen: HashSet<ActorEvent>,
+    /// Context generation and cookies by canonical address.
+    addresses: HashMap<String, AddressMemory>,
+    /// Monotonic counter for generations, cookie versions and recency.
+    clock: u64,
+}
+
+impl Memory {
+    /// Advances and returns the clock.
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    /// The memory of `address`, created at the current clock (evicting the least
+    /// recently used address, with its cookies, beyond the bound) and touched.
+    fn address(&mut self, address: &str) -> &mut AddressMemory {
+        let now = self.tick();
+        if !self.addresses.contains_key(address) && self.addresses.len() >= MAX_ADDRESSES {
+            let oldest = self
+                .addresses
+                .iter()
+                .min_by_key(|(_, memory)| memory.used)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.addresses.remove(&oldest);
+            }
+        }
+        let memory = self
+            .addresses
+            .entry(address.to_owned())
+            .or_insert_with(|| AddressMemory {
+                generation: now,
+                used: now,
+                cookies: HashMap::new(),
+            });
+        memory.used = now;
+        memory
+    }
+
+    /// Remembers one planned tool call, forgetting the oldest beyond the bound.
+    fn remember_call(&mut self, call: ActorEvent) {
+        if self.seen_order.len() >= MAX_SEEN_CALLS
+            && let Some(oldest) = self.seen_order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(call.clone());
+        self.seen_order.push_back(call);
+    }
+}
+
+/// What Bridge remembers about one address.
+struct AddressMemory {
+    /// Context generation: the clock at first sight or at the last root
+    /// `SessionStart`, whichever is later.
+    generation: u64,
+    /// Recency for eviction.
+    used: u64,
+    /// Stored cookies by native actor id and producer.
+    cookies: HashMap<(String, String), CookieEntry>,
+}
+
+impl AddressMemory {
+    /// Applies one cookie write if the generation and the cookie version are
+    /// still those its plan read; reports whether it applied.
+    fn write(&mut self, commit: Commit, version: u64) -> bool {
+        let Commit {
+            actor,
+            producer,
+            read,
+            update,
+            epoch,
+            generation,
+            ..
+        } = commit;
+        let key = (actor, producer);
+        if self.generation != generation
+            || self.cookies.get(&key).map(|entry| entry.version) != read
+        {
+            return false;
+        }
+        match update {
+            PullCookieUpdate::Replace(cookie) => {
+                self.cookies.insert(
+                    key,
+                    CookieEntry {
+                        cookie,
+                        epoch,
+                        generation,
+                        version,
+                    },
+                );
+                if self.cookies.len() > MAX_COOKIES_PER_ADDRESS {
+                    let oldest = self
+                        .cookies
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.version)
+                        .map(|(key, _)| key.clone());
+                    if let Some(oldest) = oldest {
+                        self.cookies.remove(&oldest);
+                    }
+                }
+            }
+            PullCookieUpdate::Clear => {
+                self.cookies.remove(&key);
+            }
+            PullCookieUpdate::Keep => {}
+        }
+        true
+    }
+}
+
+/// One stored producer cookie.
+struct CookieEntry {
+    /// The cookie.
+    cookie: PullCookie,
+    /// Binding epoch of the plan that stored it.
+    epoch: u64,
+    /// Context generation of the plan that stored it.
+    generation: u64,
+    /// Compare-and-set version.
+    version: u64,
+}
+
+/// One cookie write, applied by compare-and-set on what its plan read.
+#[derive(Debug)]
+pub(crate) struct Commit {
+    /// Canonical address.
+    address: String,
+    /// Native actor id.
+    actor: String,
+    /// Producer name.
+    producer: String,
+    /// Cookie version read at planning; `None` when none was stored.
+    read: Option<u64>,
+    /// `Replace` or `Clear`; `Keep` is never committed.
+    update: PullCookieUpdate,
+    /// Binding epoch at planning.
+    epoch: u64,
+    /// Context generation at planning.
+    generation: u64,
+}
+
+/// Daemon pull state: the immutable configuration and its bounded memory.
+pub(crate) struct PullState {
+    /// The validated configuration.
+    config: PullConfig,
+    /// Bookkeeping behind one short lock, never held across I/O.
+    memory: Mutex<Memory>,
+}
+
+impl PullState {
+    /// Fresh state for `config`.
+    pub(crate) fn new(config: PullConfig) -> Self {
+        PullState {
+            config,
+            memory: Mutex::new(Memory::default()),
+        }
+    }
+
+    /// The memory; a poisoned lock still guards consistent bounded data.
+    fn memory(&self) -> MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records a root `SessionStart` (any source) as a context replacement, so no
+    /// earlier cookie of its address reports the same context again.
+    pub(crate) fn observe(&self, admission: &HookAdmission) {
+        if admission.kind == HookKind::SessionStart && admission.role == ActorRole::Root {
+            let mut memory = self.memory();
+            let generation = memory.tick();
+            memory
+                .address(&admission.address.to_canonical_string())
+                .generation = generation;
+        }
+    }
+
+    /// Plans pull for one admitted hook whose binding grants inject at `epoch`,
+    /// or returns `None` to serve the hook as without pull: the offer's
+    /// generation is not configured, the harness, event, role or tool has no
+    /// producer, a tool event lacks its call id, the plan capacity is exhausted,
+    /// the same actor event already waits, or the tool call was planned before.
+    /// A root admission whose payload marks a child context gets no plan, so a
+    /// child session never reaches a root-only producer. Payload content is
+    /// never compared.
+    pub(crate) fn plan(
+        &self,
+        harness: Harness,
+        admission: &HookAdmission,
+        payload: &HookPayload,
+        ask: PullAsk,
+        epoch: u64,
+    ) -> Option<Planned<'_>> {
+        if admission.role == ActorRole::Root && ask.child_marked {
+            log_event("warn", "pull_skipped", &[("code", "child_marker_mismatch")]);
+            return None;
+        }
+        let mode = if self.config.deliver.contains(&ask.offer.generation) {
+            PullMode::Deliver
+        } else if self.config.shadow.contains(&ask.offer.generation) {
+            PullMode::Shadow
+        } else {
+            log_event("warn", "pull_skipped", &[("code", "generation_mismatch")]);
+            return None;
+        };
+        let harness_name = harness.as_str();
+        let ceiling = self
+            .config
+            .events
+            .get(harness_name)?
+            .iter()
+            .find(|(kind, _)| *kind == admission.kind)?
+            .1;
+        let root = admission.role == ActorRole::Root;
+        let selected: Vec<&Producer> = self
+            .config
+            .producers
+            .iter()
+            .filter(|producer| {
+                producer.serves(
+                    harness_name,
+                    admission.kind,
+                    root,
+                    payload.tool_name.as_deref(),
+                )
+            })
+            .take(MAX_PLAN_PULLS)
+            .collect();
+        if selected.is_empty() {
+            return None;
+        }
+        // A tool event without its call id cannot be deduplicated, and its
+        // one-shot texts must never repeat.
+        let call = if is_tool_event(admission.kind) {
+            payload.tool_use_id.clone()?
+        } else {
+            String::new()
+        };
+        let event_key = format!("ev-{}", hex(&crate::os::random_bytes().ok()?[..8]));
+        let address = admission.address.to_canonical_string();
+        let event = admission.kind.as_str();
+        let slot = self.take_slot((address.clone(), admission.native_id.clone(), event, call))?;
+        let mut pulls = Vec::new();
+        let mut versions = Vec::new();
+        let mut memory = self.memory();
+        let entry = memory.address(&address);
+        let generation = entry.generation;
+        for producer in selected {
+            let stored = entry
+                .cookies
+                .get(&(admission.native_id.clone(), producer.name.clone()));
+            let request = PullRequestV1 {
+                protocol: PullProtocol::V1,
+                request_id: format!("{event_key}:{}", producer.name),
+                mode,
+                deadline_ms: producer.deadline_ms.min(ceiling),
+                max_bytes: producer.max_bytes,
+                event: PullEvent {
+                    name: event.into(),
+                    source: payload.source.clone().filter(|source| label_ok(source)),
+                },
+                actor: PullActor {
+                    address: address.clone(),
+                    harness: harness_name.into(),
+                    role: if root { "root" } else { "child" }.into(),
+                    context_gen: generation,
+                },
+                last_delivered: stored.map(|stored| PullLastDelivered {
+                    cookie: Some(stored.cookie.clone()),
+                    same_context: stored.epoch == epoch && stored.generation == generation,
+                }),
+                native: serde_json::Map::new(),
+            };
+            if request.validate().is_ok() {
+                versions.push(stored.map(|stored| stored.version));
+                pulls.push(PlannedPull {
+                    producer: producer.name.clone(),
+                    argv: producer.argv[harness_name].clone(),
+                    fields: producer.fields.clone(),
+                    request,
+                });
+            }
+        }
+        drop(memory);
+        let deadline_ms = pulls.iter().map(|pull| pull.request.deadline_ms).max()?;
+        Some(Planned {
+            slot,
+            plan: PullPlan {
+                event_key,
+                deadline_ms,
+                pulls,
+            },
+            versions,
+            mode,
+            address,
+            actor: admission.native_id.clone(),
+            harness: harness_name.into(),
+            event,
+            generation,
+            epoch,
+        })
+    }
+
+    /// Takes a plan slot for one actor event, or refuses (logged, value-free):
+    /// at capacity, while the same actor event already waits for its hook, or
+    /// for a tool call planned before.
+    fn take_slot(&self, key: ActorEvent) -> Option<Slot<'_>> {
+        let mut memory = self.memory();
+        let refusal = if memory.active >= MAX_ACTIVE_PLANS {
+            Some("pull_capacity")
+        } else if memory.busy.contains(&key) || memory.seen.contains(&key) {
+            Some("duplicate")
+        } else {
+            None
+        };
+        if let Some(code) = refusal {
+            drop(memory);
+            log_event("info", "pull_skipped", &[("code", code)]);
+            return None;
+        }
+        if !key.3.is_empty() {
+            memory.remember_call(key.clone());
+        }
+        memory.busy.insert(key.clone());
+        memory.active += 1;
+        Some(Slot {
+            state: self,
+            key: Some(key),
+        })
+    }
+
+    /// Writes cookies by compare-and-set: each only while the binding epoch
+    /// (`current_epoch`, read now), the address's context generation and the
+    /// cookie version are still those its plan read. A conflict leaves the
+    /// stored cookie as it is, so the producer answers again later.
+    pub(crate) fn commit(&self, commits: Vec<Commit>, current_epoch: Option<u64>) {
+        let mut conflicts = 0usize;
+        let mut memory = self.memory();
+        for commit in commits {
+            let version = memory.tick();
+            let applied = current_epoch == Some(commit.epoch)
+                && memory
+                    .addresses
+                    .get_mut(&commit.address)
+                    .is_some_and(|address| address.write(commit, version));
+            conflicts += usize::from(!applied);
+        }
+        drop(memory);
+        if conflicts > 0 {
+            log_event(
+                "info",
+                "pull_cookie_conflict",
+                &[("count", &conflicts.to_string())],
+            );
+        }
+    }
+}
+
+/// A taken plan slot; dropping it frees the slot and its actor-event guard.
+struct Slot<'a> {
+    /// The owning state.
+    state: &'a PullState,
+    /// The guarded actor event.
+    key: Option<ActorEvent>,
+}
+
+impl Drop for Slot<'_> {
+    /// Releases the slot however the exchange ended.
+    fn drop(&mut self) {
+        let mut memory = self.state.memory();
+        memory.active = memory.active.saturating_sub(1);
+        if let Some(key) = self.key.take() {
+            memory.busy.remove(&key);
+        }
+    }
+}
+
+/// A plan waiting for its hook.
+pub(crate) struct Planned<'a> {
+    /// Released when the exchange ends.
+    slot: Slot<'a>,
+    /// The plan sent to the hook.
+    plan: PullPlan,
+    /// Cookie version read for each planned pull.
+    versions: Vec<Option<u64>>,
+    /// Deliver or shadow.
+    mode: PullMode,
+    /// Canonical address.
+    address: String,
+    /// Native actor id.
+    actor: String,
+    /// Harness name, for diagnostics.
+    harness: String,
+    /// Event name, for diagnostics.
+    event: &'static str,
+    /// Context generation the requests carried.
+    generation: u64,
+    /// Binding inject epoch at planning.
+    epoch: u64,
+}
+
+impl Planned<'_> {
+    /// The plan as sent.
+    #[cfg(test)]
+    fn plan(&self) -> &PullPlan {
+        &self.plan
+    }
+
+    /// Sends the plan and waits for its `pull_complete` (plan deadline plus
+    /// [`PULL_COMPLETE_GRACE_MS`]), then checks every result against its own
+    /// request and assembles the deliverable items. `current_epoch` reads the
+    /// binding's inject epoch after the wait, without any lock held before.
+    ///
+    /// `None`: the hook never completed the plan (write failure, EOF, timeout,
+    /// a malformed line, a foreign key, an unknown or repeated producer).
+    pub(crate) fn exchange(
+        self,
+        reader: &mut BufReader<UnixStream>,
+        writer: &mut UnixStream,
+        current_epoch: impl FnOnce() -> Option<u64>,
+    ) -> Option<Pulled> {
+        let sent = serde_json::to_vec(&PlanReply::PullPlan(self.plan.clone()))
+            .map_err(std::io::Error::other)
+            .and_then(|mut line| {
+                line.push(b'\n');
+                writer.write_all(&line)?;
+                writer.flush()
+            });
+        let wait = Duration::from_millis(u64::from(self.plan.deadline_ms) + PULL_COMPLETE_GRACE_MS);
+        let results = sent
+            .ok()
+            .and_then(|()| read_line(reader, wait))
+            .and_then(|line| serde_json::from_str::<ChannelRequest>(&line).ok())
+            .and_then(|request| match request {
+                ChannelRequest::PullComplete { event_key, results }
+                    if event_key == self.plan.event_key =>
+                {
+                    self.by_producer(results)
+                }
+                _ => None,
+            });
+        let Some(results) = results else {
+            log_event("warn", "pull_abandoned", &[("event", self.event)]);
+            return None;
+        };
+        let epoch = current_epoch();
+        Some(self.assemble(results, epoch))
+    }
+
+    /// Orders `results` like the planned pulls; `None` for an unknown or
+    /// repeated producer. A missing result stays `None` (a failed run).
+    fn by_producer(&self, results: Vec<PullResult>) -> Option<Vec<Option<PullResult>>> {
+        let mut ordered: Vec<Option<PullResult>> = self.plan.pulls.iter().map(|_| None).collect();
+        for result in results {
+            let index = self
+                .plan
+                .pulls
+                .iter()
+                .position(|pull| pull.producer == result.producer)?;
+            if ordered[index].replace(result).is_some() {
+                return None;
+            }
+        }
+        Some(ordered)
+    }
+
+    /// Assembles deliverable items in plan order and logs one value-free line
+    /// per producer. Delivers only in deliver mode with the binding still at
+    /// the planning epoch, a valid `ok` reply and room for all its items in the
+    /// event budget; an `empty` reply's cookie is committed at once.
+    fn assemble(self, results: Vec<Option<PullResult>>, current_epoch: Option<u64>) -> Pulled {
+        let deliver = self.mode == PullMode::Deliver;
+        let fresh = current_epoch == Some(self.epoch);
+        let budget = self.slot.state.config.budget as usize;
+        let mode = if deliver { "deliver" } else { "shadow" };
+        let (mut text, mut used) = (String::new(), 0);
+        let (mut pending, mut immediate) = (Vec::new(), Vec::new());
+        for ((pull, read), result) in self.plan.pulls.iter().zip(&self.versions).zip(results) {
+            let ms = result.as_ref().map_or(0, |result| result.ms);
+            let reply = match &result {
+                None => Err("missing"),
+                Some(PullResult {
+                    reply: Some(reply),
+                    failure: None,
+                    ..
+                }) => reply
+                    .validate_for(&pull.request)
+                    .map(|()| reply)
+                    .map_err(|_| "reply_invalid"),
+                Some(PullResult {
+                    reply: None,
+                    failure: Some(failure),
+                    ..
+                }) => Err(failure.code()),
+                Some(_) => Err("reply_invalid"),
+            };
+            let commit = |update: &PullCookieUpdate| {
+                (!update.is_keep()).then(|| Commit {
+                    address: self.address.clone(),
+                    actor: self.actor.clone(),
+                    producer: pull.producer.clone(),
+                    read: *read,
+                    update: update.clone(),
+                    epoch: self.epoch,
+                    generation: self.generation,
+                })
+            };
+            let bytes = reply.as_ref().map_or(0, |reply| reply.text_bytes());
+            let code = match reply {
+                Err(code) => code,
+                Ok(reply) if reply.status == PullStatus::Unavailable => "unavailable",
+                Ok(reply) if !deliver => {
+                    if reply.status == PullStatus::Ok {
+                        "ok"
+                    } else {
+                        "empty"
+                    }
+                }
+                Ok(_) if !fresh => "stale_epoch",
+                Ok(reply) if reply.status == PullStatus::Empty => {
+                    immediate.extend(commit(&reply.cookie));
+                    "empty"
+                }
+                Ok(_) if used + bytes > budget => "dropped_budget",
+                Ok(reply) => {
+                    used += bytes;
+                    for item in &reply.items {
+                        if !text.is_empty() {
+                            text.push_str("\n\n");
+                        }
+                        text.push_str(item.text.as_str());
+                    }
+                    pending.extend(commit(&reply.cookie));
+                    "ok"
+                }
+            };
+            log_event(
+                "info",
+                "pull_result",
+                &[
+                    ("producer", &pull.producer),
+                    ("event", self.event),
+                    ("harness", &self.harness),
+                    ("mode", mode),
+                    ("code", code),
+                    ("ms", &ms.to_string()),
+                    ("bytes", &bytes.to_string()),
+                ],
+            );
+        }
+        if !immediate.is_empty() {
+            self.slot.state.commit(immediate, current_epoch);
+        }
+        Pulled { text, pending }
+    }
+}
+
+/// Pull context validated for one hook reply, and the cookie writes that wait
+/// for that reply's matching `flushed`.
+pub(crate) struct Pulled {
+    /// Item texts in delivery order, separated by blank lines.
+    text: String,
+    /// Cookie writes of the delivered producers.
+    pending: Vec<Commit>,
+}
+
+impl Pulled {
+    /// The assembled item text; empty when nothing is delivered.
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Hook reply bytes to keep from push frames: the text and the separator
+    /// before push, escaped twice (each JSON escape at most doubles text whose
+    /// only controls are tab, LF and CR) the way core measures a push frame.
+    pub(crate) fn reserved_wire_bytes(&self) -> usize {
+        if self.text.is_empty() {
+            0
+        } else {
+            (2 * (self.text.len() + 2) + 2) * 2
+        }
+    }
+}
+
+/// What the pull part of one hook decided.
+pub(super) enum Step {
+    /// No plan: serve the hook exactly as without pull.
+    Plain,
+    /// The plan completed; deliver its items ahead of push.
+    Pulled(Pulled),
+    /// The hook never completed its plan: reply `ok` and reserve no push frame.
+    Abandoned,
+}
+
+/// Runs the pull part of one admitted hook on its connection: records context
+/// replacement, plans when the configuration, the offer and the binding's
+/// inject capability allow it, and exchanges the plan. Holds no registry or
+/// storage lock while it waits.
+pub(super) fn serve(
+    state: &ChannelState,
+    harness: Harness,
+    admission: &HookAdmission,
+    payload: &HookPayload,
+    ask: Option<PullAsk>,
+    reader: &mut BufReader<UnixStream>,
+    writer: &mut UnixStream,
+) -> Step {
+    let Some(pull) = state.pull.as_deref() else {
+        return Step::Plain;
+    };
+    pull.observe(admission);
+    let Some(ask) = ask else {
+        return Step::Plain;
+    };
+    let epoch = lock_registry(&state.registry).inject_epoch(&admission.address);
+    let Some(planned) = epoch.and_then(|epoch| pull.plan(harness, admission, payload, ask, epoch))
+    else {
+        return Step::Plain;
+    };
+    match planned.exchange(reader, writer, || {
+        lock_registry(&state.registry).inject_epoch(&admission.address)
+    }) {
+        Some(pulled) => Step::Pulled(pulled),
+        None => Step::Abandoned,
+    }
+}
+
+/// Commits the cookies of a reply whose matching `flushed` was verified.
+pub(super) fn commit_flushed(state: &ChannelState, admission: &HookAdmission, pulled: Pulled) {
+    if let Some(pull) = state.pull.as_deref()
+        && !pulled.pending.is_empty()
+    {
+        let epoch = lock_registry(&state.registry).inject_epoch(&admission.address);
+        pull.commit(pulled.pending, epoch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Daemon-side Pull: wire shapes and old-daemon compatibility, strict
+    //! value-free configuration, executable trust, planning, and the exchange's
+    //! budget, deduplication, authority and cookie semantics over a socket pair.
+
+    use super::*;
+    use bridge_protocol::pull::{PullDiag, PullItem};
+
+    /// A canonical root-owned system executable trusted for any user.
+    fn system_executable() -> String {
+        std::fs::canonicalize("/usr/bin/env")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// A configuration literal: memory (order 10, SS and UPS, cookie user),
+    /// quota (order 30, UPS), nudge (order 40, PreToolUse on Grep, root and
+    /// child) for both harnesses; deliver generation 12, shadow 11.
+    fn config() -> PullConfig {
+        let argv = |name: &str| {
+            [Harness::CLAUDE_CODE, Harness::CODEX]
+                .iter()
+                .map(|harness| (harness.as_str().to_owned(), vec![format!("/bin/{name}")]))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let events = vec![
+            (HookKind::SessionStart, 6500),
+            (HookKind::UserPromptSubmit, 6500),
+            (HookKind::PreToolUse, 3500),
+            (HookKind::PostToolUse, 28_500),
+        ];
+        let producer = |name: &str, order, events: Vec<HookKind>, max_bytes| Producer {
+            name: name.into(),
+            order,
+            events,
+            root: true,
+            child: false,
+            tools: BTreeMap::new(),
+            fields: vec!["session_id".into(), "cwd".into()],
+            deadline_ms: 2500,
+            max_bytes,
+            argv: argv(name),
+        };
+        let mut nudge = producer("nudge", 40, vec![HookKind::PreToolUse], 1024);
+        nudge.child = true;
+        nudge.tools = [Harness::CLAUDE_CODE, Harness::CODEX]
+            .iter()
+            .map(|harness| (harness.as_str().to_owned(), vec!["Grep".to_owned()]))
+            .collect();
+        PullConfig {
+            deliver: [12].into(),
+            shadow: [11].into(),
+            budget: 24 * 1024,
+            events: [Harness::CLAUDE_CODE, Harness::CODEX]
+                .iter()
+                .map(|harness| (harness.as_str().to_owned(), events.clone()))
+                .collect(),
+            producers: vec![
+                producer(
+                    "memory",
+                    10,
+                    vec![HookKind::SessionStart, HookKind::UserPromptSubmit],
+                    16 * 1024,
+                ),
+                producer("quota", 30, vec![HookKind::UserPromptSubmit], 4096),
+                nudge,
+            ],
+        }
+    }
+
+    /// An admitted Claude hook of `kind` by `actor` on session `s1`.
+    fn admission(kind: HookKind, actor: &str) -> HookAdmission {
+        HookAdmission {
+            kind,
+            address: bridge_core::NativeAddress::new(
+                "host".to_owned(),
+                Harness::CLAUDE_CODE,
+                "store".to_owned(),
+                "s1".to_owned(),
+            )
+            .unwrap(),
+            role: if actor == "s1" {
+                ActorRole::Root
+            } else {
+                ActorRole::Child
+            },
+            native_id: actor.into(),
+            renewed: None,
+            drain: None,
+            token: None,
+        }
+    }
+
+    /// A native payload for `kind`, with a tool call `call` of tool `Grep`.
+    fn payload(kind: HookKind, call: Option<&str>) -> HookPayload {
+        let mut value = serde_json::json!({
+            "hook_event_name": kind.as_str(),
+            "session_id": "s1",
+            "source": "compact",
+        });
+        if let Some(call) = call {
+            value["tool_use_id"] = call.into();
+            value["tool_name"] = "Grep".into();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// The deliver offer.
+    const OFFER: PullOffer = PullOffer {
+        v: 1,
+        generation: 12,
+    };
+
+    /// A deliver ask from a payload without child markers.
+    const DELIVER: PullAsk = PullAsk {
+        offer: OFFER,
+        child_marked: false,
+    };
+
+    /// A reply for `pull` with `status`, one item per text and `cookie`.
+    fn reply(
+        pull: &PlannedPull,
+        status: PullStatus,
+        texts: &[&str],
+        cookie: PullCookieUpdate,
+    ) -> PullResult {
+        let items = texts
+            .iter()
+            .map(|text| PullItem::new("test.item", *text).unwrap())
+            .collect();
+        PullResult {
+            producer: pull.producer.clone(),
+            ms: 7,
+            reply: Some(PullReplyV1::for_request(
+                &pull.request,
+                status,
+                items,
+                cookie,
+                PullDiag::new("ok", 3),
+            )),
+            failure: None,
+        }
+    }
+
+    /// A cookie replacement.
+    fn cookie(text: &str) -> PullCookieUpdate {
+        PullCookieUpdate::Replace(PullCookie::new(text).unwrap())
+    }
+
+    /// Plays the hook for `planned` over a socket pair: decodes the plan, sends
+    /// `respond`'s results (or closes when it returns `None`), and returns the
+    /// daemon's exchange result with `epoch` as the binding's epoch after it.
+    fn play(
+        planned: Planned<'_>,
+        epoch: Option<u64>,
+        respond: impl FnOnce(&PullPlan) -> Option<Vec<PullResult>> + Send + 'static,
+    ) -> Option<Pulled> {
+        let (daemon, hook) = UnixStream::pair().unwrap();
+        let hook = std::thread::spawn(move || {
+            let mut reader = BufReader::new(hook.try_clone().unwrap());
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+            let HookReply::Plan(plan) = decode_hook_reply(&line).unwrap() else {
+                panic!("expected a plan");
+            };
+            let mut hook = hook;
+            if let Some(results) = respond(&plan) {
+                let complete = ChannelRequest::PullComplete {
+                    event_key: plan.event_key.clone(),
+                    results,
+                };
+                let mut line = serde_json::to_vec(&complete).unwrap();
+                line.push(b'\n');
+                hook.write_all(&line).unwrap();
+            }
+        });
+        let mut writer = daemon.try_clone().unwrap();
+        let mut reader = BufReader::new(daemon);
+        let pulled = planned.exchange(&mut reader, &mut writer, || epoch);
+        hook.join().unwrap();
+        pulled
+    }
+
+    /// The commits of a flushed reply, as the server applies them.
+    fn flush(state: &PullState, pulled: Pulled, epoch: u64) {
+        state.commit(pulled.pending, Some(epoch));
+    }
+
+    /// The pull hook line keeps `op: hook`, so a daemon without pull decodes a
+    /// plain hook and ignores the offer; plan, completion and ordinary replies
+    /// round-trip and are told apart.
+    #[test]
+    fn wire_shapes_stay_compatible() {
+        let request = PullHookRequest {
+            harness: Harness::CODEX,
+            payload: serde_json::json!({"session_id": "s1"}),
+            pull: OFFER,
+        };
+        let line = serde_json::to_string(&request).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["op"], "hook");
+        assert!(matches!(
+            serde_json::from_str::<ChannelRequest>(&line).unwrap(),
+            ChannelRequest::Hook { .. }
+        ));
+        assert_eq!(offer_of(&value), Some(OFFER));
+        let marked = serde_json::json!({"payload": {"agent_transcript_path": "/t"}, "pull": {"v": 1, "gen": 12}});
+        assert_eq!(
+            ask_of(&marked),
+            Some(PullAsk {
+                offer: OFFER,
+                child_marked: true
+            })
+        );
+        let unmarked =
+            serde_json::json!({"payload": {"agent_id": null}, "pull": {"v": 1, "gen": 12}});
+        assert_eq!(ask_of(&unmarked), Some(DELIVER));
+        // Either marker alone, even malformed, marks a child; null marks nothing.
+        for payload in [
+            serde_json::json!({"agent_id": "a1"}),
+            serde_json::json!({"agent_transcript_path": "/t"}),
+            serde_json::json!({"agent_id": {}}),
+            serde_json::json!({"agent_transcript_path": 7}),
+        ] {
+            let line = serde_json::json!({"payload": payload, "pull": {"v": 1, "gen": 12}});
+            assert_eq!(
+                ask_of(&line).map(|ask| ask.child_marked),
+                Some(true),
+                "{payload}"
+            );
+        }
+        let nulls = serde_json::json!({"payload": {"agent_id": null, "agent_transcript_path": null}, "pull": {"v": 1, "gen": 12}});
+        assert_eq!(ask_of(&nulls), Some(DELIVER));
+        let plain = serde_json::json!({"op": "hook", "harness": "codex", "payload": {}});
+        assert_eq!(offer_of(&plain), None);
+        for invalid in [
+            serde_json::json!({"pull": {"v": 2, "gen": 12}}),
+            serde_json::json!({"pull": {"v": 1}}),
+            serde_json::json!({"pull": {"v": 1, "gen": 12, "extra": true}}),
+        ] {
+            assert_eq!(offer_of(&invalid), None);
+        }
+        let state = PullState::new(config());
+        let admission = admission(HookKind::UserPromptSubmit, "s1");
+        let planned = state
+            .plan(
+                Harness::CLAUDE_CODE,
+                &admission,
+                &payload(HookKind::UserPromptSubmit, None),
+                DELIVER,
+                3,
+            )
+            .unwrap();
+        let line = serde_json::to_string(&PlanReply::PullPlan(planned.plan().clone())).unwrap();
+        assert!(line.starts_with(r#"{"result":"pull_plan","#));
+        assert!(matches!(
+            decode_hook_reply(&line).unwrap(),
+            HookReply::Plan(plan) if plan.pulls.len() == 2
+        ));
+        assert!(matches!(
+            decode_hook_reply(r#"{"result":"ok"}"#).unwrap(),
+            HookReply::Channel(ChannelResponse::Ok)
+        ));
+        let failed = PullResult {
+            producer: "quota".into(),
+            ms: 1,
+            reply: None,
+            failure: Some(PullFailure::Timeout),
+        };
+        let complete = serde_json::to_string(&ChannelRequest::PullComplete {
+            event_key: "ev-1".into(),
+            results: vec![failed],
+        })
+        .unwrap();
+        assert_eq!(
+            complete,
+            r#"{"op":"pull_complete","event_key":"ev-1","results":[{"producer":"quota","ms":1,"failure":"timeout"}]}"#
+        );
+        let native = project_native(
+            &serde_json::json!({
+                "session_id": "s1", "prompt": "private", "cwd": 7,
+                "tool_input": {"pattern": "private"}, "tool_response": {"out": "private"},
+                "model": "m"
+            }),
+            &[
+                "session_id",
+                "prompt",
+                "cwd",
+                "missing",
+                "tool_input",
+                "tool_response",
+                "model",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(
+            serde_json::Value::Object(native),
+            serde_json::json!({"session_id": "s1"})
+        );
+        let child = project_native(
+            &serde_json::json!({"agent_transcript_path": "/t", "agent_id": 7}),
+            &["agent_transcript_path", "agent_id"].map(String::from),
+        );
+        assert_eq!(
+            serde_json::Value::Object(child),
+            serde_json::json!({"agent_transcript_path": "/t"})
+        );
+    }
+
+    /// The file is strict and its errors never quote a value; disabled
+    /// producers are dropped, enabled ones sorted and their commands trusted.
+    #[test]
+    fn configuration_is_strict_and_value_free() {
+        let exe = system_executable();
+        let base = format!(
+            r#"version = 1
+deliver_generations = [12]
+shadow_generations = [11]
+[harness.claude-code]
+events = ["UserPromptSubmit", "PreToolUse"]
+host_timeout_ms = {{ UserPromptSubmit = 8000, PreToolUse = 5000 }}
+[[producer]]
+name = "quota"
+order = 30
+events = ["UserPromptSubmit"]
+fields = ["session_id", "hook_event_name"]
+deadline_ms = 3000
+max_bytes = 4096
+argv.claude-code = ["{exe}", "quota"]
+[[producer]]
+name = "memory"
+order = 10
+events = ["UserPromptSubmit"]
+fields = ["session_id"]
+deadline_ms = 9000
+max_bytes = 2048
+argv.claude-code = ["{exe}", "memory"]
+"#
+        );
+        let parsed = PullConfig::parse(&base, 4242).unwrap();
+        let names: Vec<_> = parsed.producers.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["memory", "quota"]);
+        assert_eq!(
+            parsed.events["claude-code"],
+            [
+                (HookKind::UserPromptSubmit, 6500),
+                (HookKind::PreToolUse, 3500)
+            ]
+        );
+        let disabled = format!(
+            "{base}[[producer]]\nname = \"off\"\norder = 1\nevents = [\"UserPromptSubmit\"]\nfields = []\ndeadline_ms = 1\nmax_bytes = 1\nenabled = false\nargv.claude-code = [\"/private-missing\"]\n"
+        );
+        assert_eq!(
+            PullConfig::parse(&disabled, 4242).unwrap().producers.len(),
+            2
+        );
+        let nudge = format!(
+            "{base}[[producer]]\nname = \"nudge\"\norder = 40\nevents = [\"PreToolUse\"]\nroles = [\"root\", \"child\"]\nfields = [\"tool_name\", \"tool_use_id\"]\ndeadline_ms = 1500\nmax_bytes = 1024\nargv.claude-code = [\"{exe}\"]\n"
+        );
+        let invalid = [
+            base.replace("version = 1", "version = 2"),
+            base.replace("[11]", "[12]"),
+            base.replace("[harness.claude-code]", "budget_bytes = 30000\n[harness.claude-code]"),
+            base.replace("harness.claude-code", "harness.opencode"),
+            base.replace("PreToolUse = 5000", "PreToolUse = 1500"),
+            base.replace("\"hook_event_name\"", "\"prompt\""),
+            base.replace("max_bytes = 4096", "max_bytes = 30000"),
+            base.replace("max_bytes = 4096", "max_bytes = 23000"),
+            base.replace("name = \"memory\"", "name = \"quota\""),
+            base.replace(&format!("[\"{exe}\", \"quota\"]"), "[\"private/relative\"]"),
+            base.replace(&format!("[\"{exe}\", \"quota\"]"), "[\"/private-missing\"]"),
+            base.replace("order = 30", "order = 30\ncookie = true"),
+            base.replace("argv.claude-code = [\"", "argv.codex = [\""),
+            nudge.clone(),
+            format!("{nudge}tools.claude-code = []\n"),
+            base.replace("\"hook_event_name\"]", "\"tool_input\"]"),
+            base.replace("\"hook_event_name\"]", "\"tool_response\"]"),
+            base.replace("\"hook_event_name\"]", "\"model\"]"),
+            base.replace("events = [\"UserPromptSubmit\"]\nfields = [\"session_id\"]", "events = [\"UserPromptSubmit\"]\ntools.claude-code = [\"Bash\"]\nfields = [\"session_id\"]"),
+        ];
+        for text in &invalid {
+            let error = PullConfig::parse(text, 4242).expect_err(text);
+            assert!(
+                !error.contains("private") && !error.contains(&exe),
+                "{error}"
+            );
+        }
+        let tooled =
+            PullConfig::parse(&format!("{nudge}tools.claude-code = [\"Grep\"]\n"), 4242).unwrap();
+        assert!(tooled.producers[2].child && tooled.producers[2].root);
+    }
+
+    /// Only a canonical, trusted executable passes; the reasons are value-free.
+    #[test]
+    fn executables_must_be_canonical_and_trusted() {
+        let exe = system_executable();
+        trusted_executable(Path::new(&exe), 4242).unwrap();
+        assert!(trusted_executable(Path::new("env"), 4242).is_err());
+        assert!(trusted_executable(Path::new("/usr/bin/../bin/env"), 4242).is_err());
+        let directory = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let file = directory.join(format!(
+            "pull-exe-{}",
+            hex(&crate::os::random_bytes().unwrap()[..6])
+        ));
+        std::fs::write(&file, b"#!/bin/false\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o600, 0o775, 0o757] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(trusted_executable(&file, 4242).is_err(), "{mode:o}");
+        }
+        assert!(trusted_path(&directory, 4242, false).is_err());
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// Plans follow generation, harness, event, role and tool filters, carry
+    /// clamped deadlines and per-event keys, and never include OpenCode.
+    #[test]
+    fn planning_selects_orders_and_bounds() {
+        let state = PullState::new(config());
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = admission(HookKind::UserPromptSubmit, "s1");
+        let planned = state
+            .plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 3)
+            .unwrap();
+        let plan = planned.plan();
+        let names: Vec<_> = plan.pulls.iter().map(|p| p.producer.as_str()).collect();
+        assert_eq!(names, ["memory", "quota"]);
+        assert!(plan.event_key.starts_with("ev-") && plan.deadline_ms == 2500);
+        for pull in &plan.pulls {
+            let request = &pull.request;
+            assert_eq!(
+                request.request_id,
+                format!("{}:{}", plan.event_key, pull.producer)
+            );
+            assert_eq!(request.mode, PullMode::Deliver);
+            assert_eq!(request.actor.role, "root");
+            assert_eq!(request.event.source.as_deref(), Some("compact"));
+            assert!(request.native.is_empty() && request.last_delivered.is_none());
+            assert_eq!(pull.argv, [format!("/bin/{}", pull.producer)]);
+        }
+        drop(planned);
+        let shadow = PullAsk {
+            offer: PullOffer {
+                v: 1,
+                generation: 11,
+            },
+            child_marked: false,
+        };
+        let planned = state
+            .plan(Harness::CLAUDE_CODE, &root, &ups, shadow, 3)
+            .unwrap();
+        assert!(
+            planned
+                .plan()
+                .pulls
+                .iter()
+                .all(|p| p.request.mode == PullMode::Shadow)
+        );
+        drop(planned);
+        let unknown = PullAsk {
+            offer: PullOffer {
+                v: 1,
+                generation: 13,
+            },
+            child_marked: false,
+        };
+        assert!(
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, unknown, 3)
+                .is_none()
+        );
+        assert!(
+            state
+                .plan(Harness::OPENCODE, &root, &ups, DELIVER, 3)
+                .is_none()
+        );
+        let stop = admission(HookKind::Stop, "s1");
+        assert!(
+            state
+                .plan(Harness::CLAUDE_CODE, &stop, &ups, DELIVER, 3)
+                .is_none()
+        );
+        let pre = payload(HookKind::PreToolUse, Some("call-1"));
+        let child = admission(HookKind::PreToolUse, "agent-7");
+        let planned = state
+            .plan(Harness::CLAUDE_CODE, &child, &pre, DELIVER, 3)
+            .unwrap();
+        assert_eq!(planned.plan().pulls[0].producer, "nudge");
+        assert_eq!(planned.plan().pulls[0].request.actor.role, "child");
+        assert_eq!(planned.plan().deadline_ms, 2500);
+        drop(planned);
+        let child_ups = admission(HookKind::UserPromptSubmit, "agent-7");
+        assert!(
+            state
+                .plan(Harness::CLAUDE_CODE, &child_ups, &ups, DELIVER, 3)
+                .is_none()
+        );
+        let mut bash = payload(HookKind::PreToolUse, Some("call-2"));
+        bash.tool_name = Some("Bash".into());
+        let root_pre = admission(HookKind::PreToolUse, "s1");
+        assert!(
+            state
+                .plan(Harness::CLAUDE_CODE, &root_pre, &bash, DELIVER, 3)
+                .is_none()
+        );
+        let no_call = payload(HookKind::PreToolUse, None);
+        assert!(
+            state
+                .plan(Harness::CLAUDE_CODE, &root_pre, &no_call, DELIVER, 3)
+                .is_none()
+        );
+        // A payload marking a child context never reaches a root plan, whatever
+        // the projected fields; a child admission keeps its opted-in producers.
+        let marked = PullAsk {
+            child_marked: true,
+            ..DELIVER
+        };
+        assert!(
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, marked, 3)
+                .is_none()
+        );
+        let pre = payload(HookKind::PreToolUse, Some("call-3"));
+        assert!(
+            state
+                .plan(Harness::CLAUDE_CODE, &child, &pre, marked, 3)
+                .is_some()
+        );
+        assert_eq!(state.memory().active, 0);
+    }
+
+    /// The full exchange: items in order, cookies committed only on a flushed
+    /// reply, per actor, with `same_context` tied to epoch and generation; an
+    /// identical later prompt is planned again, never treated as a duplicate.
+    #[test]
+    fn exchange_delivers_and_commits_on_flush() {
+        let state = PullState::new(config());
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = admission(HookKind::UserPromptSubmit, "s1");
+        let plan = || {
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 3)
+                .unwrap()
+        };
+        let pulled = play(plan(), Some(3), |plan| {
+            Some(vec![
+                reply(
+                    &plan.pulls[1],
+                    PullStatus::Ok,
+                    &["quota text"],
+                    cookie("q1"),
+                ),
+                reply(
+                    &plan.pulls[0],
+                    PullStatus::Ok,
+                    &["brief", "restore"],
+                    cookie("m1"),
+                ),
+            ])
+        })
+        .unwrap();
+        assert_eq!(pulled.text(), "brief\n\nrestore\n\nquota text");
+        assert!(pulled.reserved_wire_bytes() >= 4 * pulled.text().len());
+        // Not flushed: nothing stored.
+        drop(pulled);
+        let planned = plan();
+        assert!(
+            planned
+                .plan()
+                .pulls
+                .iter()
+                .all(|p| p.request.last_delivered.is_none())
+        );
+        let pulled = play(planned, Some(3), |plan| {
+            Some(vec![
+                reply(&plan.pulls[0], PullStatus::Ok, &["brief"], cookie("m1")),
+                reply(
+                    &plan.pulls[1],
+                    PullStatus::Ok,
+                    &["quota"],
+                    PullCookieUpdate::Keep,
+                ),
+            ])
+        })
+        .unwrap();
+        flush(&state, pulled, 3);
+        let planned = plan();
+        let memory = &planned.plan().pulls[0].request.last_delivered;
+        assert_eq!(
+            memory
+                .as_ref()
+                .map(|l| (l.cookie.as_ref().unwrap().as_str(), l.same_context)),
+            Some(("m1", true))
+        );
+        assert!(planned.plan().pulls[1].request.last_delivered.is_none());
+        drop(planned);
+        // Cookies are per actor: the root's nudge cookie is invisible to a child
+        // of the same address, and the child's own stays its own.
+        let root_pre = admission(HookKind::PreToolUse, "s1");
+        let child_pre = admission(HookKind::PreToolUse, "agent-7");
+        let nudge = |actor: &HookAdmission, call: &str| {
+            let pre = payload(HookKind::PreToolUse, Some(call));
+            state
+                .plan(Harness::CLAUDE_CODE, actor, &pre, DELIVER, 3)
+                .unwrap()
+        };
+        let pulled = play(nudge(&root_pre, "call-7"), Some(3), |plan| {
+            Some(vec![reply(
+                &plan.pulls[0],
+                PullStatus::Ok,
+                &["nudge"],
+                cookie("root"),
+            )])
+        })
+        .unwrap();
+        flush(&state, pulled, 3);
+        let child = nudge(&child_pre, "call-8");
+        assert!(child.plan().pulls[0].request.last_delivered.is_none());
+        let pulled = play(child, Some(3), |plan| {
+            Some(vec![reply(
+                &plan.pulls[0],
+                PullStatus::Ok,
+                &["nudge"],
+                cookie("child"),
+            )])
+        })
+        .unwrap();
+        flush(&state, pulled, 3);
+        for (actor, call, expected) in [
+            (&root_pre, "call-9", "root"),
+            (&child_pre, "call-10", "child"),
+        ] {
+            let planned = nudge(actor, call);
+            let last = planned.plan().pulls[0]
+                .request
+                .last_delivered
+                .clone()
+                .unwrap();
+            assert_eq!(last.cookie.unwrap().as_str(), expected);
+        }
+        // A different epoch, then a root SessionStart, report a new context.
+        let other_epoch = state
+            .plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 4)
+            .unwrap();
+        assert!(
+            !other_epoch.plan().pulls[0]
+                .request
+                .last_delivered
+                .as_ref()
+                .unwrap()
+                .same_context
+        );
+        drop(other_epoch);
+        state.observe(&admission(HookKind::SessionStart, "s1"));
+        let planned = plan();
+        let last = planned.plan().pulls[0]
+            .request
+            .last_delivered
+            .clone()
+            .unwrap();
+        assert!(!last.same_context && last.cookie.is_some());
+        // `null` clears the stored cookie.
+        let pulled = play(planned, Some(3), |plan| {
+            Some(vec![reply(
+                &plan.pulls[0],
+                PullStatus::Ok,
+                &["fresh"],
+                PullCookieUpdate::Clear,
+            )])
+        })
+        .unwrap();
+        flush(&state, pulled, 3);
+        assert!(plan().plan().pulls[0].request.last_delivered.is_none());
+    }
+
+    /// `empty` commits at once only with unchanged authority; failures and
+    /// shadow plans never commit; a stale epoch delivers nothing; a producer
+    /// whose items do not all fit is dropped whole and not committed.
+    #[test]
+    fn exchange_keeps_authority_budget_and_shadow_rules() {
+        let state = PullState::new(config());
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = admission(HookKind::UserPromptSubmit, "s1");
+        let plan = |offer| {
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, offer, 3)
+                .unwrap()
+        };
+        let stored = |state: &PullState| {
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 3)
+                .unwrap()
+                .plan()
+                .pulls
+                .iter()
+                .map(|p| p.request.last_delivered.is_some())
+                .collect::<Vec<_>>()
+        };
+        let pulled = play(
+            plan(PullAsk {
+                offer: PullOffer {
+                    v: 1,
+                    generation: 11,
+                },
+                child_marked: false,
+            }),
+            Some(3),
+            |plan| {
+                Some(vec![
+                    reply(&plan.pulls[0], PullStatus::Ok, &["shadow"], cookie("m1")),
+                    reply(&plan.pulls[1], PullStatus::Empty, &[], cookie("q1")),
+                ])
+            },
+        )
+        .unwrap();
+        assert_eq!(pulled.text(), "");
+        flush(&state, pulled, 3);
+        assert_eq!(stored(&state), [false, false]);
+        let pulled = play(plan(DELIVER), Some(9), |plan| {
+            Some(vec![
+                reply(&plan.pulls[0], PullStatus::Ok, &["late"], cookie("m1")),
+                reply(&plan.pulls[1], PullStatus::Empty, &[], cookie("q1")),
+            ])
+        })
+        .unwrap();
+        assert_eq!(pulled.text(), "");
+        flush(&state, pulled, 9);
+        assert_eq!(stored(&state), [false, false]);
+        let pulled = play(plan(DELIVER), Some(3), |plan| {
+            let mut failed = reply(&plan.pulls[0], PullStatus::Ok, &["x"], cookie("m1"));
+            failed.failure = Some(PullFailure::Timeout);
+            Some(vec![
+                failed,
+                reply(&plan.pulls[1], PullStatus::Empty, &[], cookie("q1")),
+            ])
+        })
+        .unwrap();
+        assert_eq!(pulled.text(), "");
+        assert_eq!(stored(&state), [false, true]);
+        let mut small = config();
+        small.budget = 8;
+        let state = PullState::new(small);
+        let pulled = play(
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 3)
+                .unwrap(),
+            Some(3),
+            |plan| {
+                Some(vec![
+                    reply(
+                        &plan.pulls[0],
+                        PullStatus::Ok,
+                        &["12345", "6789"],
+                        cookie("m1"),
+                    ),
+                    reply(&plan.pulls[1], PullStatus::Ok, &["quota"], cookie("q1")),
+                ])
+            },
+        )
+        .unwrap();
+        assert_eq!(pulled.text(), "quota");
+        flush(&state, pulled, 3);
+        assert_eq!(stored(&state), [false, true]);
+    }
+
+    /// A hook that never completes is abandoned and releases its slot; an
+    /// unknown or repeated producer is malformed; a tool call is planned once;
+    /// concurrent plans of one actor event are refused while one waits; cookie
+    /// writes are compare-and-set.
+    #[test]
+    fn exchange_fails_closed_and_deduplicates() {
+        let state = PullState::new(config());
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = admission(HookKind::UserPromptSubmit, "s1");
+        let plan = || state.plan(Harness::CLAUDE_CODE, &root, &ups, DELIVER, 3);
+        assert!(play(plan().unwrap(), Some(3), |_| None).is_none());
+        assert!(
+            play(plan().unwrap(), Some(3), |plan| {
+                let first = reply(&plan.pulls[0], PullStatus::Empty, &[], cookie("m1"));
+                Some(vec![first.clone(), first])
+            })
+            .is_none()
+        );
+        assert!(
+            play(plan().unwrap(), Some(3), |plan| {
+                let mut foreign = reply(&plan.pulls[0], PullStatus::Empty, &[], cookie("m1"));
+                foreign.producer = "other".into();
+                Some(vec![foreign])
+            })
+            .is_none()
+        );
+        assert_eq!(state.memory().active, 0);
+        let waiting = plan().unwrap();
+        assert!(plan().is_none());
+        drop(waiting);
+        let pre = payload(HookKind::PreToolUse, Some("call-1"));
+        let root_pre = admission(HookKind::PreToolUse, "s1");
+        let once = state
+            .plan(Harness::CLAUDE_CODE, &root_pre, &pre, DELIVER, 3)
+            .unwrap();
+        let parallel = payload(HookKind::PreToolUse, Some("call-2"));
+        let other = state
+            .plan(Harness::CLAUDE_CODE, &root_pre, &parallel, DELIVER, 3)
+            .unwrap();
+        drop((once, other));
+        assert!(
+            state
+                .plan(Harness::CLAUDE_CODE, &root_pre, &pre, DELIVER, 3)
+                .is_none()
+        );
+        let first = plan().unwrap();
+        let first = play(first, Some(3), |plan| {
+            Some(vec![reply(
+                &plan.pulls[0],
+                PullStatus::Ok,
+                &["a"],
+                cookie("m1"),
+            )])
+        })
+        .unwrap();
+        let second = plan().unwrap();
+        let second = play(second, Some(3), |plan| {
+            Some(vec![reply(
+                &plan.pulls[0],
+                PullStatus::Ok,
+                &["b"],
+                cookie("m2"),
+            )])
+        })
+        .unwrap();
+        flush(&state, first, 3);
+        flush(&state, second, 3);
+        let planned = plan().unwrap();
+        let last = planned.plan().pulls[0]
+            .request
+            .last_delivered
+            .clone()
+            .unwrap();
+        assert_eq!(last.cookie.unwrap().as_str(), "m1");
+        assert_eq!(state.memory().active, 1);
+    }
+}

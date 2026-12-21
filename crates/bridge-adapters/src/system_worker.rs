@@ -965,6 +965,10 @@ pub(crate) fn run(
     if !config.producer_ingress.is_empty() {
         return Err("producer ingress is not supported by the system service".into());
     }
+    // Pull is a standalone-daemon opt-in; system-mode support is separate work.
+    if config.pull.is_some() {
+        return Err("pull is not supported by the system service".into());
+    }
     let recipient_note = config.core.recipient_note.clone();
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("worker home unavailable")?);
     if let Some(path) = new_database {

@@ -1991,14 +1991,30 @@ impl Storage {
         timing: &DispatchTiming,
         tool_boundary: bool,
     ) -> Result<Vec<AttemptRecord>, CoreError> {
+        self.drain_hook_frames_reserving(attestation, now_ms, timing, tool_boundary, 0)
+    }
+
+    /// Like [`Storage::drain_hook_frames`], but leaves `reserved_wire_bytes` of
+    /// the bounded hook reply to context assembled outside custody (opt-in pull
+    /// items, measured like a twice-escaped frame). A frame that does not fit
+    /// beside them is not reserved and stays queued.
+    pub fn drain_hook_frames_reserving(
+        &mut self,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+        reserved_wire_bytes: usize,
+    ) -> Result<Vec<AttemptRecord>, CoreError> {
         let note = self.recipient_note.clone();
         let note_bytes = note.as_ref().map_or(0, RecipientNote::framed_bytes);
-        let mut records = self.drain_hook_frames_with_note_budget(
+        let mut records = self.drain_hook_frames_within(
             attestation,
             now_ms,
             timing,
             tool_boundary,
             note_bytes,
+            HOOK_CONTEXT_WIRE_BYTES.saturating_sub(reserved_wire_bytes),
         )?;
         for record in &mut records {
             record.recipient_note = note.clone();
@@ -2014,6 +2030,27 @@ impl Storage {
         timing: &DispatchTiming,
         tool_boundary: bool,
         note_bytes: usize,
+    ) -> Result<Vec<AttemptRecord>, CoreError> {
+        self.drain_hook_frames_within(
+            attestation,
+            now_ms,
+            timing,
+            tool_boundary,
+            note_bytes,
+            HOOK_CONTEXT_WIRE_BYTES,
+        )
+    }
+
+    /// Drains hook frames while their twice-escaped size (with the note
+    /// budget) stays within `hook_budget` and the coordinator record bound.
+    fn drain_hook_frames_within(
+        &mut self,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+        note_bytes: usize,
+        hook_budget: usize,
     ) -> Result<Vec<AttemptRecord>, CoreError> {
         timing.validate()?;
         let mut tx = self.begin()?;
@@ -2052,7 +2089,7 @@ impl Storage {
                 0
             };
             let hook_frame_bytes = encoded * 2 + note_wire_bytes;
-            if hook_bytes + hook_frame_bytes > HOOK_CONTEXT_WIRE_BYTES
+            if hook_bytes + hook_frame_bytes > hook_budget
                 || ipc_bytes + record_bytes > HOOK_RECORD_WIRE_BYTES
             {
                 break;
