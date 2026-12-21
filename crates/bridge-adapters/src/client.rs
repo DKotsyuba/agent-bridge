@@ -114,9 +114,12 @@ impl ChannelClient {
     /// after a burst. Every other failure (a reset, EOF or timeout after the
     /// request was written is uncertain) is returned at once and never retried.
     fn exchange(&self, request: &ChannelRequest) -> std::io::Result<Exchanged<ChannelResponse>> {
-        let (reply, stream, reader) = self.exchange_with(request, |line| {
-            serde_json::from_str(line).map(HookReply::Channel)
-        })?;
+        let mut request = request;
+        let (reply, stream, reader) = self.exchange_with(
+            &mut request,
+            |_, _| {},
+            |line| serde_json::from_str(line).map(HookReply::Channel),
+        )?;
         match reply {
             HookReply::Channel(response) => Ok((response, stream, reader)),
             HookReply::Plan(_) => Err(std::io::Error::other("unexpected pull plan")),
@@ -125,17 +128,22 @@ impl ChannelClient {
 
     /// [`Self::exchange`] for any request line, with the first response line
     /// decoded by `decode`; the busy refusal is recognized and repeated the
-    /// same way.
-    fn exchange_with(
+    /// same way. Before each repeat, `retried` updates `request` with the
+    /// milliseconds since the first attempt started, read from the monotonic
+    /// clock just before the new connection (saturating), so a daemon timing
+    /// that connection from its own accept never counts an interval twice. The
+    /// first attempt is sent exactly as given.
+    fn exchange_with<R: Serialize>(
         &self,
-        request: &impl Serialize,
+        request: &mut R,
+        retried: fn(&mut R, u64),
         decode: fn(&str) -> serde_json::Result<HookReply>,
     ) -> std::io::Result<Exchanged<HookReply>> {
         let started = Instant::now();
         // Spread concurrent clients (one process each) so they do not return together.
         let mut backoff = Duration::from_millis(40 + u64::from(std::process::id() % 40));
         loop {
-            let exchange = self.exchange_once(request, decode)?;
+            let exchange = self.exchange_once(&*request, decode)?;
             let busy = matches!(&exchange.0,
                 HookReply::Channel(ChannelResponse::Refused { class, detail })
                 if is_busy(class, detail));
@@ -144,6 +152,8 @@ impl ChannelClient {
             }
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_millis(400));
+            let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            retried(request, spent);
         }
     }
 
@@ -170,21 +180,30 @@ impl ChannelClient {
     /// A refused plan runs nothing and sends nothing: the connection is closed,
     /// so the daemon abandons the plan. After a plan only `ok`, `inject` and a
     /// refusal are accepted; a hook token belongs to unplanned events only.
+    ///
+    /// A retry after a typed busy refusal reports the time already spent
+    /// (`spent_ms`), so the daemon plans only what is left of the host's hook
+    /// timeout; a daemon without that field serves the retry without pull.
     fn offer_pull(
         &self,
         harness: Harness,
         payload: serde_json::Value,
         generation: u64,
     ) -> std::io::Result<Exchanged<ChannelResponse>> {
-        let request = PullHookRequest {
+        let mut request = PullHookRequest {
             harness,
             payload,
             pull: PullOffer {
                 v: PULL_OFFER_V1,
                 generation,
+                spent_ms: None,
             },
         };
-        let (reply, mut stream, mut reader) = self.exchange_with(&request, decode_hook_reply)?;
+        let (reply, mut stream, mut reader) = self.exchange_with(
+            &mut request,
+            |request, spent| request.pull.spent_ms = Some(spent),
+            decode_hook_reply,
+        )?;
         let plan = match reply {
             HookReply::Channel(response) => return Ok((response, stream, reader)),
             HookReply::Plan(plan) => plan,
@@ -630,6 +649,64 @@ mod tests {
             assert_eq!(lines.len(), 1);
             let hook: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
             assert_eq!(hook.get("pull").is_some(), offered);
+        }
+    }
+
+    /// A stand-in daemon that answers its first connection with the typed busy
+    /// refusal after `delay`, and its second with `ok`; returns the request
+    /// line of each.
+    fn busy_then_ok(dir: &Path, delay: Duration) -> JoinHandle<Vec<String>> {
+        let listener = UnixListener::bind(dir.join("s")).unwrap();
+        let busy = serde_json::to_string(&ChannelResponse::Refused {
+            class: crate::server::BUSY_CLASS.into(),
+            detail: crate::server::BUSY_CODE.into(),
+        })
+        .unwrap();
+        std::thread::spawn(move || {
+            [(delay, busy), (Duration::ZERO, r#"{"result":"ok"}"#.into())]
+                .into_iter()
+                .map(|(delay, reply)| {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(stream).read_line(&mut line).unwrap();
+                    std::thread::sleep(delay);
+                    writer.write_all(format!("{reply}\n").as_bytes()).unwrap();
+                    line.trim_end().to_owned()
+                })
+                .collect()
+        })
+    }
+
+    /// A typed busy refusal is retried on a fresh connection: a plain hook
+    /// repeats its request byte for byte, and an offered pull repeats its
+    /// first offer (which has no `spent_ms`) plus the milliseconds already
+    /// spent, at least the time the refusal took.
+    #[test]
+    fn only_a_retried_offer_reports_the_time_spent() {
+        for offered in [false, true] {
+            let dir = scratch();
+            let served = busy_then_ok(&dir, Duration::from_millis(200));
+            let mut out = Vec::new();
+            let run = if offered {
+                client(&dir).run_hook_with_pull(Harness::CODEX, &payload(), &mut out, 7)
+            } else {
+                client(&dir).run_hook(Harness::CODEX, &payload(), &mut out)
+            };
+            let lines = served.join().unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(run, HookRun::Admitted);
+            if !offered {
+                assert_eq!(lines[0], lines[1]);
+                continue;
+            }
+            let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+            let mut retry: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+            assert_eq!(first["pull"], serde_json::json!({"v": 1, "gen": 7}));
+            let spent = retry["pull"]["spent_ms"].as_u64().unwrap();
+            assert!(spent >= 200, "{spent}");
+            retry["pull"].as_object_mut().unwrap().remove("spent_ms");
+            assert_eq!(retry, first);
         }
     }
 

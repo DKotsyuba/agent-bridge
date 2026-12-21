@@ -19,7 +19,9 @@
 //!    after `inject` the hook prints, flushes and answers `flushed` as for push.
 //!
 //! The host's hook timeout runs from before the daemon accepts the connection,
-//! so a plan gets only what admission left of its event's ceiling. A completion
+//! so a plan gets only what admission left of its event's ceiling. A hook that
+//! retries after a typed busy refusal reports the time its refused attempts
+//! took (`spent_ms`, retries only), and that is not planned again. A completion
 //! that is late (even within the grace period the daemon still reads it), or
 //! whose hook has already left, gets `ok`: no item is delivered, no cookie is
 //! written and no push frame is reserved, so queued push waits for a later hook
@@ -159,6 +161,13 @@ pub(crate) struct PullOffer {
     /// Hook-set generation rendered into the native hook command; wire key `gen`.
     #[serde(rename = "gen")]
     pub generation: u64,
+    /// On a retry after a typed busy refusal only: milliseconds of the hook's
+    /// own monotonic clock from the start of its first attempt to just before
+    /// this connection. Absent on a first offer, whose wire shape is unchanged;
+    /// a daemon without this field refuses the offer and serves the hook
+    /// without pull.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_ms: Option<u64>,
 }
 
 /// First request line of a hook offering pull. It serializes with `"op":"hook"`,
@@ -367,7 +376,8 @@ pub(crate) struct PullAsk {
     /// whatever fields any producer projects.
     child_marked: bool,
     /// When the daemon accepted the hook's connection: the plan's budget counts
-    /// from here, so time spent before planning is never planned again.
+    /// from here, after the offer's `spent_ms`, so time spent before planning,
+    /// on this connection or on refused earlier ones, is never planned again.
     accepted: Instant,
 }
 
@@ -1033,7 +1043,8 @@ impl PullState {
     /// or returns `None` to serve the hook as without pull: the offer's
     /// generation is not configured, the harness, event, role or tool has no
     /// producer, a tool event lacks its call id, less than the shortest plan
-    /// is left of the event's ceiling since accept, the plan capacity is
+    /// is left of the event's ceiling since accept and after the offer's
+    /// reported `spent_ms` (which only ever shrinks a plan), the plan capacity is
     /// exhausted, the same actor event already waits, or the tool call was
     /// planned before. A root admission whose payload marks a child context
     /// gets no plan, so a child session never reaches a root-only producer.
@@ -1100,11 +1111,14 @@ impl PullState {
         } else {
             String::new()
         };
-        // The host timeout already ran during admission: the runs get only what
-        // is left of the ceiling, and a nearly spent hook is served without
-        // pull (before its slot or tool call is taken).
-        let elapsed = u32::try_from(ask.accepted.elapsed().as_millis()).unwrap_or(u32::MAX);
-        let budget = ceiling.saturating_sub(elapsed);
+        // The host timeout already ran during admission and, on a busy retry,
+        // on the refused connections before it (reported once, up to this
+        // connection, so no interval counts twice): the runs get only what is
+        // left of the ceiling, and a nearly spent hook is served without pull
+        // (before its slot or tool call is taken).
+        let spent = Duration::from_millis(ask.offer.spent_ms.unwrap_or(0));
+        let elapsed = ask.accepted.elapsed().saturating_add(spent);
+        let budget = ceiling.saturating_sub(u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX));
         if budget < MIN_PLAN_MS {
             log_event("warn", "pull_skipped", &[("code", "budget_elapsed")]);
             return None;
@@ -1171,7 +1185,8 @@ impl PullState {
             event,
             generation,
             epoch,
-            budget_end: ask.accepted + Duration::from_millis(u64::from(ceiling)),
+            budget_end: ask.accepted
+                + Duration::from_millis(u64::from(ceiling)).saturating_sub(spent),
         })
     }
 
@@ -1561,14 +1576,16 @@ mod tests {
     //! and the hook time budget with the push frames it protects.
 
     use super::super::{
-        Custody, DeliveryRef, DeliverySink, HookSelection, LateCustody, Limits, LocalDelivery,
-        reply_hook, sha256_hex,
+        BUSY_CLASS, BUSY_CODE, Custody, DeliveryRef, DeliverySink, HookSelection, LateCustody,
+        Limits, LocalDelivery, reply_hook, sha256_hex, write_response,
     };
     use super::*;
+    use crate::client::{ChannelClient, HookRun};
     use crate::registry::{Registry, RegistryConfig};
     use bridge_core::dispatch::{Attestation, Capabilities, DispatchTiming, Lifecycle, Outcome};
     use bridge_core::recovery::{DeliveryState, EvidenceTier};
     use bridge_protocol::pull::{PullDiag, PullItem};
+    use std::os::unix::net::UnixListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -1677,6 +1694,7 @@ mod tests {
     const OFFER: PullOffer = PullOffer {
         v: 1,
         generation: 12,
+        spent_ms: None,
     };
 
     /// A deliver ask from a payload without child markers, accepted now.
@@ -1824,10 +1842,26 @@ mod tests {
         assert_eq!(ask_of(&nulls, at), Some(unmarked_ask));
         let plain = serde_json::json!({"op": "hook", "harness": "codex", "payload": {}});
         assert_eq!(offer_of(&plain), None);
+        // A first offer keeps its shape; only a busy retry reports `spent_ms`,
+        // any `u64` of it.
+        assert_eq!(
+            serde_json::to_value(OFFER).unwrap(),
+            serde_json::json!({"v": 1, "gen": 12})
+        );
+        let retry = serde_json::json!({"pull": {"v": 1, "gen": 12, "spent_ms": u64::MAX}});
+        let retried = PullOffer {
+            spent_ms: Some(u64::MAX),
+            ..OFFER
+        };
+        assert_eq!(offer_of(&retry), Some(retried));
         for invalid in [
             serde_json::json!({"pull": {"v": 2, "gen": 12}}),
             serde_json::json!({"pull": {"v": 1}}),
             serde_json::json!({"pull": {"v": 1, "gen": 12, "extra": true}}),
+            serde_json::json!({"pull": {"v": 1, "gen": 12, "spent_ms": -1}}),
+            serde_json::json!({"pull": {"v": 1, "gen": 12, "spent_ms": 1.5}}),
+            serde_json::json!({"pull": {"v": 1, "gen": 12, "spent_ms": "2000"}}),
+            serde_json::json!({"pull": {"v": 1, "gen": 12, "spent_ms": 18_446_744_073_709_551_616_f64}}),
         ] {
             assert_eq!(offer_of(&invalid), None);
         }
@@ -2032,8 +2066,8 @@ argv.claude-code = ["{exe}", "memory"]
         drop(planned);
         let shadow = PullAsk {
             offer: PullOffer {
-                v: 1,
                 generation: 11,
+                ..OFFER
             },
             ..deliver()
         };
@@ -2050,8 +2084,8 @@ argv.claude-code = ["{exe}", "memory"]
         drop(planned);
         let unknown = PullAsk {
             offer: PullOffer {
-                v: 1,
                 generation: 13,
+                ..OFFER
             },
             ..deliver()
         };
@@ -2290,8 +2324,8 @@ argv.claude-code = ["{exe}", "memory"]
         let pulled = play(
             plan(PullAsk {
                 offer: PullOffer {
-                    v: 1,
                     generation: 11,
+                    ..OFFER
                 },
                 ..deliver()
             }),
@@ -2475,6 +2509,203 @@ argv.claude-code = ["{exe}", "memory"]
             .plan(Harness::CLAUDE_CODE, &root_pre, &pre, deliver(), 3)
             .unwrap();
         assert_eq!(fresh.plan().deadline_ms, 2500);
+    }
+
+    /// A busy retry's offer reports the hook time its refused attempts took:
+    /// planning counts it once, on top of the time since this accept, for the
+    /// plan's deadline and its budget end alike. The report only ever shrinks a
+    /// plan and saturates; a hook it leaves nearly spent is served without
+    /// pull and takes no slot, so its queued push goes out at once. Without the
+    /// report (a first offer) planning is unchanged.
+    #[test]
+    fn a_busy_retry_plans_only_what_the_host_has_left() {
+        let state = PullState::new(config());
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = admission(HookKind::UserPromptSubmit, "s1");
+        let ask = |spent_ms: Option<u64>, since_ms: u64| PullAsk {
+            offer: PullOffer { spent_ms, ..OFFER },
+            accepted: Instant::now()
+                .checked_sub(Duration::from_millis(since_ms))
+                .unwrap(),
+            ..deliver()
+        };
+        let plan = |ask: PullAsk| state.plan(Harness::CLAUDE_CODE, &root, &ups, ask, 3);
+        let left = |planned: &Planned<'_>| planned.plan().deadline_ms;
+        // Legacy control: the producers' 2500 ms within the 6500 ms ceiling.
+        let first = ask(None, 0);
+        let accepted = first.accepted;
+        let planned = plan(first).unwrap();
+        assert_eq!(left(&planned), 2500);
+        assert_eq!(planned.budget_end, accepted + Duration::from_millis(6500));
+        drop(planned);
+        // 5000 ms spent before this connection leave 1500 ms from its accept.
+        let retry = ask(Some(5000), 0);
+        let accepted = retry.accepted;
+        let planned = plan(retry).unwrap();
+        assert!(
+            (1400..=1500).contains(&left(&planned)),
+            "{}",
+            left(&planned)
+        );
+        assert_eq!(planned.budget_end, accepted + Duration::from_millis(1500));
+        drop(planned);
+        // Both parts count, each once: 2500 ms before and 2500 ms since accept.
+        let planned = plan(ask(Some(2500), 2500)).unwrap();
+        assert!(
+            (1400..=1500).contains(&left(&planned)),
+            "{}",
+            left(&planned)
+        );
+        drop(planned);
+        // Nearly or wholly spent, up to the largest report: no plan, no slot.
+        for spent in [6450, 6500, u64::from(u32::MAX) + 1, u64::MAX] {
+            assert!(plan(ask(Some(spent), 0)).is_none(), "{spent}");
+        }
+        assert_eq!(state.memory().active, 0);
+    }
+
+    /// [`config`] with one Claude Code root `UserPromptSubmit` producer,
+    /// `slow`, that sleeps far past any deadline, under a 1500 ms ceiling (a
+    /// 3000 ms host timeout).
+    fn slow_config() -> PullConfig {
+        let sleep = std::fs::canonicalize("/bin/sleep")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let claude = Harness::CLAUDE_CODE.as_str().to_owned();
+        PullConfig {
+            events: [(claude.clone(), vec![(HookKind::UserPromptSubmit, 1500)])].into(),
+            producers: vec![Producer {
+                name: "slow".into(),
+                order: 10,
+                events: vec![HookKind::UserPromptSubmit],
+                root: true,
+                child: false,
+                tools: BTreeMap::new(),
+                fields: vec!["session_id".into()],
+                deadline_ms: 1500,
+                max_bytes: 1024,
+                argv: [(claude, vec![sleep, "30".into()])].into(),
+                search: false,
+            }],
+            ..config()
+        }
+    }
+
+    /// The real hook client against a stand-in accept loop: its first
+    /// connection waits 600 ms for a slot and is refused busy; the retry
+    /// reports what that took, never more than passed before it connected,
+    /// and gets a plan for only what is left of the 1500 ms ceiling. The
+    /// producer sleeps through its shortened deadline, the queued push still
+    /// arrives in the same reply and is confirmed, and the whole hook, busy
+    /// wait included, ends within its safe reply time. The first offer keeps
+    /// the legacy wire shape; the same retry planned without the report (the
+    /// legacy accounting) would run the producer's full 1500 ms past that time.
+    #[test]
+    fn a_delayed_busy_retry_keeps_pull_and_push_within_the_host_time() {
+        use std::os::unix::fs::PermissionsExt;
+        const BUSY_MS: u64 = 600;
+        const CEILING_MS: u64 = 1500;
+        let (sink, mut channel) = queued_channel();
+        channel.pull = Some(Arc::new(PullState::new(slow_config())));
+        let state = channel.pull.as_deref().unwrap();
+        let root = draining();
+        let dir = std::env::temp_dir().join(format!(
+            "pb{}",
+            hex(&crate::os::random_bytes().unwrap()[..4])
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = UnixListener::bind(dir.join("s")).unwrap();
+        let input = serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s1",
+            "prompt": "private prompt",
+        })
+        .to_string();
+        let started = Instant::now();
+        let (run, out, (offered, retried, accepted, planned)) = std::thread::scope(|scope| {
+            let daemon = scope.spawn(|| {
+                // The first connection waits for a slot that never frees and
+                // is refused busy, as the accept loop does after its grace.
+                let (mut first, _) = listener.accept().unwrap();
+                let mut first_in = BufReader::new(first.try_clone().unwrap());
+                let offered = read_line(&mut first_in, Duration::from_secs(5)).unwrap();
+                std::thread::sleep(Duration::from_millis(BUSY_MS));
+                let busy = ChannelResponse::Refused {
+                    class: BUSY_CLASS.into(),
+                    detail: BUSY_CODE.into(),
+                };
+                write_response(&mut first, &busy).unwrap();
+                drop((first, first_in));
+                // The retry, served as `serve_hook` serves an admitted hook.
+                let (second, _) = listener.accept().unwrap();
+                let accepted = Instant::now();
+                let mut writer = second.try_clone().unwrap();
+                let mut reader = BufReader::new(second);
+                let line = read_line(&mut reader, Duration::from_secs(5)).unwrap();
+                let retried: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let hook = serde_json::from_value(retried["payload"].clone()).unwrap();
+                let ask = ask_of(&retried, accepted).unwrap();
+                let planned = state.plan(Harness::CLAUDE_CODE, &root, &hook, ask, 3);
+                let planned = planned.unwrap();
+                let shape = (planned.plan().deadline_ms, planned.budget_end);
+                let pulled = planned.exchange(&mut reader, &mut writer, || Some(3));
+                let step = pulled.map_or(Step::Abandoned, Step::Pulled);
+                let peer = crate::os::PeerIdentity {
+                    pid: std::process::id(),
+                    uid: 0,
+                };
+                let claude = Harness::CLAUDE_CODE;
+                reply_hook(
+                    &channel,
+                    peer,
+                    claude,
+                    &root,
+                    step,
+                    &mut reader,
+                    &mut writer,
+                );
+                (offered, retried, accepted, shape)
+            });
+            let client = ChannelClient::new(dir.join("s"), Duration::from_secs(5));
+            let mut out = Vec::new();
+            let run =
+                client.run_hook_with_pull(Harness::CLAUDE_CODE, input.as_bytes(), &mut out, 12);
+            (run, out, daemon.join().unwrap())
+        });
+        let took = started.elapsed();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(run, HookRun::Injected);
+        assert!(String::from_utf8(out).unwrap().contains("queued push"));
+        let submitted = (DeliveryState::HookSubmitted, "hook_submitted".to_owned());
+        assert_eq!(sink.queued_state(), submitted);
+        let first: serde_json::Value = serde_json::from_str(&offered).unwrap();
+        assert_eq!(first["pull"], serde_json::json!({"v": 1, "gen": 12}));
+        let spent = retried["pull"]["spent_ms"].as_u64().unwrap();
+        assert!(spent >= BUSY_MS, "{spent}");
+        assert!(
+            Duration::from_millis(spent) <= accepted - started,
+            "{spent}"
+        );
+        let (deadline_ms, budget_end) = planned;
+        assert!(
+            u64::from(deadline_ms) + spent <= CEILING_MS,
+            "{deadline_ms}"
+        );
+        let left = Duration::from_millis(CEILING_MS - spent);
+        assert_eq!(budget_end, accepted + left);
+        let safe = Duration::from_millis(CEILING_MS + REPORT_MARGIN_MS + 250);
+        assert!(took <= safe, "{took:?}");
+        // Legacy accounting: the same retry without its report.
+        let mut legacy = retried.clone();
+        legacy["pull"].as_object_mut().unwrap().remove("spent_ms");
+        let hook = serde_json::from_value(legacy["payload"].clone()).unwrap();
+        let ask = ask_of(&legacy, Instant::now()).unwrap();
+        let unreported = state.plan(Harness::CLAUDE_CODE, &root, &hook, ask, 3);
+        let full = u64::from(unreported.unwrap().plan().deadline_ms);
+        assert_eq!(full, CEILING_MS);
+        assert!(spent + full > CEILING_MS + REPORT_MARGIN_MS);
     }
 
     /// A delivery sink that counts drains, each of which would reserve queued
