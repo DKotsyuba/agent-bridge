@@ -92,8 +92,9 @@ const MAX_BUDGET_BYTES: u32 = 24 * 1024;
 /// accept, the report margin, assembly, printing and confirmation.
 const HOST_MARGIN_MS: u32 = 1500;
 
-/// Shortest plan deadline worth starting.
-const MIN_PLAN_MS: u32 = 100;
+/// Shortest plan deadline worth starting; a hook with less of its plan's time
+/// left starts no producer.
+pub(crate) const MIN_PLAN_MS: u32 = 100;
 
 /// Longest native host hook timeout the configuration accepts.
 const MAX_HOST_TIMEOUT_MS: u32 = 600_000;
@@ -2615,30 +2616,80 @@ argv.claude-code = ["{exe}", "memory"]
         }
     }
 
-    /// The real hook client against a stand-in accept loop: its first
-    /// connection waits 600 ms for a slot and is refused busy; the retry
-    /// reports what that took, never more than passed before it connected,
-    /// and gets a plan for only what is left of the 1500 ms ceiling. The
-    /// producer sleeps through its shortened deadline, the queued push still
-    /// arrives in the same reply and is confirmed, and the whole hook, busy
-    /// wait included, ends within its safe reply time. The first offer keeps
-    /// the legacy wire shape; the same retry planned without the report (the
-    /// legacy accounting) would run the producer's full 1500 ms past that time.
-    #[test]
-    fn a_delayed_busy_retry_keeps_pull_and_push_within_the_host_time() {
+    /// A fresh private (0700) directory under `TMPDIR`, for a stand-in socket
+    /// and what its producer records.
+    fn private_dir() -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        const BUSY_MS: u64 = 600;
-        const CEILING_MS: u64 = 1500;
-        let (sink, mut channel) = queued_channel();
-        channel.pull = Some(Arc::new(PullState::new(slow_config())));
-        let state = channel.pull.as_deref().unwrap();
-        let root = draining();
         let dir = std::env::temp_dir().join(format!(
             "pb{}",
             hex(&crate::os::random_bytes().unwrap()[..4])
         ));
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// [`slow_config`] whose producer first saves the request line it
+    /// receives in the file `request`, then sleeps far past any deadline: the
+    /// file shows whether it started and which deadline it was told.
+    fn recording_config(request: &Path) -> PullConfig {
+        let shell = std::fs::canonicalize("/bin/sh").unwrap();
+        let argv = vec![
+            shell.to_string_lossy().into_owned(),
+            "-c".into(),
+            "cat > \"$0\"; exec /bin/sleep 30".into(),
+            request.to_string_lossy().into_owned(),
+        ];
+        let mut config = slow_config();
+        config.producers[0].argv = [(Harness::CLAUDE_CODE.as_str().to_owned(), argv)].into();
+        config
+    }
+
+    /// The `deadline_ms` of the request line a recording producer saved.
+    fn told_deadline(request: &Path) -> u64 {
+        let line = std::fs::read_to_string(request).unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        request["deadline_ms"].as_u64().unwrap()
+    }
+
+    /// How a stand-in accept loop treats a hook's first connection.
+    #[derive(Clone, Copy)]
+    enum First {
+        /// Left in the listen queue until this many milliseconds after the
+        /// run started, as when the accepted queue is full, then served.
+        AcceptedLate(u64),
+        /// Accepted at once and refused busy after waiting this many
+        /// milliseconds for a slot that never frees; the retry is served.
+        RefusedBusy(u64),
+    }
+
+    /// What one stand-in hook run observed.
+    struct StandIn {
+        /// The hook client's result.
+        run: HookRun,
+        /// What the hook printed.
+        out: String,
+        /// The first request the stand-in read.
+        offered: serde_json::Value,
+        /// The request it served.
+        served: serde_json::Value,
+        /// When it accepted the served connection.
+        accepted: Instant,
+        /// The served plan's deadline and budget end.
+        planned: (u32, Instant),
+        /// When the run started.
+        started: Instant,
+        /// How long the whole hook took.
+        took: Duration,
+    }
+
+    /// Runs the real hook client for a root `UserPromptSubmit` against a
+    /// stand-in accept loop on `dir`'s socket: `first` decides how its first
+    /// connection fares, and the served one is planned from its own accept,
+    /// exchanged and answered as `serve_hook` serves an admitted hook.
+    fn stand_in(channel: &ChannelState, dir: &Path, first: First) -> StandIn {
+        let state = channel.pull.as_deref().unwrap();
+        let root = draining();
         let listener = UnixListener::bind(dir.join("s")).unwrap();
         let input = serde_json::json!({
             "hook_event_name": "UserPromptSubmit",
@@ -2647,29 +2698,35 @@ argv.claude-code = ["{exe}", "memory"]
         })
         .to_string();
         let started = Instant::now();
-        let (run, out, (offered, retried, accepted, planned)) = std::thread::scope(|scope| {
+        let (run, out, (offered, served, accepted, planned)) = std::thread::scope(|scope| {
             let daemon = scope.spawn(|| {
-                // The first connection waits for a slot that never frees and
-                // is refused busy, as the accept loop does after its grace.
-                let (mut first, _) = listener.accept().unwrap();
-                let mut first_in = BufReader::new(first.try_clone().unwrap());
-                let offered = read_line(&mut first_in, Duration::from_secs(5)).unwrap();
-                std::thread::sleep(Duration::from_millis(BUSY_MS));
-                let busy = ChannelResponse::Refused {
-                    class: BUSY_CLASS.into(),
-                    detail: BUSY_CODE.into(),
+                let (connection, offered) = match first {
+                    First::AcceptedLate(ms) => {
+                        let due = started + Duration::from_millis(ms);
+                        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                        (listener.accept().unwrap().0, None)
+                    }
+                    First::RefusedBusy(ms) => {
+                        let (mut refused, _) = listener.accept().unwrap();
+                        let mut refused_in = BufReader::new(refused.try_clone().unwrap());
+                        let offered = read_line(&mut refused_in, Duration::from_secs(5)).unwrap();
+                        std::thread::sleep(Duration::from_millis(ms));
+                        let busy = ChannelResponse::Refused {
+                            class: BUSY_CLASS.into(),
+                            detail: BUSY_CODE.into(),
+                        };
+                        write_response(&mut refused, &busy).unwrap();
+                        drop((refused, refused_in));
+                        (listener.accept().unwrap().0, Some(offered))
+                    }
                 };
-                write_response(&mut first, &busy).unwrap();
-                drop((first, first_in));
-                // The retry, served as `serve_hook` serves an admitted hook.
-                let (second, _) = listener.accept().unwrap();
                 let accepted = Instant::now();
-                let mut writer = second.try_clone().unwrap();
-                let mut reader = BufReader::new(second);
+                let mut writer = connection.try_clone().unwrap();
+                let mut reader = BufReader::new(connection);
                 let line = read_line(&mut reader, Duration::from_secs(5)).unwrap();
-                let retried: serde_json::Value = serde_json::from_str(&line).unwrap();
-                let hook = serde_json::from_value(retried["payload"].clone()).unwrap();
-                let ask = ask_of(&retried, accepted).unwrap();
+                let served: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let hook = serde_json::from_value(served["payload"].clone()).unwrap();
+                let ask = ask_of(&served, accepted).unwrap();
                 let planned = state.plan(Harness::CLAUDE_CODE, &root, &hook, ask, 3);
                 let planned = planned.unwrap();
                 let shape = (planned.plan().deadline_ms, planned.budget_end);
@@ -2680,16 +2737,9 @@ argv.claude-code = ["{exe}", "memory"]
                     uid: 0,
                 };
                 let claude = Harness::CLAUDE_CODE;
-                reply_hook(
-                    &channel,
-                    peer,
-                    claude,
-                    &root,
-                    step,
-                    &mut reader,
-                    &mut writer,
-                );
-                (offered, retried, accepted, shape)
+                reply_hook(channel, peer, claude, &root, step, &mut reader, &mut writer);
+                let offered = serde_json::from_str(offered.as_deref().unwrap_or(&line)).unwrap();
+                (offered, served, accepted, shape)
             });
             let client = ChannelClient::new(dir.join("s"), Duration::from_secs(5));
             let mut out = Vec::new();
@@ -2697,38 +2747,141 @@ argv.claude-code = ["{exe}", "memory"]
                 client.run_hook_with_pull(Harness::CLAUDE_CODE, input.as_bytes(), &mut out, 12);
             (run, out, daemon.join().unwrap())
         });
-        let took = started.elapsed();
+        StandIn {
+            run,
+            out: String::from_utf8(out).unwrap(),
+            offered,
+            served,
+            accepted,
+            planned,
+            started,
+            took: started.elapsed(),
+        }
+    }
+
+    /// The real hook client against a stand-in accept loop: its first
+    /// connection waits 600 ms for a slot and is refused busy; the retry
+    /// reports what that took, never more than passed before it connected,
+    /// and gets a plan for only what is left of the 1500 ms ceiling. Only the
+    /// time after the report is charged again, so the producer is told nearly
+    /// all of that plan and runs to its end; the queued push still arrives in
+    /// the same reply and is confirmed, and the whole hook, busy wait
+    /// included, ends within its safe reply time. The first offer keeps the
+    /// legacy wire shape; the same retry planned without the report (the
+    /// legacy accounting) would run the producer's full 1500 ms past that time.
+    #[test]
+    fn a_delayed_busy_retry_keeps_pull_and_push_within_the_host_time() {
+        const BUSY_MS: u64 = 600;
+        const CEILING_MS: u64 = 1500;
+        let dir = private_dir();
+        let (sink, mut channel) = queued_channel();
+        let config = recording_config(&dir.join("request"));
+        channel.pull = Some(Arc::new(PullState::new(config)));
+        let seen = stand_in(&channel, &dir, First::RefusedBusy(BUSY_MS));
+        let told = told_deadline(&dir.join("request"));
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(run, HookRun::Injected);
-        assert!(String::from_utf8(out).unwrap().contains("queued push"));
+        assert_eq!(seen.run, HookRun::Injected);
+        assert!(seen.out.contains("queued push"));
         let submitted = (DeliveryState::HookSubmitted, "hook_submitted".to_owned());
         assert_eq!(sink.queued_state(), submitted);
-        let first: serde_json::Value = serde_json::from_str(&offered).unwrap();
-        assert_eq!(first["pull"], serde_json::json!({"v": 1, "gen": 12}));
-        let spent = retried["pull"]["spent_ms"].as_u64().unwrap();
+        assert_eq!(seen.offered["pull"], serde_json::json!({"v": 1, "gen": 12}));
+        let spent = seen.served["pull"]["spent_ms"].as_u64().unwrap();
         assert!(spent >= BUSY_MS, "{spent}");
-        assert!(
-            Duration::from_millis(spent) <= accepted - started,
-            "{spent}"
-        );
-        let (deadline_ms, budget_end) = planned;
-        assert!(
-            u64::from(deadline_ms) + spent <= CEILING_MS,
-            "{deadline_ms}"
-        );
+        let before_accept = seen.accepted - seen.started;
+        assert!(Duration::from_millis(spent) <= before_accept, "{spent}");
+        let (deadline_ms, budget_end) = seen.planned;
+        let deadline = u64::from(deadline_ms);
+        assert!(deadline + spent <= CEILING_MS, "{deadline_ms}");
         let left = Duration::from_millis(CEILING_MS - spent);
-        assert_eq!(budget_end, accepted + left);
+        assert_eq!(budget_end, seen.accepted + left);
+        // The reported time is not charged a second time.
+        assert!(told <= deadline && told + 100 >= deadline, "{told}");
+        let ran = Duration::from_millis(spent + deadline);
+        assert!(seen.took >= ran, "{:?}", seen.took);
         let safe = Duration::from_millis(CEILING_MS + REPORT_MARGIN_MS + 250);
-        assert!(took <= safe, "{took:?}");
+        assert!(seen.took <= safe, "{:?}", seen.took);
         // Legacy accounting: the same retry without its report.
-        let mut legacy = retried.clone();
+        let state = channel.pull.as_deref().unwrap();
+        let mut legacy = seen.served.clone();
         legacy["pull"].as_object_mut().unwrap().remove("spent_ms");
         let hook = serde_json::from_value(legacy["payload"].clone()).unwrap();
         let ask = ask_of(&legacy, Instant::now()).unwrap();
-        let unreported = state.plan(Harness::CLAUDE_CODE, &root, &hook, ask, 3);
+        let unreported = state.plan(Harness::CLAUDE_CODE, &draining(), &hook, ask, 3);
         let full = u64::from(unreported.unwrap().plan().deadline_ms);
         assert_eq!(full, CEILING_MS);
         assert!(spent + full > CEILING_MS + REPORT_MARGIN_MS);
+    }
+
+    /// The real hook client against a stand-in accept loop that leaves its
+    /// first connection 600 ms in the listen queue, as when the accepted queue
+    /// is full, and refuses nothing. The daemon plans the full 1500 ms ceiling
+    /// from its own accept, unaware of the wait, and the first offer keeps its
+    /// legacy wire shape. The hook counts that plan from its own start, so its
+    /// producer is told only what is left and is stopped in time, the queued
+    /// push arrives in the same reply and is confirmed, and the hook ends
+    /// within its safe reply time; counting the plan from its receipt would
+    /// end the hook past that time.
+    #[test]
+    fn a_late_first_accept_keeps_pull_and_push_within_the_host_time() {
+        const QUEUED_MS: u64 = 600;
+        const CEILING_MS: u64 = 1500;
+        let dir = private_dir();
+        let (sink, mut channel) = queued_channel();
+        let config = recording_config(&dir.join("request"));
+        channel.pull = Some(Arc::new(PullState::new(config)));
+        let seen = stand_in(&channel, &dir, First::AcceptedLate(QUEUED_MS));
+        let told = told_deadline(&dir.join("request"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(seen.run, HookRun::Injected);
+        assert!(seen.out.contains("queued push"));
+        let submitted = (DeliveryState::HookSubmitted, "hook_submitted".to_owned());
+        assert_eq!(sink.queued_state(), submitted);
+        assert_eq!(seen.offered, seen.served);
+        assert_eq!(seen.served["pull"], serde_json::json!({"v": 1, "gen": 12}));
+        let queued = seen.accepted - seen.started;
+        assert!(queued >= Duration::from_millis(QUEUED_MS), "{queued:?}");
+        let (deadline_ms, budget_end) = seen.planned;
+        let deadline = u64::from(deadline_ms);
+        let ceiling = Duration::from_millis(CEILING_MS);
+        assert_eq!(budget_end, seen.accepted + ceiling);
+        // Told only what was left after the wait, and stopped in time.
+        assert!(told + QUEUED_MS <= deadline + 50, "{told}");
+        assert!(
+            seen.took >= Duration::from_millis(deadline),
+            "{:?}",
+            seen.took
+        );
+        let safe = Duration::from_millis(CEILING_MS + REPORT_MARGIN_MS + 250);
+        assert!(seen.took <= safe, "{:?}", seen.took);
+        // Counting the plan from its receipt would have ended past it.
+        assert!(queued + Duration::from_millis(deadline) > safe);
+    }
+
+    /// A plan that, counted from the hook's start, leaves less than the
+    /// shortest plan once it arrives starts no producer: the hook reports
+    /// every producer timed out at once, so the daemon writes no cookie and
+    /// the queued push still arrives in the same reply and is confirmed.
+    #[test]
+    fn a_plan_below_the_floor_starts_nothing_and_keeps_push() {
+        const QUEUED_MS: u64 = 1480;
+        let dir = private_dir();
+        let (sink, mut channel) = queued_channel();
+        let config = recording_config(&dir.join("request"));
+        channel.pull = Some(Arc::new(PullState::new(config)));
+        let seen = stand_in(&channel, &dir, First::AcceptedLate(QUEUED_MS));
+        let producer_started = dir.join("request").exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (deadline_ms, _) = seen.planned;
+        let floor = Duration::from_millis(u64::from(MIN_PLAN_MS));
+        let deadline = Duration::from_millis(u64::from(deadline_ms));
+        assert!(deadline < seen.accepted - seen.started + floor);
+        assert!(!producer_started, "no producer starts");
+        assert_eq!(seen.run, HookRun::Injected);
+        assert!(seen.out.contains("queued push"));
+        let submitted = (DeliveryState::HookSubmitted, "hook_submitted".to_owned());
+        assert_eq!(sink.queued_state(), submitted);
+        let quick = Duration::from_millis(QUEUED_MS + 300);
+        assert!(seen.took < quick, "{:?}", seen.took);
     }
 
     /// A delivery sink that counts drains, each of which would reserve queued
@@ -3473,6 +3626,108 @@ argv.claude-code = ["{exe}", "memory"]
         assert_eq!(sink.queued_state(), submitted);
         assert_eq!(stored(), [false, true]);
         assert_eq!(state.memory().active, 0);
+    }
+
+    /// A hook reply writer that takes `room` more bytes, then refuses every
+    /// write like a socket whose peer stopped reading.
+    struct Boundary {
+        /// Bytes it still takes.
+        room: usize,
+        /// Bytes taken so far.
+        taken: Vec<u8>,
+    }
+
+    impl Write for Boundary {
+        /// Takes what fits in the room; once it is used up, fails with a
+        /// broken pipe.
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.room == 0 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            let count = bytes.len().min(self.room);
+            self.taken.extend_from_slice(&bytes[..count]);
+            self.room -= count;
+            Ok(count)
+        }
+
+        /// Nothing is buffered.
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Serves one plain hook of the draining root on `channel`: reads from
+    /// `daemon`, whose hook end stays connected and sends nothing, and
+    /// replies through `writer`.
+    fn plain_hook(channel: &ChannelState, daemon: UnixStream, writer: &mut impl Write) {
+        let peer = crate::os::PeerIdentity {
+            pid: std::process::id(),
+            uid: 0,
+        };
+        reply_hook(
+            channel,
+            peer,
+            Harness::CLAUDE_CODE,
+            &draining(),
+            Step::Plain,
+            &mut BufReader::new(daemon),
+            writer,
+        );
+    }
+
+    /// A reply write that fails before the peer took any byte handed nothing:
+    /// the reserved push is recorded known unsent, and the next eligible hook
+    /// delivers it exactly once. A write that fails after some bytes left may
+    /// have handed the reply: its outcome stays unknown and the push is never
+    /// handed again. Covered: a synthetic writer refusing the first write, one
+    /// refusing the write past a byte boundary, and (Linux) a real socket
+    /// whose still-connected peer stopped reading.
+    #[test]
+    fn a_failed_reply_write_defers_its_push_only_when_no_byte_left() {
+        let (sink, channel) = queued_channel();
+        let deferred = (DeliveryState::Unhanded, "known_unsent".to_owned());
+        let submitted = (DeliveryState::HookSubmitted, "hook_submitted".to_owned());
+        // The first write fails: no byte left.
+        let (daemon, _hook) = UnixStream::pair().unwrap();
+        let mut refused = Boundary {
+            room: 0,
+            taken: Vec::new(),
+        };
+        plain_hook(&channel, daemon, &mut refused);
+        assert!(refused.taken.is_empty());
+        assert_eq!(sink.queued_state(), deferred);
+        // Past core's retry delay the next live hook gets it exactly once.
+        sink.ahead_ms.fetch_add(5_000, Ordering::SeqCst);
+        let stdout = live_hook(&channel).unwrap();
+        assert_eq!(stdout.matches("queued push").count(), 1);
+        assert_eq!(sink.queued_state(), submitted);
+        // A write fails after 16 bytes left: possibly handed.
+        sink.publish("second", "second push");
+        let (daemon, _hook) = UnixStream::pair().unwrap();
+        let mut partial = Boundary {
+            room: 16,
+            taken: Vec::new(),
+        };
+        plain_hook(&channel, daemon, &mut partial);
+        assert_eq!(partial.taken.len(), 16);
+        assert_eq!(sink.state_of("second").1, "outcome_unknown");
+        sink.ahead_ms.fetch_add(5_000, Ordering::SeqCst);
+        assert_eq!(live_hook(&channel), None, "an unknown outcome is kept");
+        if cfg!(target_os = "linux") {
+            // The peer stopped reading but is still there: the first byte is
+            // refused with a broken pipe.
+            sink.publish("third", "third push");
+            let (daemon, hook) = UnixStream::pair().unwrap();
+            hook.shutdown(std::net::Shutdown::Read).unwrap();
+            let mut writer = daemon.try_clone().unwrap();
+            plain_hook(&channel, daemon, &mut writer);
+            drop(hook);
+            assert_eq!(sink.state_of("third"), deferred);
+            sink.ahead_ms.fetch_add(5_000, Ordering::SeqCst);
+            let stdout = live_hook(&channel).unwrap();
+            assert_eq!(stdout.matches("third push").count(), 1);
+            assert!(!stdout.contains("second push"));
+        }
     }
 
     /// A configuration with a `search_v1` producer for Bash and Grep (order
