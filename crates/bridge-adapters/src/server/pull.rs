@@ -23,8 +23,10 @@
 //! retries after a typed busy refusal reports the time its refused attempts
 //! took (`spent_ms`, retries only), and that is not planned again. A completion
 //! that is late or abandoned delivers no item and writes no cookie. A standalone
-//! plan then leaves Push queued. System shadow can still drain Push while the
-//! peer is present and the complete drain and reply fit the host window.
+//! plan then leaves Push queued. System shadow can still drain Push after a
+//! complete line while the peer is present and the drain and reply fit the
+//! host window. An incomplete line leaves Push queued so its confirmation
+//! cannot be preceded by an outstanding completion.
 //!
 //! The daemon never starts a producer: the hook runs the plan's argv as its own
 //! user, and that argv comes only from the trusted configuration. The daemon
@@ -75,9 +77,7 @@ use bridge_protocol::pull::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{
-    ChannelRequest, ChannelResponse, ChannelState, client_gone, lock_registry, read_line_tracked,
-};
+use super::{ChannelRequest, ChannelResponse, ChannelState, client_gone, lock_registry, read_line};
 use crate::registry::{ActorRole, HookAdmission, HookKind, HookPayload};
 
 /// The only pull offer version this daemon understands.
@@ -1547,8 +1547,7 @@ impl Planned<'_> {
         writer.flush()
     }
 
-    /// Reads the completion and reports whether the connection is still at a
-    /// frame boundary.
+    /// Reads the completion and records whether a whole line was consumed.
     /// `current_epoch` reads the binding's inject epoch after the wait, without
     /// any lock held before.
     ///
@@ -1569,7 +1568,7 @@ impl Planned<'_> {
         self,
         reader: &mut BufReader<UnixStream>,
         current_epoch: impl FnOnce() -> Option<u64>,
-        partial: &mut bool,
+        received_line: &mut bool,
     ) -> Option<Pulled> {
         let report = Duration::from_millis(REPORT_MARGIN_MS);
         let reply_by = self.reply_by();
@@ -1577,8 +1576,9 @@ impl Planned<'_> {
         let due = (deadline + report).min(reply_by);
         let wait = (due + Duration::from_millis(PULL_COMPLETE_GRACE_MS))
             .saturating_duration_since(Instant::now());
-        let line = read_line_tracked(reader, wait, partial);
+        let line = read_line(reader, wait);
         let received = Instant::now();
+        *received_line = line.is_some();
         let results = line
             .and_then(|line| serde_json::from_str::<ChannelRequest>(&line).ok())
             .and_then(|request| match request {
@@ -1610,8 +1610,26 @@ impl Planned<'_> {
         Some(self.assemble(results, epoch))
     }
 
-    /// Selects the reply path after sending a plan. System shadow retains its
-    /// host window even when the completion could not be accepted.
+    /// Rechecks the peer and authority before sending an already prepared plan.
+    /// Positive departure evidence ends the hook without reserving Push.
+    fn serve(
+        self,
+        reader: &mut BufReader<UnixStream>,
+        writer: &mut UnixStream,
+        current_epoch: impl Fn() -> Option<u64>,
+        shadow: Option<ShadowWindow>,
+    ) -> Step {
+        if client_gone(reader) {
+            return Step::Abandoned;
+        }
+        if current_epoch().is_none() {
+            return Step::Plain;
+        }
+        self.exchange_step(reader, writer, current_epoch, shadow)
+    }
+
+    /// Selects the reply path after sending a plan. System shadow requires a
+    /// whole completion line before Push can use the host window.
     fn exchange_step(
         self,
         reader: &mut BufReader<UnixStream>,
@@ -1623,7 +1641,7 @@ impl Planned<'_> {
             self.abandon("incomplete");
             return Step::Abandoned;
         }
-        let mut partial = false;
+        let mut received_line = false;
         let mut check_epoch = Some(current_epoch);
         let mut observed_epoch = None;
         let result = self.receive_completion(
@@ -1633,9 +1651,10 @@ impl Planned<'_> {
                 observed_epoch = Some(epoch);
                 epoch
             },
-            &mut partial,
+            &mut received_line,
         );
         match shadow {
+            Some(_) if !received_line => Step::Abandoned,
             Some(_)
                 if observed_epoch
                     .unwrap_or_else(|| check_epoch.and_then(|check| check()))
@@ -1643,10 +1662,7 @@ impl Planned<'_> {
             {
                 Step::Held
             }
-            Some(window) => Step::Shadow {
-                window,
-                can_confirm: !partial,
-            },
+            Some(window) => Step::Shadow(window),
             None => result.map_or(Step::Abandoned, Step::Pulled),
         }
     }
@@ -1840,13 +1856,8 @@ pub(super) enum Step {
     /// The plan completed; deliver its items ahead of push if the reply still
     /// starts by the plan's safe reply time.
     Pulled(Pulled),
-    /// A sent system shadow plan can drain Push without items or cookies.
-    Shadow {
-        /// Full native reply window, including the drain budget.
-        window: ShadowWindow,
-        /// Whether a fresh confirmation frame can be read on this connection.
-        can_confirm: bool,
-    },
+    /// After a complete system shadow response line, Push can use the host window.
+    Shadow(ShadowWindow),
     /// The exchanged system plan lost its inject fence or active worker link.
     Held,
     /// The hook did not complete its plan in time, or left: reply `ok`, reserve
@@ -1882,17 +1893,7 @@ pub(super) fn serve(
         return Step::Plain;
     };
     drop(registry);
-    if client_gone(reader) {
-        return Step::Plain;
-    }
-    if lock_registry(&state.registry)
-        .current_inject_epoch(&admission.address, admitted_epoch)
-        .is_none()
-        || !pull.active()
-    {
-        return Step::Plain;
-    }
-    planned.exchange_step(
+    planned.serve(
         reader,
         writer,
         || {
@@ -1937,7 +1938,6 @@ mod tests {
     //! budget, deduplication, authority and cookie semantics over a socket pair,
     //! and the hook time budget with the push frames it protects.
 
-    use super::super::read_line;
     use super::super::{
         BUSY_CLASS, BUSY_CODE, Custody, DeliveryRef, DeliverySink, HookSelection, LateCustody,
         Limits, LocalDelivery, reply_hook, sha256_hex, write_response,
@@ -3390,6 +3390,77 @@ argv.claude-code = ["{exe}", "memory"]
         hook.join().unwrap()
     }
 
+    /// A peer that stops sending after planning gets no plan and reserves no Push.
+    fn check_departure_after_planning(state: PullState) {
+        let sink = Arc::new(Sink::default());
+        let mut channel = channel(Arc::clone(&sink));
+        channel.pull = Some(Arc::new(state));
+        let state = channel.pull.as_deref().unwrap();
+        let root = draining();
+        lock_registry(&channel.registry).fixture_install_inject_binding(&root.address, 3);
+
+        let ask = PullAsk {
+            offer: PullOffer {
+                generation: 11,
+                ..OFFER
+            },
+            ..deliver()
+        };
+        let harness = Harness::CLAUDE_CODE;
+        let (daemon, hook) = UnixStream::pair().unwrap();
+        let mut writer = daemon.try_clone().unwrap();
+        let mut reader = BufReader::new(daemon);
+        let planned = state
+            .plan(harness, &root, &payload(root.kind, None), ask, 3)
+            .unwrap();
+        assert!(!client_gone(&mut reader));
+        hook.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let step = planned.serve(
+            &mut reader,
+            &mut writer,
+            || Some(3),
+            state.shadow_window(harness, root.kind, ask),
+        );
+        assert!(matches!(step, Step::Abandoned));
+        reply_hook(
+            &channel,
+            crate::os::PeerIdentity {
+                pid: std::process::id(),
+                uid: 0,
+            },
+            harness,
+            &root,
+            step,
+            &mut reader,
+            &mut writer,
+        );
+        let reply = read_line(&mut BufReader::new(hook), Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            decode_hook_reply(&reply).unwrap(),
+            HookReply::Channel(ChannelResponse::Ok)
+        ));
+        assert_eq!(sink.drains.load(Ordering::SeqCst), 0);
+        assert_eq!(sink.outcomes.load(Ordering::SeqCst), 0);
+        assert_eq!(state.mode_memory(PullMode::Shadow).active, 0);
+    }
+
+    /// Standalone shadow treats an observed departure before plan write as terminal.
+    #[test]
+    fn standalone_shadow_departure_after_planning_skips_push() {
+        check_departure_after_planning(PullState::new(config()));
+    }
+
+    /// System shadow treats an observed departure before plan write as terminal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_shadow_departure_after_planning_skips_push() {
+        let mut config = config();
+        config.deliver.clear();
+        let state = PullState::system_shadow(config, Duration::from_secs(3), || true).unwrap();
+        check_departure_after_planning(state);
+    }
+
     /// Exercises valid and abandoned shadow replies against a counting sink.
     fn check_shadow_completion(state: PullState, cases: &[(&str, usize)]) {
         let sink = Arc::new(Sink::default());
@@ -3444,7 +3515,7 @@ argv.claude-code = ["{exe}", "memory"]
             match (&step, window, case) {
                 (Step::Pulled(pulled), None, "valid") => assert_eq!(pulled.reply_by, plan_reply_by),
                 (Step::Abandoned, None, "late" | "malformed" | "departed")
-                | (Step::Shadow { .. }, Some(_), _) => {}
+                | (Step::Shadow(_), Some(_), _) => {}
                 _ => panic!("unexpected reply path in {case}"),
             }
             reply_hook(
@@ -3973,30 +4044,99 @@ argv.claude-code = ["{exe}", "memory"]
         }
     }
 
-    /// A missing completion can still be followed by Push and a valid flush.
-    /// Bytes left inside a completion frame cannot establish a flush boundary.
+    /// A hook can send its late completion before reading the server's reply.
+    /// The server must leave Push queued when it never received a whole line.
     #[cfg(target_os = "linux")]
     #[test]
-    fn system_shadow_open_peer_preserves_push_after_incomplete_completion() {
-        for partial in [false, true] {
+    fn system_shadow_incomplete_completion_leaves_push_queued() {
+        use std::io::BufRead as _;
+
+        for prefix_len in [0, 1, crate::server::MAX_REQUEST_BYTES + 1] {
             let (sink, channel) = system_store_channel(6000, true);
             assert!(!system_hook(&channel, 3, |hook| {
-                assert!(matches!(system_reply(hook), HookReply::Plan(_)));
-                if partial {
-                    hook.get_mut().write_all(b"{").unwrap();
-                }
-                confirm_system_push(hook);
+                let HookReply::Plan(plan) = system_reply(hook) else {
+                    panic!("expected plan");
+                };
+                hook.get_mut().write_all(&vec![b' '; prefix_len]).unwrap();
+                // Wait for the daemon to decide without consuming its reply.
+                // The hook sends completion first, as the real client does.
+                assert!(!hook.fill_buf().unwrap().is_empty());
+                complete(hook.get_mut(), &plan, vec![]);
+                assert!(matches!(
+                    system_reply(hook),
+                    HookReply::Channel(ChannelResponse::Ok)
+                ));
             }));
-            assert_eq!(sink.drains.load(Ordering::SeqCst), 1);
-            let state = sink.queued_state();
-            if partial {
-                assert_eq!(state.1, "outcome_unknown");
+            assert_eq!(sink.drains.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                sink.queued_state(),
+                (DeliveryState::Unhanded, "none".into())
+            );
+        }
+    }
+
+    /// The peer may leave or the RPC window may expire during the final
+    /// lock-protected authority read. Both leave the queued Push unreserved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_shadow_rechecks_peer_and_rpc_window_after_authority_wait() {
+        for peer_leaves in [false, true] {
+            let (sink, mut channel) = queued_channel();
+            let root = draining();
+            lock_registry(&channel.registry).fixture_install_inject_binding(&root.address, 3);
+            let mut config = config();
+            config.deliver.clear();
+            let (daemon, hook) = UnixStream::pair().unwrap();
+            let peer = hook.try_clone().unwrap();
+            let mut writer = daemon.try_clone().unwrap();
+            let mut reader = BufReader::new(daemon);
+            let rpc_budget = Duration::from_secs(3);
+            let cutoff = Instant::now() + Duration::from_millis(500);
+            let window = ShadowWindow {
+                reply_by: cutoff + rpc_budget,
+                drain_budget: rpc_budget,
+            };
+            let pull = PullState::system_shadow(config, rpc_budget, move || {
+                // The worker is inside the registry authority check when
+                // either event occurs, so the final drain check must follow it.
+                assert!(window.can_drain());
+                if peer_leaves {
+                    peer.shutdown(std::net::Shutdown::Write).unwrap();
+                } else {
+                    std::thread::sleep(cutoff.saturating_duration_since(Instant::now()));
+                    assert!(!window.can_drain());
+                }
+                true
+            })
+            .unwrap();
+            channel.pull = Some(Arc::new(pull));
+            reply_hook(
+                &channel,
+                crate::os::PeerIdentity {
+                    pid: std::process::id(),
+                    uid: 0,
+                },
+                Harness::CLAUDE_CODE,
+                &root,
+                Step::Shadow(window),
+                &mut reader,
+                &mut writer,
+            );
+            drop((reader, writer));
+            let mut hook = BufReader::new(hook);
+            if peer_leaves {
+                assert!(read_line(&mut hook, Duration::from_secs(1)).is_none());
             } else {
-                assert_eq!(
-                    state,
-                    (DeliveryState::HookSubmitted, "hook_submitted".into())
-                );
+                assert!(matches!(
+                    system_reply(&mut hook),
+                    HookReply::Channel(ChannelResponse::Ok)
+                ));
             }
+            assert_eq!(sink.drains.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                sink.queued_state(),
+                (DeliveryState::Unhanded, "none".into())
+            );
         }
     }
 
