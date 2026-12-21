@@ -1,8 +1,15 @@
 # Pull v1 — producer context exchange
 
-Contract: `bridge.pull.v1`, revision 1, opt-in. Provider: `bridge-protocol` (DTOs, strict codec and the std-only `serve_once` helper in `bridge_protocol::pull`), re-exported by `bridge-sdk` as `bridge_sdk::pull`. Consumers: producers that answer one native hook event with context items, and the Bridge hook that asks them. Bridge daemon and hook integration is pending: the repository currently provides the protocol, codec and producer-side helper only. The push API of the [wire v1 contract](wire-v1.md) is unchanged and independent.
+Contract: `bridge.pull.v1`, revision 1, opt-in. Provider: `bridge-protocol` (DTOs, strict codec and the std-only `serve_once`/`serve_stdio` helpers in `bridge_protocol::pull`), re-exported by `bridge-sdk` as `bridge_sdk::pull`. Consumers: producers that answer one native hook event with context items, and the Bridge hook that asks them for one on `bridge-hook <channel> <harness> --pull-gen <G>` (Claude Code and Codex only). The standalone `bridge-native-daemon` plans Pull only when its trusted `[pull]` configuration exists and the hook offers a listed generation; the Linux `--system` service refuses `[pull]`. See [Opt-in Pull configuration](../../../docs/configuration.md#opt-in-pull-standalone-daemon) and the [native pull hook exchange](../../bridge-adapters/docs/producer-native-v1.md#opt-in-pull-hook-exchange). Pull is not a tool interface and claims no parity with native tools or MCP; it only adds bounded text items to an existing hook reply. The push API of the [wire v1 contract](wire-v1.md) is unchanged and independent.
 
 Bridge alone delivers context. A pull producer only answers the request it receives on stdin; it never writes into a native session itself and has no fallback route.
+
+## Deployment
+
+- Pull is implemented only by the standalone daemon and is off by default. `[pull]` accepts only `config = "<absolute canonical path>"`; the file, every enabled producer `argv[0]` and their ancestor directories must be owned by the daemon user or root and not group- or world-writable, the file is at most 256 KiB, and an invalid or untrusted file stops the daemon before serving (`pull_config_invalid`). The hook also refuses a setuid or setgid producer executable immediately before starting it.
+- A hook opts in per command with `--pull-gen <G>`. `G` is a decimal `u64`; a missing or malformed value is ignored with a stderr notice and runs the plain hook. Only Claude Code and Codex offer Pull; without a plan or without `--pull-gen` the hook behaves exactly as before.
+- Limits: `version = 1`; at most 16 distinct, disjoint deliver generations and 16 shadow generations; `budget_bytes` 1–24576 (default 24576); at most 16 producers; at most 5 enabled producers configured for one harness/event with `max_bytes` summing to at most `budget_bytes`; producer `deadline_ms` 1–60000, capped by the host hook timeout minus 1500 ms and by 60000 ms; at most 64 waiting plans. Bounded in-memory state holds at most 1024 addresses, 64 cookies per address (actors times producers) and 4096 remembered tool calls.
+- Configuring `[pull]` or adding `--pull-gen <G>` neither installs nor activates hooks in working applications, and Bridge performs no producer activation or enrollment. Installation remains an explicit separate operator step. The full configuration table and option bounds are in [Opt-in Pull configuration](../../../docs/configuration.md#opt-in-pull-standalone-daemon).
 
 ## Authority and side effects
 
@@ -12,10 +19,10 @@ Bridge alone delivers context. A pull producer only answers the request it recei
 
 ## Exchange
 
-1. Bridge starts the producer, writes exactly one request line (frame plus one LF) to its stdin and then **closes stdin**. The bridge hook must close the child's stdin after writing; `serve_once` reads until EOF and would otherwise wait.
-2. The producer writes exactly one reply line (frame plus one LF) to stdout and exits. `deadline_ms` is its time budget.
+1. The hook starts the producer, writes exactly one request line (frame plus one LF) to its stdin and then **closes stdin**. `serve_once` reads until EOF and would otherwise wait.
+2. The producer writes exactly one reply line to stdout and exits. The reply must end with exactly one LF and have no bytes after it; a missing final LF, trailing bytes or a second line is an invalid reply. `deadline_ms` is its time budget, and the producer must exit with status 0 within it; stderr is discarded, never captured.
 3. Frames are single UTF-8 JSON objects without raw CR or LF, without trailing data, and without duplicate keys at any depth (the same strict framing as wire v1). Errors carry only static field names and reasons, never input text.
-4. No line, an invalid line, a mismatched `request_id`, a nonzero exit or a missed deadline is a failed pull: nothing is delivered and the stored cookie is unchanged. A producer that cannot answer writes `status: "unavailable"` instead.
+4. No line, an invalid line, a mismatched `request_id`, a nonzero exit or signal, or a missed deadline is a failed pull: nothing is delivered and the stored cookie is unchanged. The hook kills the timed-out producer's whole process group and reaps it; nothing is retried. A producer that cannot answer writes `status: "unavailable"` instead.
 
 ## Request
 
@@ -56,13 +63,13 @@ The total item text is at most the request's `max_bytes` (and never more than 65
 
 ## Cookie commit, epoch and context generation
 
-Cookie persistence is Bridge's decision, not the producer's. These rules are normative for the future Bridge daemon and hook consumer; daemon and hook integration is pending, so they are protocol-only today.
+Cookie persistence is Bridge's decision, not the producer's; the standalone daemon implements these rules. Cookies, context generations, deduplication and waiting plans live only in bounded daemon memory and are forgotten on restart, so producers deliver again (at least once).
 
 - Bridge commits a cookie update only when the producer exits with status 0 within `deadline_ms` and the reply is valid. Producer stderr is discarded.
-- For `ok`, the commit happens only after the authenticated hook reports `Flushed` for an acknowledged stdout envelope that contains all of that producer's items. `Flushed` means the matching stdout envelope was written and flushed and its digest checked; it is only hook submission and never establishes host context observation or processing. A budget drop, a missing item in the acknowledged envelope or an unverified flush commits nothing.
-- For `empty`, there are no items and the commit happens immediately once the reply is valid and the exit requirement above holds.
-- `unavailable`, `shadow` mode, a missing, stale, revoked or late reply, a nonzero exit or any error never commits a cookie update.
-- The commit is a compare-and-swap on the actor's epoch and context generation: it applies only while both the actor's current epoch and its current context generation still match the epoch and the request's `actor.context_gen` under which the request was issued.
+- For `ok`, a producer's items are delivered whole or dropped whole if they do not fit the event budget, and the commit happens only after the authenticated hook reports `Flushed` on the channel for the exact reply envelope that carried all of that producer's items. `Flushed` is the hook's confirmation that it wrote the matching stdout envelope, flushed it and sent its digest, which the daemon compares with the reply envelope it generated. It is hook submission only and never establishes host context observation, model visibility or application processing.
+- For `empty`, there are no items and the commit happens immediately once the reply is valid and the exit requirement above holds, while the binding epoch is unchanged.
+- `unavailable`, `shadow` mode, a missing, stale, revoked or late reply, a nonzero exit or signal, a killed or timed-out producer, an oversized reply, a producer dropped by the budget or any error never commits a cookie update.
+- The commit is a compare-and-swap on the binding epoch, the address's context generation and the stored cookie version read at planning; it applies only while all three still match. A root `SessionStart` of any source starts a new context generation for its address, so earlier cookies report `same_context: false`.
 - `cookie` absent retains the stored cookie without refreshing its epoch or generation; `null` clears it; a string replaces it, recorded in the current actor epoch and generation.
 
 ## Normative examples
@@ -87,7 +94,7 @@ The second reply keeps the stored cookie (key absent). The third reply follows a
 
 ## Rust API
 
-`bridge_protocol::pull` exports the DTOs `PullRequestV1`, `PullReplyV1`, `PullProtocol`, `PullMode`, `PullEvent`, `PullActor`, `PullLastDelivered`, `PullCookie`, `PullCookieUpdate` (`Keep`, `Replace`, `Clear`), `PullStatus`, `PullItem` and `PullDiag`; the bounds as `MAX_PULL_*` constants; and `decode_pull_request`, `encode_pull_request`, `decode_pull_reply` (validates the binding to the request) and `encode_pull_reply`. Frames passed to and returned by the codec exclude the final LF. `Debug` output of requests, replies, items and cookies redacts item text, cookies and `native`.
+`bridge_protocol::pull` exports the DTOs `PullRequestV1`, `PullReplyV1`, `PullProtocol`, `PullMode`, `PullEvent`, `PullActor`, `PullLastDelivered`, `PullCookie`, `PullCookieUpdate` (`Keep`, `Replace`, `Clear`), `PullStatus`, `PullItem` and `PullDiag`; the bounds as `MAX_PULL_*` constants plus `PULL_DEADLINE_EXIT_CODE` (`124`); and `decode_pull_request`, `encode_pull_request`, `decode_pull_reply` (validates the binding to the request) and `encode_pull_reply`. Frames passed to and returned by the codec exclude the final LF. `Debug` output of requests, replies, items and cookies redacts item text, cookies, `native` and the actor address.
 
 A producer serves one event with std I/O only:
 
@@ -106,7 +113,7 @@ let result = serve_stdio(|request| {
 std::process::exit(if result.is_ok() { 0 } else { 1 });
 ```
 
-`serve_once(input, output, handler)` is the same helper over any `Read`/`Write` pair for tests. It reads to EOF (one frame plus one optional LF; reading stops once the input exceeds the frame bound), calls the handler once, sets `diag.ms` to the elapsed time, validates the reply against the request and writes one LF-terminated line. It neither commits cookies nor talks to a daemon. On `PullServeError::Read` or `InvalidRequest` the handler did not run; on `InvalidRequest` and `InvalidReply` nothing is written. Errors carry I/O kinds or static protocol errors only.
+`serve_once(input, output, handler)` is the same helper over any `Read`/`Write` pair for tests. It reads to EOF (one frame plus one optional LF; reading stops once the input exceeds the frame bound), calls the handler once, sets `diag.ms` to the elapsed time, validates the reply against the request and writes one LF-terminated line. It never enforces `deadline_ms` and never terminates the process. `serve_stdio(handler)` is the dedicated-process form over locked stdin/stdout: a watchdog holds a wall-clock deadline of `MAX_PULL_DEADLINE_MS` while the request is read and then the request's `deadline_ms`. If the deadline passes before the reply write starts, the process exits immediately with `PULL_DEADLINE_EXIT_CODE` (`124`) and writes nothing; if it passes during a started write, it exits the same way and stdout may hold a truncated line without its final LF, which is not a valid reply. Both helpers neither commit cookies nor talk to a daemon. On `PullServeError::Read` or `InvalidRequest` the handler did not run; on `InvalidRequest` and `InvalidReply` nothing is written. Errors carry I/O kinds or static protocol errors only.
 
 ## Executable fixture
 

@@ -20,11 +20,19 @@ source, and the crates are not published to crates.io.
 - `Client::with_expected_server_uid` binds SDK exchanges to an explicit Bridge
   server UID. The server's UID is checked before any byte is written.
   `Client::new` keeps requiring the caller's own UID.
-- `bridge-protocol` defines the opt-in Pull v1 stdin/stdout context exchange
-  (`bridge.pull.v1`) with strict bounded DTOs, a codec and a std-only producer
-  helper; `bridge-sdk` re-exports it. This is protocol-only for now: the Bridge
-  daemon and hook integration is pending. See the
-  [Pull v1 contract](crates/bridge-protocol/docs/pull-v1.md).
+- Opt-in Pull v1 (`bridge.pull.v1`) for the standalone native daemon. A trusted
+  `[pull]` configuration names up to 16 producers and bounded in-memory state;
+  the Linux `--system` service refuses it. Claude Code and Codex hooks opt in per
+  command with `bridge-hook <channel> <harness> --pull-gen <G>`; missing or
+  malformed values run the plain hook. Producers answer one bounded stdin/stdout
+  request per event and must write one LF-terminated reply and exit 0 within
+  their deadline (`serve_stdio` exits `124` when it passes). Bridge delivers
+  their items ahead of push frames in the same hook reply and commits reply
+  cookies only after the hook's verified `flushed` confirmation (immediate for
+  `empty`); configuring Pull neither installs nor activates hooks. `bridge-protocol`
+  supplies the DTOs, strict codec and std-only helpers, re-exported by
+  `bridge-sdk`. See the [Pull v1 contract](crates/bridge-protocol/docs/pull-v1.md)
+  and [configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
 
 ### Fixed
 
