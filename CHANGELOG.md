@@ -50,6 +50,12 @@ source, and the crates are not published to crates.io.
   prior behavior. Audit grants that combine `direct_address = true` with
   nonempty `native_scopes` before upgrading. See the
   [wire v1 contract](crates/bridge-protocol/docs/wire-v1.md#publish).
+- A hook retried after a typed busy refusal carries optional `spent_ms`
+  (milliseconds on its monotonic clock since the first attempt) in its Pull
+  offer, and the daemon deducts it from the event ceiling without changing first
+  offers, older hooks or legacy plain Push. Push frames reserved before a hook
+  disconnects, or expired before its reply, are deferred known_unsent so they
+  stay queued. See [Pull configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
 
 ## [0.10.3] - 2026-12-06
 
