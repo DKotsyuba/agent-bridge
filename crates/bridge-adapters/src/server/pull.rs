@@ -1298,6 +1298,13 @@ impl Planned<'_> {
         &self.plan
     }
 
+    /// The latest safe start of the hook's reply: the budget end plus
+    /// [`REPORT_MARGIN_MS`], so the reply keeps the host margin of the latest
+    /// timely completion.
+    fn reply_by(&self) -> Instant {
+        self.budget_end + Duration::from_millis(REPORT_MARGIN_MS)
+    }
+
     /// Sends the plan and reads its `pull_complete`, then checks every result
     /// against its own request and assembles the deliverable items.
     /// `current_epoch` reads the binding's inject epoch after the wait, without
@@ -1330,7 +1337,7 @@ impl Planned<'_> {
                 writer.flush()
             });
         let report = Duration::from_millis(REPORT_MARGIN_MS);
-        let reply_by = self.budget_end + report;
+        let reply_by = self.reply_by();
         let deadline = Instant::now() + Duration::from_millis(u64::from(self.plan.deadline_ms));
         let due = (deadline + report).min(reply_by);
         let wait = (due + Duration::from_millis(PULL_COMPLETE_GRACE_MS))
@@ -1399,7 +1406,8 @@ impl Planned<'_> {
     /// Assembles deliverable items in plan order and logs one value-free line
     /// per producer. Delivers only in deliver mode with the binding still at
     /// the planning epoch, a valid `ok` reply and room for all its items in the
-    /// event budget; an `empty` reply's cookie is committed at once.
+    /// event budget; an `empty` reply's cookie is committed at once. The
+    /// result keeps the plan's safe reply start.
     fn assemble(self, results: Vec<Option<PullResult>>, current_epoch: Option<u64>) -> Pulled {
         let deliver = self.mode == PullMode::Deliver;
         let fresh = current_epoch == Some(self.epoch);
@@ -1483,23 +1491,37 @@ impl Planned<'_> {
         if !immediate.is_empty() {
             self.slot.state.commit(immediate, current_epoch);
         }
-        Pulled { text, pending }
+        Pulled {
+            text,
+            pending,
+            reply_by: self.reply_by(),
+        }
     }
 }
 
-/// Pull context validated for one hook reply, and the cookie writes that wait
-/// for that reply's matching `flushed`.
+/// Pull context validated for one hook reply, the cookie writes that wait for
+/// that reply's matching `flushed`, and the latest safe start of that reply.
 pub(crate) struct Pulled {
     /// Item texts in delivery order, separated by blank lines.
     text: String,
     /// Cookie writes of the delivered producers.
     pending: Vec<Commit>,
+    /// The plan's budget end plus the report margin: a reply started later
+    /// could outlive the host's hook timeout.
+    reply_by: Instant,
 }
 
 impl Pulled {
     /// The assembled item text; empty when nothing is delivered.
     pub(crate) fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Whether a reply starting now would start after the plan's safe reply
+    /// time, so the host could end the hook before it prints and confirms.
+    /// The hook then gets no reply carrying these items or push frames.
+    pub(crate) fn reply_late(&self) -> bool {
+        Instant::now() > self.reply_by
     }
 
     /// Hook reply bytes to keep from push frames: the text and the separator
@@ -1518,7 +1540,8 @@ impl Pulled {
 pub(super) enum Step {
     /// No plan: serve the hook exactly as without pull.
     Plain,
-    /// The plan completed; deliver its items ahead of push.
+    /// The plan completed; deliver its items ahead of push if the reply still
+    /// starts by the plan's safe reply time.
     Pulled(Pulled),
     /// The hook did not complete its plan in time, or left: reply `ok`, reserve
     /// no push frame and write no cookie.
@@ -2955,7 +2978,8 @@ argv.claude-code = ["{exe}", "memory"]
     /// and confirms its frames. Its clock runs `ahead_ms` past the wall clock,
     /// so a test passes core's retry delay without waiting, and it closes the
     /// hook socket left in `leaving` while it reserves, like a hook that gives
-    /// up during a slow reservation.
+    /// up during a slow reservation. A reservation can also take `stall_ms`
+    /// longer, like custody waiting on its store.
     struct StoreSink {
         /// The store, also read by the test.
         storage: Arc<Mutex<bridge_core::Storage>>,
@@ -2963,6 +2987,8 @@ argv.claude-code = ["{exe}", "memory"]
         local: LocalDelivery,
         /// How far the sink's clock runs ahead of the wall clock.
         ahead_ms: AtomicU64,
+        /// Extra time the next reservation takes after the store's work.
+        stall_ms: AtomicU64,
         /// A hook socket the next reservation closes.
         leaving: Mutex<Option<UnixStream>>,
     }
@@ -2976,32 +3002,44 @@ argv.claude-code = ["{exe}", "memory"]
             storage
                 .register_source_tag("synthetic", "synthetic")
                 .unwrap();
-            let root = draining();
             let now = bridge_core::service::current_unix_millis();
             storage
-                .observe_binding(root.drain.as_ref().unwrap(), now)
+                .observe_binding(draining().drain.as_ref().unwrap(), now)
                 .unwrap();
+            let storage = Arc::new(Mutex::new(storage));
+            let custody: Arc<dyn Custody> = storage.clone();
+            let sink = Arc::new(StoreSink {
+                storage,
+                local: LocalDelivery::new(custody),
+                ahead_ms: AtomicU64::new(0),
+                stall_ms: AtomicU64::new(0),
+                leaving: Mutex::new(None),
+            });
+            sink.publish("queued", "queued push");
+            sink
+        }
+
+        /// Accepts one inject event with id `event` and payload `text` for
+        /// the draining root, at the sink's current time.
+        fn publish(&self, event: &str, text: &str) {
             let envelope = bridge_core::Envelope::new(
                 bridge_core::PublisherId::new("synthetic").unwrap(),
-                bridge_core::EventId::new("queued").unwrap(),
-                root.address,
+                bridge_core::EventId::new(event).unwrap(),
+                draining().address,
                 bridge_core::Kind::new("worker.completed").unwrap(),
                 bridge_core::Mode::Inject,
                 bridge_core::Policy::KeepAll,
-                bridge_core::Payload::new("queued push").unwrap(),
+                bridge_core::Payload::new(text).unwrap(),
                 bridge_core::Metadata::new(),
                 None,
             )
             .unwrap();
-            storage.publish(&envelope, now).unwrap();
-            let storage = Arc::new(Mutex::new(storage));
-            let custody: Arc<dyn Custody> = storage.clone();
-            Arc::new(StoreSink {
-                storage,
-                local: LocalDelivery::new(custody),
-                ahead_ms: AtomicU64::new(0),
-                leaving: Mutex::new(None),
-            })
+            let now = self.now(bridge_core::service::current_unix_millis());
+            self.storage
+                .lock()
+                .unwrap()
+                .publish(&envelope, now)
+                .unwrap();
         }
 
         /// `now_ms` on the sink's clock.
@@ -3009,18 +3047,31 @@ argv.claude-code = ["{exe}", "memory"]
             now_ms + self.ahead_ms.load(Ordering::SeqCst)
         }
 
-        /// The queued event's delivery state and its newest attempt's state
-        /// (`none`); core reports nothing for an accepted event never tried.
-        fn queued_state(&self) -> (DeliveryState, String) {
+        /// Sleeps for a pending stall once, so only the next reservation is
+        /// slow.
+        fn stall(&self) {
+            let stall = self.stall_ms.swap(0, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(stall));
+        }
+
+        /// The delivery state of the accepted event `event` and its newest
+        /// attempt's state (`none`); core reports nothing for an accepted
+        /// event never tried.
+        fn state_of(&self, event: &str) -> (DeliveryState, String) {
             self.storage
                 .lock()
                 .unwrap()
-                .delivery_evidence("synthetic", "queued")
+                .delivery_evidence("synthetic", event)
                 .unwrap()
                 .map_or_else(
                     || (DeliveryState::Unhanded, "none".to_owned()),
                     |evidence| (evidence.delivery, evidence.attempt_state),
                 )
+        }
+
+        /// [`Self::state_of`] the `queued` event.
+        fn queued_state(&self) -> (DeliveryState, String) {
+            self.state_of("queued")
         }
     }
 
@@ -3030,7 +3081,8 @@ argv.claude-code = ["{exe}", "memory"]
             self.local.observe_binding(attestation, self.now(now_ms))
         }
 
-        /// Reserves through the store, then closes a leaving hook's socket.
+        /// Reserves through the store and stalls for a pending stall, then
+        /// closes a leaving hook's socket.
         fn drain_hook(
             &self,
             attestation: &Attestation,
@@ -3041,12 +3093,13 @@ argv.claude-code = ["{exe}", "memory"]
             let drained =
                 self.local
                     .drain_hook(attestation, self.now(now_ms), timing, tool_boundary);
+            self.stall();
             drop(self.leaving.lock().unwrap().take());
             drained
         }
 
-        /// Reserves beside pulled bytes through the store, then closes a
-        /// leaving hook's socket.
+        /// Reserves beside pulled bytes through the store and stalls for a
+        /// pending stall, then closes a leaving hook's socket.
         fn drain_hook_reserving(
             &self,
             attestation: &Attestation,
@@ -3062,6 +3115,7 @@ argv.claude-code = ["{exe}", "memory"]
                 tool_boundary,
                 reserved_wire_bytes,
             );
+            self.stall();
             drop(self.leaving.lock().unwrap().take());
             drained
         }
@@ -3304,6 +3358,121 @@ argv.claude-code = ["{exe}", "memory"]
             sink.queued_state(),
             (DeliveryState::HookSubmitted, "hook_submitted".to_owned())
         );
+    }
+
+    /// Serves one plain hook of the draining root on `channel` whose client
+    /// stays until the daemon is done: it checks a context reply's digest and
+    /// confirms it with `flushed`. Returns that reply's stdout, or `None` when
+    /// the hook got `ok`.
+    fn live_hook(channel: &ChannelState) -> Option<String> {
+        let (daemon, hook) = UnixStream::pair().unwrap();
+        let live = std::thread::spawn(move || {
+            let mut hook = hook;
+            let mut reader = BufReader::new(hook.try_clone().unwrap());
+            let stdout = match received(&mut reader) {
+                HookReply::Channel(ChannelResponse::Inject { stdout, digest }) => {
+                    assert_eq!(sha256_hex(stdout.as_bytes()), digest);
+                    let mut line = serde_json::to_vec(&ChannelRequest::Flushed { digest }).unwrap();
+                    line.push(b'\n');
+                    hook.write_all(&line).unwrap();
+                    Some(stdout)
+                }
+                HookReply::Channel(ChannelResponse::Ok) => None,
+                _ => panic!("expected a context reply or ok"),
+            };
+            // Present until the daemon has recorded the outcome.
+            let _ = reader.read_to_end(&mut Vec::new());
+            stdout
+        });
+        let peer = crate::os::PeerIdentity {
+            pid: std::process::id(),
+            uid: 0,
+        };
+        let mut writer = daemon.try_clone().unwrap();
+        let mut reader = BufReader::new(daemon);
+        reply_hook(
+            channel,
+            peer,
+            Harness::CLAUDE_CODE,
+            &draining(),
+            Step::Plain,
+            &mut reader,
+            &mut writer,
+        );
+        drop((reader, writer));
+        live.join().unwrap()
+    }
+
+    /// A timely pulled reply whose push reservation lasts past the plan's
+    /// safe reply time is not written. No reply byte has left, so the hook
+    /// gets `ok`, the reserved push is recorded known unsent, and the pulled
+    /// item goes unacknowledged: its `ok` reply's cookie stays unwritten, while
+    /// the `empty` reply's cookie, written at assembly, stays. Past core's
+    /// retry delay the next hook gets that push exactly once, and a push
+    /// confirmed earlier is never handed again.
+    #[test]
+    fn a_reply_late_after_its_reservation_defers_push_and_skips_pull() {
+        let (sink, channel) = queued_channel();
+        let state = channel.pull.as_deref().unwrap();
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        let root = draining();
+        let plan = || {
+            state
+                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .unwrap()
+        };
+        let stored = || {
+            plan()
+                .plan()
+                .pulls
+                .iter()
+                .map(|pull| pull.request.last_delivered.is_some())
+                .collect::<Vec<_>>()
+        };
+        let submitted = (DeliveryState::HookSubmitted, "hook_submitted".to_owned());
+        // A live hook finishes the first push.
+        assert!(live_hook(&channel).unwrap().contains("queued push"));
+        assert_eq!(sink.queued_state(), submitted);
+        sink.publish("second", "second push");
+        assert_eq!(stored(), [false, false]);
+        // The completion is timely and the safe reply time is 450 ms away,
+        // but reserving the second push takes 900 ms.
+        let mut planned = plan();
+        planned.budget_end = Instant::now() + Duration::from_millis(200);
+        let pulls = &planned.plan().pulls;
+        let sent = vec![
+            reply(&pulls[0], PullStatus::Ok, &["brief"], cookie("m1")),
+            reply(&pulls[1], PullStatus::Empty, &[], cookie("q1")),
+        ];
+        sink.stall_ms.store(900, Ordering::SeqCst);
+        let ticks = state.memory().clock;
+        let lines = serve_completed(&channel, planned, sent, false, |_| Some(3));
+        assert!(matches!(
+            lines.as_slice(),
+            [HookReply::Plan(_), HookReply::Channel(ChannelResponse::Ok)]
+        ));
+        // Every cookie commit attempt ticks the clock, even one this
+        // registry, without a binding, would refuse: only the `empty`
+        // reply's commit at assembly happened.
+        assert_eq!(state.memory().clock - ticks, 1);
+        assert_eq!(
+            sink.state_of("second"),
+            (DeliveryState::Unhanded, "known_unsent".to_owned())
+        );
+        assert_eq!(sink.queued_state(), submitted);
+        assert_eq!(stored(), [false, true]);
+        // Past the retry delay the next hook gets only the deferred push.
+        sink.ahead_ms.fetch_add(5_000, Ordering::SeqCst);
+        let stdout = live_hook(&channel).unwrap();
+        assert_eq!(stdout.matches("second push").count(), 1);
+        assert!(!stdout.contains("queued push") && !stdout.contains("brief"));
+        assert_eq!(sink.state_of("second"), submitted);
+        // Nothing is handed again.
+        sink.ahead_ms.fetch_add(5_000, Ordering::SeqCst);
+        assert_eq!(live_hook(&channel), None);
+        assert_eq!(sink.queued_state(), submitted);
+        assert_eq!(stored(), [false, true]);
+        assert_eq!(state.memory().active, 0);
     }
 
     /// A configuration with a `search_v1` producer for Bash and Grep (order
