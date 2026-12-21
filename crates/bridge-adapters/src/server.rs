@@ -249,7 +249,9 @@ pub trait DeliverySink: Send + Sync {
     /// Like [`DeliverySink::drain_hook`], but leaves `reserved_wire_bytes` of
     /// the bounded hook reply to opt-in pull items. A sink without such a
     /// budget selects nothing then, so every frame stays queued for a later
-    /// hook; the system coordinator, which refuses pull, never reserves.
+    /// hook. System channels accept shadow Pull only, and shadow never
+    /// produces a nonzero reservation; `RemoteDelivery` still forwards a
+    /// reservation when it is given one.
     fn drain_hook_reserving(
         &self,
         attestation: &Attestation,
