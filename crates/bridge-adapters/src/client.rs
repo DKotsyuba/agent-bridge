@@ -7,6 +7,10 @@
 //! the command can display a warning and the harness continues. Bridge keeps the
 //! event (an unconfirmed reply is a retained unknown outcome, never a
 //! re-offer).
+//!
+//! [`pull`] holds the hook's parallel Pull v1 producer runner.
+
+pub mod pull;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::MetadataExt;
