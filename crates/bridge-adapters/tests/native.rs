@@ -6125,6 +6125,12 @@ fn run_pull_hook(
 /// optionally configured with opt-in Pull; retries the endpoint lock briefly
 /// while a concurrently forked fixture child still holds an inherited copy.
 fn start_pull_channel(lab: &mut Lab, config: Option<&str>) {
+    let custody = Arc::clone(&lab.storage) as Arc<dyn Custody>;
+    start_pull_channel_over(lab, config, custody);
+}
+
+/// [`start_pull_channel`] with the channel's custody replaced by `custody`.
+fn start_pull_channel_over(lab: &mut Lab, config: Option<&str>, custody: Arc<dyn Custody>) {
     lab.channel.take().unwrap().stop();
     let pull = config.map(|text| {
         let uid = bridge_adapters::os::process_facts(std::process::id())
@@ -6137,7 +6143,7 @@ fn start_pull_channel(lab: &mut Lab, config: Option<&str>) {
         match bridge_adapters::server::ChannelServer::start_with_pull(
             &lab.socket,
             Arc::clone(&lab.registry),
-            Arc::clone(&lab.storage) as Arc<dyn Custody>,
+            Arc::clone(&custody),
             DispatchTiming::default(),
             pull.clone(),
         ) {
@@ -6180,13 +6186,13 @@ argv.claude-code = ["{producer_exe}", "memory"]
 /// Copies the current test binary as the marked raw peer executable and writes
 /// the shell wrapper the fixture harness runs to re-execute
 /// [`pull_raw_channel_peer`] against the test's channel socket.
-fn pull_peer_hook(lab: &Lab) -> std::path::PathBuf {
+fn pull_peer_hook(dir: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
-    let peer_bin = lab.dir.0.join("bridge-fixture-pull-peer");
+    let peer_bin = dir.join("bridge-fixture-pull-peer");
     std::fs::copy(std::env::current_exe().unwrap(), &peer_bin).unwrap();
     std::fs::set_permissions(&peer_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let peer_hook = lab.dir.0.join("bridge-fixture-pull-hook");
+    let peer_hook = dir.join("bridge-fixture-pull-hook");
     let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
     std::fs::write(
         &peer_hook,
@@ -6308,6 +6314,12 @@ fn pull_raw_channel_peer() {
         line.clear();
         reader.read_line(&mut line).expect("reply read");
         second = serde_json::from_str(&line).expect("reply JSON");
+        if scenario["hold"].as_bool().unwrap_or(false) {
+            std::fs::write(socket.with_extension("pull-held"), second.to_string())
+                .expect("held marker");
+            line.clear();
+            let _ = reader.read_line(&mut line);
+        }
         if second["result"] == "inject" && scenario["flush"].as_bool().unwrap_or(false) {
             // Byte-identical repeats on the same connection occupy the
             // confirmation slot before the hook's matching `flushed`.
@@ -6366,7 +6378,7 @@ fn pull_channel_commits_session_start_cookie_only_after_verified_flush() {
         .to_string_lossy()
         .into_owned();
     start_pull_channel(&mut lab, Some(&pull_peer_config(&producer_exe)));
-    let peer_hook = pull_peer_hook(&lab);
+    let peer_hook = pull_peer_hook(&lab.dir.0);
     let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
     let session = "ses-pull";
     let address = lab.claude_address(session).to_canonical_string();
@@ -6654,7 +6666,7 @@ fn pull_complete_repeats_do_not_repeat_effects_and_conflicts_are_rejected() {
         .to_string_lossy()
         .into_owned();
     start_pull_channel(&mut lab, Some(&pull_peer_config(&producer_exe)));
-    let peer_hook = pull_peer_hook(&lab);
+    let peer_hook = pull_peer_hook(&lab.dir.0);
     let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
     let session = "ses-pull-replay";
     let address = lab.claude_address(session).to_canonical_string();
@@ -8613,4 +8625,457 @@ argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--tra
     daemon.kill_and_wait();
     harness.stop();
     println!("BRIDGE_RUN_BIND_PASS");
+}
+
+/// Custody that can be made unavailable, as a store that refuses a write.
+struct Refusable {
+    /// The lab's store.
+    storage: Arc<Mutex<Storage>>,
+    /// While set, no call runs.
+    refuse: std::sync::atomic::AtomicBool,
+}
+
+impl Custody for Refusable {
+    /// Runs on the store unless refusing.
+    fn run(&self, action: &mut dyn FnMut(&mut Storage)) -> bool {
+        !self.refuse.load(Ordering::SeqCst) && self.storage.run(action)
+    }
+}
+
+/// A root `SessionStart` whose binding cannot be recorded is refused its pull,
+/// and still replaces the context generation.
+#[test]
+fn a_refused_session_start_still_replaces_the_pull_context() {
+    let mut lab = Lab::new("pull-fence");
+    let custody = Arc::new(Refusable {
+        storage: Arc::clone(&lab.storage),
+        refuse: false.into(),
+    });
+    let producer_exe = std::fs::canonicalize("/usr/bin/env")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    start_pull_channel_over(
+        &mut lab,
+        Some(&pull_peer_config(&producer_exe)),
+        Arc::clone(&custody) as Arc<dyn Custody>,
+    );
+    let peer_hook = pull_peer_hook(&lab.dir.0);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    let session = "ses-fence";
+    let mut exchange = |event: &str, status: &str| {
+        pull_exchange(
+            &mut harness,
+            &lab,
+            &peer_hook,
+            json!({
+                "payload": {"hook_event_name": event, "session_id": session, "source": "resume"},
+                "offer": 12,
+                "complete": true,
+                "status": status,
+                "cookie": "m1",
+            }),
+        )
+    };
+    let first = exchange("UserPromptSubmit", "empty");
+    let request = &first["first"]["pulls"][0]["request"];
+    let generation = request["actor"]["context_gen"].as_u64().unwrap();
+
+    custody.refuse.store(true, Ordering::SeqCst);
+    let refused = exchange("SessionStart", "empty");
+    assert_eq!(refused["first"]["result"], "ok", "{refused}");
+    custody.refuse.store(false, Ordering::SeqCst);
+
+    let after = exchange("UserPromptSubmit", "empty");
+    let request = &after["first"]["pulls"][0]["request"];
+    assert!(
+        request["actor"]["context_gen"].as_u64().unwrap() > generation,
+        "{after}"
+    );
+    assert_eq!(request["last_delivered"]["same_context"], false, "{after}");
+}
+
+/// A real pull daemon over its own directory that can be killed and started
+/// again on the same database and channel.
+struct RestartLab {
+    /// Root of the daemon's files (removed on drop).
+    dir: TempDir,
+    /// The harness' native store.
+    store: std::path::PathBuf,
+    /// The channel socket.
+    channel: std::path::PathBuf,
+    /// The running daemon.
+    daemon: Option<ChildGuard>,
+}
+
+impl RestartLab {
+    /// Starts the daemon with the Pull configuration `pull_text`.
+    fn start(pull_text: &str) -> RestartLab {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("pr");
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = dir.0.join("store");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&store)
+            .unwrap();
+        let (daemon, channel, _) = start_real_pull_daemon(&dir, Harness::CLAUDE_CODE, pull_text);
+        RestartLab {
+            dir,
+            store,
+            channel,
+            daemon: Some(daemon),
+        }
+    }
+
+    /// SIGKILLs the daemon and reaps it.
+    fn kill(&mut self) {
+        self.daemon.take().expect("running daemon").kill_and_wait();
+    }
+
+    /// Starts the daemon again over the same files.
+    fn restart(&mut self) {
+        let log = self.dir.0.join("restart.log");
+        let daemon = spawn_native_daemon(
+            &self.dir.0.join("bridge.toml"),
+            std::process::Stdio::from(std::fs::File::create(&log).unwrap()),
+        );
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            eventually(10_000, || read().contains("native_daemon_started")),
+            "{}",
+            read()
+        );
+        self.daemon = Some(daemon);
+    }
+
+    /// The stored `memory` cookie of root `session`.
+    fn cookie(&self, session: &str) -> Option<String> {
+        let address = NativeAddress::new(HOST, Harness::CLAUDE_CODE, "claude-lab", session)
+            .unwrap()
+            .to_canonical_string();
+        Storage::open(self.dir.0.join("b.db"), bridge_core::Limits::new(10))
+            .unwrap()
+            .pull_cookies(&address, session)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.producer == "memory")
+            .and_then(|row| row.cookie)
+    }
+
+    /// Writes an executable synthetic producer that logs each request to the
+    /// returned log and answers `ok` with `item` and `cookie`, or `empty` when
+    /// the request reports the same context.
+    fn producer(dir: &std::path::Path, item: &str, cookie: &str) -> [std::path::PathBuf; 2] {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log = dir.join("producer.log");
+        let producer = dir.join("synthetic-producer");
+        let script = r#"#!/bin/sh
+IFS= read -r line || exit 1
+printf '%s\n' "$line" >> '@LOG@'
+rest=${line#*'"request_id":"'}
+id=${rest%%'"'*}
+case "$line" in
+  *'"same_context":true'*)
+    printf '{"protocol":"bridge.pull.v1","request_id":"%s","status":"empty","diag":{"code":"ok","ms":1}}\n' "$id"
+    ;;
+  *)
+    printf '{"protocol":"bridge.pull.v1","request_id":"%s","status":"ok","items":[{"kind":"memory.brief","text":"@ITEM@"}],"cookie":"@COOKIE@","diag":{"code":"ok","ms":1}}\n' "$id"
+    ;;
+esac
+"#
+        .replace("@LOG@", &log.to_string_lossy())
+        .replace("@ITEM@", item)
+        .replace("@COOKIE@", cookie);
+        std::fs::write(&producer, script).unwrap();
+        std::fs::set_permissions(&producer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        [producer, log]
+    }
+}
+
+/// A Pull configuration delivering `producer_exe` as `memory` at
+/// `SessionStart` and `UserPromptSubmit` and as `search` at `PreToolUse`.
+fn restart_pull_config(producer_exe: &str) -> String {
+    let search = format!(
+        r#"[[producer]]
+name = "search"
+order = 20
+events = ["PreToolUse"]
+roles = ["root"]
+tool_projection = "search_v1"
+tools.claude-code = ["Bash"]
+fields = ["session_id", "tool_name", "cwd", "agent_id", "agent_transcript_path"]
+deadline_ms = 1000
+max_bytes = 4096
+argv.claude-code = ["{producer_exe}", "search"]
+"#
+    );
+    let base = pull_peer_config(producer_exe)
+        .replace(
+            r#"events = ["SessionStart", "UserPromptSubmit"]
+host_timeout_ms = { SessionStart = 4000, UserPromptSubmit = 4000 }"#,
+            r#"events = ["SessionStart", "UserPromptSubmit", "PreToolUse"]
+host_timeout_ms = { SessionStart = 4000, UserPromptSubmit = 4000, PreToolUse = 4000 }"#,
+        )
+        .replace(
+            r#"fields = ["session_id", "hook_event_name"]"#,
+            r#"fields = ["session_id", "hook_event_name", "cwd"]"#,
+        );
+    format!("{base}{search}")
+}
+
+/// The producer requests logged so far.
+fn producer_requests(log: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// A cookie delivered before a restart never reads back as the same context:
+/// a compaction while the daemon is down leaves no trace.
+#[test]
+fn a_restarted_daemon_delivers_again_after_a_compaction_it_missed() {
+    let scripts = TempDir::new("pr-bin");
+    let [producer, log] = RestartLab::producer(&scripts.0, "synthetic memory", "kept-cookie");
+    let mut lab = RestartLab::start(&restart_pull_config(&producer.to_string_lossy()));
+    let state = lab.dir.0.join("state");
+    let home = lab.dir.0.join("home");
+    let hook_pull = write_pull_hook_wrapper(&lab.dir.0, &home, &state, &[]);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.store);
+    let session = "ses-restart";
+    let channel = lab.channel.clone();
+    let mut run = |payload: serde_json::Value| {
+        run_pull_hook(
+            &mut harness,
+            &hook_pull,
+            &channel,
+            Harness::CLAUDE_CODE,
+            payload,
+        )
+    };
+    let prompt = || json!({"hook_event_name": "UserPromptSubmit", "session_id": session});
+
+    let first = run(prompt());
+    assert!(
+        first["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic memory"),
+        "{first}"
+    );
+    assert!(eventually(10_000, || lab.cookie(session).as_deref()
+        == Some("kept-cookie")));
+
+    lab.kill();
+    let compact = run(json!({
+        "hook_event_name": "SessionStart",
+        "session_id": session,
+        "source": "compact"
+    }));
+    // The hook only tells the user it failed; no context leaves it.
+    assert!(
+        compact["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("could not complete"),
+        "{compact}"
+    );
+    lab.restart();
+
+    let after = run(prompt());
+    let requests = producer_requests(&log);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[1]["last_delivered"]["cookie"], "kept-cookie");
+    assert_eq!(requests[1]["last_delivered"]["same_context"], false);
+    assert!(
+        requests[1]["actor"]["context_gen"].as_u64() > requests[0]["actor"]["context_gen"].as_u64()
+    );
+    assert!(
+        after["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic memory"),
+        "{after}"
+    );
+}
+
+/// Starts one raw peer exchange in the background and returns the thread that
+/// yields its recorded result.
+fn raw_exchange(
+    mut harness: Harnessed,
+    channel: &std::path::Path,
+    peer_hook: &std::path::Path,
+    scenario: serde_json::Value,
+) -> std::thread::JoinHandle<(Harnessed, serde_json::Value)> {
+    let result_path = channel.with_extension("pull-result");
+    let _ = std::fs::remove_file(&result_path);
+    std::fs::write(
+        channel.with_extension("pull-scenario"),
+        scenario.to_string(),
+    )
+    .unwrap();
+    let (channel, peer_hook) = (channel.to_path_buf(), peer_hook.to_path_buf());
+    std::thread::spawn(move || {
+        let reply = harness.cmd(json!({
+            "cmd": "hook",
+            "bin": peer_hook,
+            "socket": channel,
+            "harness": Harness::CLAUDE_CODE,
+            "payload": {},
+        }));
+        assert_eq!(reply["status"], 0, "{reply}");
+        let result = std::fs::read(result_path).expect("raw pull peer wrote its result");
+        (harness, serde_json::from_slice(&result).unwrap())
+    })
+}
+
+/// A daemon killed after it wrote a reply but before the hook's `flushed`
+/// keeps the earlier cookie.
+#[test]
+fn a_kill_before_flushed_keeps_the_stored_cookie() {
+    let mut lab = RestartLab::start(&pull_peer_config("/usr/bin/env"));
+    let peer_hook = pull_peer_hook(&lab.dir.0);
+    let harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.store);
+    let session = "ses-unflushed";
+    let scenario = |cookie: &str, hold: bool| {
+        json!({
+            "payload": {"hook_event_name": "UserPromptSubmit", "session_id": session},
+            "offer": 12,
+            "complete": true,
+            "status": "ok",
+            "items": ["item"],
+            "cookie": cookie,
+            "flush": !hold,
+            "hold": hold,
+        })
+    };
+    let (harness, delivered) =
+        raw_exchange(harness, &lab.channel, &peer_hook, scenario("old", false))
+            .join()
+            .unwrap();
+    assert_eq!(delivered["flushed"], true, "{delivered}");
+    assert!(eventually(10_000, || lab.cookie(session).as_deref() == Some("old")));
+
+    let held = raw_exchange(harness, &lab.channel, &peer_hook, scenario("new", true));
+    assert!(eventually(10_000, || lab
+        .channel
+        .with_extension("pull-held")
+        .exists()));
+    lab.kill();
+    let (_harness, result) = held.join().unwrap();
+    assert_eq!(result["second"]["result"], "inject", "{result}");
+    assert_eq!(lab.cookie(session).as_deref(), Some("old"));
+}
+
+/// A completion of a plan the killed daemon made is refused by the next one and
+/// changes nothing.
+#[test]
+fn a_completion_from_before_a_restart_is_refused() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut lab = RestartLab::start(&pull_peer_config("/usr/bin/env"));
+    let peer_hook = pull_peer_hook(&lab.dir.0);
+    let harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.store);
+    let session = "ses-stale";
+    let scenario = json!({
+        "payload": {"hook_event_name": "UserPromptSubmit", "session_id": session},
+        "offer": 12,
+        "complete": false,
+    });
+    let (_harness, planned) = raw_exchange(harness, &lab.channel, &peer_hook, scenario)
+        .join()
+        .unwrap();
+    assert_eq!(planned["first"]["result"], "pull_plan", "{planned}");
+    lab.kill();
+    lab.restart();
+
+    let pull = &planned["first"]["pulls"][0];
+    let complete = json!({
+        "op": "pull_complete",
+        "event_key": planned["first"]["event_key"],
+        "results": [{"producer": pull["producer"], "ms": 1, "reply": {
+            "protocol": "bridge.pull.v1",
+            "request_id": pull["request"]["request_id"],
+            "status": "empty",
+            "cookie": "stale",
+            "diag": {"code": "ok", "ms": 1},
+        }}],
+    });
+    let mut stream = std::os::unix::net::UnixStream::connect(&lab.channel).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    writeln!(stream, "{complete}").unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    assert!(line.contains("pull_complete without a plan"), "{line}");
+    assert_eq!(lab.cookie(session), None);
+}
+
+/// Neither the database nor its WAL holds a prompt, item text, working
+/// directory or tool input; a producer's own cookie is the only producer text
+/// stored (content a producer puts there is outside Bridge's control).
+#[test]
+fn the_database_stores_no_prompt_item_cwd_or_tool_input() {
+    const PROMPT: &str = "sentinel-prompt-7f3a";
+    const ITEM: &str = "sentinel-item-91bc";
+    const CWD: &str = "/sentinel-cwd-44de";
+    const INPUT: &str = "sentinel-input-c820";
+    const COOKIE: &str = "opaque-cookie-5521";
+    let scripts = TempDir::new("pr-bin");
+    let [producer, log] = RestartLab::producer(&scripts.0, ITEM, COOKIE);
+    let mut lab = RestartLab::start(&restart_pull_config(&producer.to_string_lossy()));
+    let state = lab.dir.0.join("state");
+    let home = lab.dir.0.join("home");
+    let hook_pull = write_pull_hook_wrapper(&lab.dir.0, &home, &state, &[]);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.store);
+    let session = "ses-content";
+    for payload in [
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": session,
+            "cwd": CWD,
+            "prompt": PROMPT
+        }),
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": session,
+            "cwd": CWD,
+            "tool_use_id": "call-content",
+            "tool_name": "Bash",
+            "tool_input": {"command": INPUT}
+        }),
+    ] {
+        let reply = run_pull_hook(
+            &mut harness,
+            &hook_pull,
+            &lab.channel,
+            Harness::CLAUDE_CODE,
+            payload,
+        );
+        assert!(reply["stdout"].as_str().unwrap().contains(ITEM), "{reply}");
+    }
+    assert!(eventually(10_000, || lab.cookie(session).as_deref() == Some(COOKIE)));
+    // The producers did receive the content that must not be stored.
+    let requests = std::fs::read_to_string(&log).unwrap();
+    assert!(requests.contains(CWD) && requests.contains(INPUT));
+    lab.kill();
+
+    let mut stored = Vec::new();
+    for name in ["b.db", "b.db-wal"] {
+        stored.extend(std::fs::read(lab.dir.0.join(name)).unwrap_or_default());
+    }
+    let has = |text: &str| {
+        stored
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    };
+    assert!(has(COOKIE), "the search reads the stored cookie");
+    for content in [PROMPT, ITEM, CWD, INPUT] {
+        assert!(!has(content), "{content} is stored");
+    }
 }

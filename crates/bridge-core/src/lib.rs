@@ -33,6 +33,8 @@ pub mod observation;
 /// Independent durable managed-owner v2 effect custody.
 pub mod owner_v2;
 pub mod producer;
+/// Restart-safe Pull producer cookies and the daemon run counter.
+pub mod pull_cookies;
 pub mod recovery;
 pub mod schema;
 pub mod service;

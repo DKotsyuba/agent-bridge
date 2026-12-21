@@ -761,7 +761,8 @@ impl ChannelServer {
     ///
     /// # Errors
     ///
-    /// As [`ChannelServer::start`].
+    /// As [`ChannelServer::start`], and refuses a deliver-enabled
+    /// configuration whose new pull run cannot be recorded.
     pub fn start_with_pull(
         socket: &Path,
         registry: Arc<Mutex<Registry>>,
@@ -770,6 +771,10 @@ impl ChannelServer {
         pull: Option<pull::PullConfig>,
     ) -> std::io::Result<ChannelServer> {
         let delivery = Arc::new(LocalDelivery::new(Arc::clone(&custody)));
+        let pull = pull
+            .map(|config| pull::PullState::new(config, Arc::clone(&custody)))
+            .transpose()
+            .map_err(|_| std::io::Error::other("pull run could not be recorded"))?;
         Self::start_limited(
             socket,
             registry,
@@ -777,7 +782,7 @@ impl ChannelServer {
             timing,
             delivery,
             Limits::DEFAULT,
-            pull.map(|config| Arc::new(pull::PullState::new(config))),
+            pull.map(Arc::new),
         )
     }
 
@@ -1398,6 +1403,11 @@ fn serve_hook(
             return;
         }
     };
+    // Every admitted root SessionStart replaces the context, even one whose
+    // hook is refused below.
+    if let Some(pull) = state.pull.as_deref() {
+        pull.observe(&admission);
+    }
     if let Some(attestation) = &admission.renewed
         && state.delivery.observe_binding(attestation, now).is_err()
     {
@@ -1584,6 +1594,7 @@ fn reply_hook(
             completion,
         ),
         Err(0) => {
+            log_unconfirmed(admission, pull_text);
             let evidence = "hook took no byte of the reply";
             defer_unsent(state, frames, evidence, current_unix_millis());
             return;
@@ -1615,6 +1626,9 @@ fn reply_hook(
         },
     };
     let confirmed = matches!(outcome, Outcome::HookSubmitted { .. });
+    if !confirmed {
+        log_unconfirmed(admission, pull_text);
+    }
     let now = current_unix_millis();
     for (delivery, _) in frames {
         if state
@@ -1629,6 +1643,18 @@ fn reply_hook(
     // all their items.
     if confirmed && let Some(pulled) = pulled {
         pull::commit_flushed(state, admission, pulled);
+    }
+}
+
+/// Records, without values, a reply carrying Pull items that got no matching
+/// flush confirmation, so its cookies stay as they were.
+fn log_unconfirmed(admission: &HookAdmission, pull_text: &str) {
+    if !pull_text.is_empty() {
+        log_event(
+            "warn",
+            "pull_unconfirmed",
+            &[("event", admission.kind.as_str())],
+        );
     }
 }
 

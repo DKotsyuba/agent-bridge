@@ -6,6 +6,16 @@ source, and the crates are not published to crates.io.
 
 ## Unreleased
 
+### Changed
+
+- Standalone Pull deliver cookies now survive a daemon restart, in the additive
+  `pull_cookies` table (database schema stays 11). Every start of a
+  deliver-enabled daemon opens a new run, so a stored cookie reports
+  `same_context: false` until a new commit and `context_gen` values are large
+  run-prefixed integers. A root `SessionStart` whose binding fence is refused
+  still starts a new context generation, and an unconfirmed reply with Pull
+  items is logged.
+
 ### Added
 
 - The standalone native daemon can open an opt-in cross-account producer

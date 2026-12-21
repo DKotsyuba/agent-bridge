@@ -102,6 +102,11 @@ changed identity-content conflicts. Acceptance order is monotonic.
   indistinguishable from stale input and stays superseded; the supported declared
   signals are a new stream id or an audited transfer to a different publisher
   identity.
+- **Pull cookies.** The additive `pull_cookies` table and `pull_run` counter
+  hold opt-in Pull producer cookies (compare-and-set rows, cleared ones kept as
+  tombstones, bounded and evicting the oldest) and the daemon run number that
+  makes every context generation new after a restart. They need no schema version
+  step: an earlier schema 11 binary ignores them.
 - **Schema.** The database is versioned (current: 11). The additive 5-to-6 migration
   preserves accepted bytes, hashes, identifiers and uncertain attempt history.
   Version 7 adds opt-in bounded delivery and report associations. Versions 8 and

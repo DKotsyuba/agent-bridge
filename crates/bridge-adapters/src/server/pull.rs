@@ -57,25 +57,32 @@
 //! and push stays queued. The projection must therefore be configured only
 //! when every listed generation is a hook that implements it.
 //!
-//! Cookies, context generations and tool-call deduplication live in bounded
-//! memory only. A cookie belongs to one address, actor and producer. It is
-//! written by compare-and-set, only while the binding epoch, the context
-//! generation and the cookie version are still those the plan read, and
-//! `same_context` reports whether the stored cookie's epoch and generation are
-//! the current ones. An `ok` reply's cookie is written only after the matching
-//! `flushed` of the reply that carried all its items; an `empty` reply's cookie
-//! is written at once; shadow plans write nothing. A restart forgets everything,
-//! so producers deliver again (at least once) rather than lose a state block.
+//! A deliver cookie belongs to one address, actor and producer and lives only in
+//! the daemon's store (`pull_cookies`); context generations, tool-call
+//! deduplication, waiting plans and slots stay in bounded memory. Every
+//! deliver-enabled daemon start durably opens a new run, and every generation
+//! and cookie version is `(run << 32) | tick`, so no cookie stored by an earlier
+//! run reports the same context: a restart makes producers deliver again (at
+//! least once) rather than lose a state block. A cookie is written by
+//! compare-and-set, only while the binding epoch, the context generation and the
+//! row version are still those the plan read, and `same_context` reports whether
+//! the stored cookie's epoch and generation are the current ones. An `ok`
+//! reply's cookie is written only after the matching `flushed` of the reply that
+//! carried all its items; an `empty` reply's cookie is written at once; shadow
+//! plans and system states write nothing. A cookie that cannot be read plans as
+//! absent, and one that cannot be written stays as it was. No registry or memory
+//! lock is held while the store is used.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bridge_core::Harness;
+use bridge_core::pull_cookies::{PullCookieWrite, StoredPullCookie};
 use bridge_core::service::log_event;
 use bridge_protocol::pull::{
     MAX_PULL_DEADLINE_MS, PullActor, PullCookie, PullCookieUpdate, PullEvent, PullLastDelivered,
@@ -83,7 +90,10 @@ use bridge_protocol::pull::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{ChannelRequest, ChannelResponse, ChannelState, client_gone, lock_registry, read_line};
+use super::{
+    ChannelRequest, ChannelResponse, ChannelState, Custody, client_gone, lock_registry, read_line,
+    with_custody,
+};
 use crate::registry::{ActorRole, HookAdmission, HookKind, HookPayload};
 
 /// The only pull offer version this daemon understands.
@@ -132,9 +142,6 @@ const MAX_ACTIVE_PLANS: usize = 64;
 
 /// Most addresses whose context generation and cookies are remembered.
 const MAX_ADDRESSES: usize = 1024;
-
-/// Most cookies remembered for one address (actors times producers).
-const MAX_COOKIES_PER_ADDRESS: usize = 64;
 
 /// Most tool calls remembered for one-shot deduplication.
 const MAX_SEEN_CALLS: usize = 4096;
@@ -990,6 +997,9 @@ fn hex(bytes: &[u8]) -> String {
 /// (empty for events without one).
 type ActorEvent = (String, String, &'static str, String);
 
+/// Largest tick of one run: the low half of a generation or cookie version.
+const CLOCK_LIMIT: u64 = u32::MAX as u64;
+
 /// Bounded in-memory pull bookkeeping; never persisted, never holds item text.
 #[derive(Default)]
 struct Memory {
@@ -1001,21 +1011,32 @@ struct Memory {
     seen_order: VecDeque<ActorEvent>,
     /// The same tool calls for lookup.
     seen: HashSet<ActorEvent>,
-    /// Context generation and cookies by canonical address.
+    /// Context generation by canonical address.
     addresses: HashMap<String, AddressMemory>,
+    /// The durable run of this daemon start; zero without a deliver store.
+    run: u64,
     /// Monotonic counter for generations, cookie versions and recency.
     clock: u64,
+    /// Set once the clock can no longer advance: a generation could repeat,
+    /// so nothing more is planned or written.
+    exhausted: bool,
 }
 
 impl Memory {
-    /// Advances and returns the clock.
+    /// Advances the clock and returns it under this run, `(run << 32) | tick`,
+    /// which stays within a signed 64-bit integer for any run the store issues.
+    /// A spent clock marks the memory exhausted and repeats its last value.
     fn tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
+        if self.clock >= CLOCK_LIMIT {
+            self.exhausted = true;
+        } else {
+            self.clock += 1;
+        }
+        (self.run << 32) | self.clock
     }
 
     /// The memory of `address`, created at the current clock (evicting the least
-    /// recently used address, with its cookies, beyond the bound) and touched.
+    /// recently used address beyond the bound) and touched.
     fn address(&mut self, address: &str) -> &mut AddressMemory {
         let now = self.tick();
         if !self.addresses.contains_key(address) && self.addresses.len() >= MAX_ADDRESSES {
@@ -1034,7 +1055,6 @@ impl Memory {
             .or_insert_with(|| AddressMemory {
                 generation: now,
                 used: now,
-                cookies: HashMap::new(),
             });
         memory.used = now;
         memory
@@ -1059,70 +1079,6 @@ struct AddressMemory {
     generation: u64,
     /// Recency for eviction.
     used: u64,
-    /// Stored cookies by native actor id and producer.
-    cookies: HashMap<(String, String), CookieEntry>,
-}
-
-impl AddressMemory {
-    /// Applies one cookie write if the generation and the cookie version are
-    /// still those its plan read; reports whether it applied.
-    fn write(&mut self, commit: Commit, version: u64) -> bool {
-        let Commit {
-            actor,
-            producer,
-            read,
-            update,
-            epoch,
-            generation,
-            ..
-        } = commit;
-        let key = (actor, producer);
-        if self.generation != generation
-            || self.cookies.get(&key).map(|entry| entry.version) != read
-        {
-            return false;
-        }
-        match update {
-            PullCookieUpdate::Replace(cookie) => {
-                self.cookies.insert(
-                    key,
-                    CookieEntry {
-                        cookie,
-                        epoch,
-                        generation,
-                        version,
-                    },
-                );
-                if self.cookies.len() > MAX_COOKIES_PER_ADDRESS {
-                    let oldest = self
-                        .cookies
-                        .iter()
-                        .min_by_key(|(_, entry)| entry.version)
-                        .map(|(key, _)| key.clone());
-                    if let Some(oldest) = oldest {
-                        self.cookies.remove(&oldest);
-                    }
-                }
-            }
-            PullCookieUpdate::Clear => {
-                self.cookies.remove(&key);
-            }
-            PullCookieUpdate::Keep => {}
-        }
-        true
-    }
-}
-
-/// One stored producer cookie.
-struct CookieEntry {
-    /// The cookie.
-    cookie: PullCookie,
-    /// Binding epoch of the plan that stored it.
-    epoch: u64,
-    /// Context generation of the plan that stored it.
-    generation: u64,
-    /// Compare-and-set version.
-    version: u64,
 }
 
 /// One cookie write, applied by compare-and-set on what its plan read.
@@ -1144,11 +1100,15 @@ pub(crate) struct Commit {
     generation: u64,
 }
 
-/// Daemon pull state: the immutable configuration and its bounded memory.
+/// Daemon pull state: the immutable configuration, its cookie store and its
+/// bounded memory.
 pub(crate) struct PullState {
     /// The validated configuration.
     config: PullConfig,
-    /// Deliver bookkeeping behind one short lock, never held across I/O.
+    /// The daemon's store of deliver cookies; `None` for a system state.
+    custody: Option<Arc<dyn Custody>>,
+    /// Deliver bookkeeping behind one short lock, never held across I/O or a
+    /// store call.
     memory: Mutex<Memory>,
     /// Independent planning and context history for observational requests.
     shadow: Mutex<Memory>,
@@ -1165,17 +1125,39 @@ struct SystemShadow {
 }
 
 impl PullState {
-    /// Fresh state for `config`.
-    pub(crate) fn new(config: PullConfig) -> Self {
+    /// Fresh state for `config` over the daemon's store. With a deliver
+    /// generation configured it durably opens a new run first, and fails when
+    /// that cannot be recorded.
+    pub(crate) fn new(config: PullConfig, custody: Arc<dyn Custody>) -> Result<Self, String> {
+        let run = if config.deliver.is_empty() {
+            0
+        } else {
+            with_custody(custody.as_ref(), |storage| storage.begin_pull_run())
+                .ok_or_else(|| "custody unavailable".to_string())?
+                .map_err(|error| error.to_string())?
+        };
+        Ok(Self::build(config, Some(custody), run))
+    }
+
+    /// A state of `run` with empty memory.
+    fn build(config: PullConfig, custody: Option<Arc<dyn Custody>>, run: u64) -> Self {
+        let memory = || {
+            Mutex::new(Memory {
+                run,
+                ..Memory::default()
+            })
+        };
         PullState {
             config,
-            memory: Mutex::new(Memory::default()),
-            shadow: Mutex::new(Memory::default()),
+            custody,
+            memory: memory(),
+            shadow: memory(),
             system: None,
         }
     }
 
-    /// Creates system state only for a shadow-only configuration.
+    /// Creates system state only for a shadow-only configuration; it has no
+    /// cookie store.
     #[cfg(target_os = "linux")]
     pub(crate) fn system_shadow(
         config: PullConfig,
@@ -1183,12 +1165,56 @@ impl PullState {
         active: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self, &'static str> {
         config.require_shadow_only()?;
-        let mut state = Self::new(config);
+        let mut state = Self::build(config, None, 0);
         state.system = Some(SystemShadow {
             active: Box::new(active),
             drain_budget,
         });
         Ok(state)
+    }
+
+    /// A state over its own in-memory store.
+    #[cfg(test)]
+    fn in_memory(config: PullConfig) -> Self {
+        let storage = bridge_core::Storage::open_in_memory(bridge_core::Limits::new(64)).unwrap();
+        Self::new(config, Arc::new(Mutex::new(storage))).unwrap()
+    }
+
+    /// Selects, loads and plans in the order `serve` does.
+    #[cfg(test)]
+    fn plan_now(
+        &self,
+        harness: Harness,
+        admission: &HookAdmission,
+        payload: &HookPayload,
+        ask: PullAsk,
+        epoch: u64,
+    ) -> Option<Planned<'_>> {
+        let (mode, _) = self.select(harness, admission, payload, ask)?;
+        let stored = match mode {
+            PullMode::Deliver => self.load_cookies(admission),
+            PullMode::Shadow => Vec::new(),
+        };
+        self.plan(harness, admission, payload, ask, epoch, &stored)
+    }
+
+    /// The stored cookie rows of the admitted actor. A store that cannot be
+    /// read yields none, so producers are asked again and their commits cannot
+    /// overwrite a row they did not read.
+    fn load_cookies(&self, admission: &HookAdmission) -> Vec<StoredPullCookie> {
+        let address = admission.address.to_canonical_string();
+        let loaded = self.custody.as_ref().and_then(|custody| {
+            with_custody(custody.as_ref(), |storage| {
+                storage.pull_cookies(&address, &admission.native_id)
+            })
+        });
+        match loaded {
+            Some(Ok(rows)) => rows,
+            _ => {
+                log_event("warn", "pull_store_unavailable", &[("code", "read")]);
+                Vec::new()
+            }
+        }
     }
 
     /// The memory for one mode, isolated from the other mode's slots and cookies.
@@ -1255,26 +1281,17 @@ impl PullState {
         }
     }
 
-    /// Plans pull for one admitted hook whose binding grants inject at `epoch`,
-    /// or returns `None` to serve the hook as without pull: the offer's
-    /// generation is not configured, the harness, event, role or tool has no
-    /// producer, a tool event lacks its call id, less than the shortest plan
-    /// is left of the event's ceiling since accept and after the offer's
-    /// reported `spent_ms` (which only ever shrinks a plan), the plan capacity is
-    /// exhausted, the same actor event already waits, or the tool call was
-    /// planned before. A root admission whose payload marks a child context
-    /// gets no plan, so a child session never reaches a root-only producer.
-    /// A projecting (`search_v1` or `run_bind_v1`) producer is planned only
-    /// with a nonblank call id, and its entry names the reserved selectors of
-    /// the current tool. Payload content is never compared.
-    pub(crate) fn plan(
+    /// The mode and producers of one admitted hook, in plan order, or `None`
+    /// when the offer's generation is not configured, a root payload marks a
+    /// child context, planning is inactive or the harness, event, role or tool
+    /// has no producer.
+    fn select(
         &self,
         harness: Harness,
         admission: &HookAdmission,
         payload: &HookPayload,
         ask: PullAsk,
-        epoch: u64,
-    ) -> Option<Planned<'_>> {
+    ) -> Option<(PullMode, Vec<&Producer>)> {
         if admission.role == ActorRole::Root && ask.child_marked {
             log_event("warn", "pull_skipped", &[("code", "child_marker_mismatch")]);
             return None;
@@ -1290,18 +1307,7 @@ impl PullState {
         if !self.active() {
             return None;
         }
-        let harness_name = harness.as_str();
-        let ceiling = self.event_ceiling(harness, admission.kind)?;
-        let drain_ms = if mode == PullMode::Shadow && admission.drain.is_some() {
-            self.system.as_ref().map_or(0, |system| {
-                u32::try_from(system.drain_budget.as_millis())
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(SHADOW_DRAIN_SLACK_MS)
-            })
-        } else {
-            0
-        };
-        let ceiling = ceiling.saturating_sub(drain_ms).min(MAX_PULL_DEADLINE_MS);
+        self.event_ceiling(harness, admission.kind)?;
         let root = admission.role == ActorRole::Root;
         let selected: Vec<&Producer> = self
             .config
@@ -1309,7 +1315,7 @@ impl PullState {
             .iter()
             .filter(|producer| {
                 producer.serves(
-                    harness_name,
+                    harness.as_str(),
                     admission.kind,
                     root,
                     payload.tool_name.as_deref(),
@@ -1324,9 +1330,45 @@ impl PullState {
             })
             .take(MAX_PLAN_PULLS)
             .collect();
-        if selected.is_empty() {
-            return None;
-        }
+        (!selected.is_empty()).then_some((mode, selected))
+    }
+
+    /// Plans pull for one admitted hook whose binding grants inject at `epoch`,
+    /// or returns `None` to serve the hook as without pull: the offer's
+    /// generation is not configured, the harness, event, role or tool has no
+    /// producer, a tool event lacks its call id, less than the shortest plan
+    /// is left of the event's ceiling since accept and after the offer's
+    /// reported `spent_ms` (which only ever shrinks a plan), the plan capacity is
+    /// exhausted, the same actor event already waits, or the tool call was
+    /// planned before. A root admission whose payload marks a child context
+    /// gets no plan, so a child session never reaches a root-only producer.
+    /// A projecting (`search_v1` or `run_bind_v1`) producer is planned only
+    /// with a nonblank call id, and its entry names the reserved selectors of
+    /// the current tool. Payload content is never compared. `stored` holds the
+    /// actor's cookie rows loaded before this call (none for a shadow plan).
+    pub(crate) fn plan(
+        &self,
+        harness: Harness,
+        admission: &HookAdmission,
+        payload: &HookPayload,
+        ask: PullAsk,
+        epoch: u64,
+        stored: &[StoredPullCookie],
+    ) -> Option<Planned<'_>> {
+        let (mode, selected) = self.select(harness, admission, payload, ask)?;
+        let harness_name = harness.as_str();
+        let ceiling = self.event_ceiling(harness, admission.kind)?;
+        let drain_ms = if mode == PullMode::Shadow && admission.drain.is_some() {
+            self.system.as_ref().map_or(0, |system| {
+                u32::try_from(system.drain_budget.as_millis())
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(SHADOW_DRAIN_SLACK_MS)
+            })
+        } else {
+            0
+        };
+        let ceiling = ceiling.saturating_sub(drain_ms).min(MAX_PULL_DEADLINE_MS);
+        let root = admission.role == ActorRole::Root;
         // A tool event without its call id cannot be deduplicated, and its
         // one-shot texts must never repeat.
         let call = if is_tool_event(admission.kind) {
@@ -1356,12 +1398,20 @@ impl PullState {
         let mut pulls = Vec::new();
         let mut versions = Vec::new();
         let mut memory = self.mode_memory(mode);
-        let entry = memory.address(&address);
-        let generation = entry.generation;
+        let generation = memory.address(&address).generation;
+        let exhausted = memory.exhausted;
+        drop(memory);
+        if exhausted {
+            log_event("warn", "pull_skipped", &[("code", "clock_exhausted")]);
+            return None;
+        }
         for producer in selected {
-            let stored = entry
-                .cookies
-                .get(&(admission.native_id.clone(), producer.name.clone()));
+            let row = stored.iter().find(|row| row.producer == producer.name);
+            // A tombstone or an invalid row reads as no cookie but keeps its
+            // version for the compare-and-set.
+            let cookie = row
+                .and_then(|row| row.cookie.as_deref())
+                .and_then(|text| PullCookie::new(text).ok());
             let request = PullRequestV1 {
                 protocol: PullProtocol::V1,
                 request_id: format!("{event_key}:{}", producer.name),
@@ -1378,14 +1428,14 @@ impl PullState {
                     role: if root { "root" } else { "child" }.into(),
                     context_gen: generation,
                 },
-                last_delivered: stored.map(|stored| PullLastDelivered {
-                    cookie: Some(stored.cookie.clone()),
-                    same_context: stored.epoch == epoch && stored.generation == generation,
+                last_delivered: row.zip(cookie).map(|(row, cookie)| PullLastDelivered {
+                    cookie: Some(cookie),
+                    same_context: row.epoch == epoch && row.generation == generation,
                 }),
                 native: serde_json::Map::new(),
             };
             if request.validate().is_ok() {
-                versions.push(stored.map(|stored| stored.version));
+                versions.push(row.map(|row| row.version));
                 pulls.push(PlannedPull {
                     producer: producer.name.clone(),
                     argv: producer.argv[harness_name].clone(),
@@ -1394,7 +1444,6 @@ impl PullState {
                 });
             }
         }
-        drop(memory);
         let deadline_ms = pulls.iter().map(|pull| pull.request.deadline_ms).max()?;
         Some(Planned {
             slot,
@@ -1447,21 +1496,57 @@ impl PullState {
 
     /// Writes cookies by compare-and-set: each only while the binding epoch
     /// (`current_epoch`, read now), the address's context generation and the
-    /// cookie version are still those its plan read. A conflict leaves the
-    /// stored cookie as it is, so the producer answers again later.
+    /// stored row's version are still those its plan read. A conflict leaves
+    /// the stored cookie as it is, so the producer answers again later; so does
+    /// a store that cannot be written. All `commits` are of one address. The
+    /// memory lock is released before the store is used, and each row keeps the
+    /// epoch and generation it was earned in, so a late write never reports the
+    /// same context.
     pub(crate) fn commit(&self, commits: Vec<Commit>, current_epoch: Option<u64>) {
-        let mut conflicts = 0usize;
+        let total = commits.len();
+        let mut address = None;
+        let mut writes = Vec::with_capacity(total);
         let mut memory = self.memory();
         for commit in commits {
             let version = memory.tick();
-            let applied = current_epoch == Some(commit.epoch)
+            let current = !memory.exhausted
+                && current_epoch == Some(commit.epoch)
                 && memory
                     .addresses
-                    .get_mut(&commit.address)
-                    .is_some_and(|address| address.write(commit, version));
-            conflicts += usize::from(!applied);
+                    .get(&commit.address)
+                    .is_some_and(|entry| entry.generation == commit.generation);
+            if !current {
+                continue;
+            }
+            let cookie = match commit.update {
+                PullCookieUpdate::Replace(cookie) => Some(cookie.as_str().to_owned()),
+                PullCookieUpdate::Clear => None,
+                PullCookieUpdate::Keep => continue,
+            };
+            address = Some(commit.address);
+            writes.push(PullCookieWrite {
+                actor: commit.actor,
+                producer: commit.producer,
+                read: commit.read,
+                cookie,
+                epoch: commit.epoch,
+                generation: commit.generation,
+                version,
+            });
         }
         drop(memory);
+        let mut conflicts = total - writes.len();
+        if let Some(address) = address {
+            let written = self.custody.as_ref().and_then(|custody| {
+                with_custody(custody.as_ref(), |storage| {
+                    storage.commit_pull_cookies(&address, &writes)
+                })
+            });
+            match written {
+                Some(Ok(refused)) => conflicts += refused,
+                _ => log_event("warn", "pull_store_unavailable", &[("code", "write")]),
+            }
+        }
         if conflicts > 0 {
             log_event(
                 "info",
@@ -1920,8 +2005,7 @@ pub(super) enum Step {
     Abandoned,
 }
 
-/// Runs the pull part of one admitted hook on its connection: records context
-/// replacement, plans when the configuration, the offer and the binding's
+/// Runs the pull part of one admitted hook on its connection: plans when the configuration, the offer and the binding's
 /// inject capability allow it, and exchanges the plan. Holds no registry or
 /// storage lock while it waits.
 pub(super) fn serve(
@@ -1936,14 +2020,21 @@ pub(super) fn serve(
     let Some(pull) = state.pull.as_deref() else {
         return Step::Plain;
     };
-    pull.observe(admission);
-    let Some((ask, admitted_epoch)) = offer else {
+    let Some((ask, admitted_epoch @ Some(_))) = offer else {
         return Step::Plain;
+    };
+    // The store is read between the two registry locks, never under one.
+    let Some((mode, _)) = pull.select(harness, admission, payload, ask) else {
+        return Step::Plain;
+    };
+    let stored = match mode {
+        PullMode::Deliver => pull.load_cookies(admission),
+        PullMode::Shadow => Vec::new(),
     };
     let registry = lock_registry(&state.registry);
     let Some(planned) = registry
         .current_inject_epoch(&admission.address, admitted_epoch)
-        .and_then(|epoch| pull.plan(harness, admission, payload, ask, epoch))
+        .and_then(|epoch| pull.plan(harness, admission, payload, ask, epoch, &stored))
     else {
         return Step::Plain;
     };
@@ -2283,10 +2374,10 @@ mod tests {
         ] {
             assert_eq!(offer_of(&invalid), None);
         }
-        let state = PullState::new(config());
+        let state = PullState::in_memory(config());
         let admission = admission(HookKind::UserPromptSubmit, "s1");
         let planned = state
-            .plan(
+            .plan_now(
                 Harness::CLAUDE_CODE,
                 &admission,
                 &payload(HookKind::UserPromptSubmit, None),
@@ -2459,11 +2550,11 @@ argv.claude-code = ["{exe}", "memory"]
     /// clamped deadlines and per-event keys, and never include OpenCode.
     #[test]
     fn planning_selects_orders_and_bounds() {
-        let state = PullState::new(config());
+        let state = PullState::in_memory(config());
         let ups = payload(HookKind::UserPromptSubmit, None);
         let root = admission(HookKind::UserPromptSubmit, "s1");
         let planned = state
-            .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+            .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
             .unwrap();
         let plan = planned.plan();
         let names: Vec<_> = plan.pulls.iter().map(|p| p.producer.as_str()).collect();
@@ -2490,7 +2581,7 @@ argv.claude-code = ["{exe}", "memory"]
             ..deliver()
         };
         let planned = state
-            .plan(Harness::CLAUDE_CODE, &root, &ups, shadow, 3)
+            .plan_now(Harness::CLAUDE_CODE, &root, &ups, shadow, 3)
             .unwrap();
         assert!(
             planned
@@ -2509,24 +2600,24 @@ argv.claude-code = ["{exe}", "memory"]
         };
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, unknown, 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, unknown, 3)
                 .is_none()
         );
         assert!(
             state
-                .plan(Harness::OPENCODE, &root, &ups, deliver(), 3)
+                .plan_now(Harness::OPENCODE, &root, &ups, deliver(), 3)
                 .is_none()
         );
         let stop = admission(HookKind::Stop, "s1");
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &stop, &ups, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &stop, &ups, deliver(), 3)
                 .is_none()
         );
         let pre = payload(HookKind::PreToolUse, Some("call-1"));
         let child = admission(HookKind::PreToolUse, "agent-7");
         let planned = state
-            .plan(Harness::CLAUDE_CODE, &child, &pre, deliver(), 3)
+            .plan_now(Harness::CLAUDE_CODE, &child, &pre, deliver(), 3)
             .unwrap();
         assert_eq!(planned.plan().pulls[0].producer, "nudge");
         assert_eq!(planned.plan().pulls[0].request.actor.role, "child");
@@ -2535,7 +2626,7 @@ argv.claude-code = ["{exe}", "memory"]
         let child_ups = admission(HookKind::UserPromptSubmit, "agent-7");
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &child_ups, &ups, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &child_ups, &ups, deliver(), 3)
                 .is_none()
         );
         let mut bash = payload(HookKind::PreToolUse, Some("call-2"));
@@ -2543,13 +2634,13 @@ argv.claude-code = ["{exe}", "memory"]
         let root_pre = admission(HookKind::PreToolUse, "s1");
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &root_pre, &bash, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root_pre, &bash, deliver(), 3)
                 .is_none()
         );
         let no_call = payload(HookKind::PreToolUse, None);
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &root_pre, &no_call, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root_pre, &no_call, deliver(), 3)
                 .is_none()
         );
         // A payload marking a child context never reaches a root plan, whatever
@@ -2560,13 +2651,13 @@ argv.claude-code = ["{exe}", "memory"]
         };
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, marked, 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, marked, 3)
                 .is_none()
         );
         let pre = payload(HookKind::PreToolUse, Some("call-3"));
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &child, &pre, marked, 3)
+                .plan_now(Harness::CLAUDE_CODE, &child, &pre, marked, 3)
                 .is_some()
         );
         assert_eq!(state.memory().active, 0);
@@ -2577,12 +2668,12 @@ argv.claude-code = ["{exe}", "memory"]
     /// identical later prompt is planned again, never treated as a duplicate.
     #[test]
     fn exchange_delivers_and_commits_on_flush() {
-        let state = PullState::new(config());
+        let state = PullState::in_memory(config());
         let ups = payload(HookKind::UserPromptSubmit, None);
         let root = admission(HookKind::UserPromptSubmit, "s1");
         let plan = || {
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                 .unwrap()
         };
         let pulled = play(plan(), Some(3), |plan| {
@@ -2644,7 +2735,7 @@ argv.claude-code = ["{exe}", "memory"]
         let nudge = |actor: &HookAdmission, call: &str| {
             let pre = payload(HookKind::PreToolUse, Some(call));
             state
-                .plan(Harness::CLAUDE_CODE, actor, &pre, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, actor, &pre, deliver(), 3)
                 .unwrap()
         };
         let pulled = play(nudge(&root_pre, "call-7"), Some(3), |plan| {
@@ -2683,7 +2774,7 @@ argv.claude-code = ["{exe}", "memory"]
         }
         // A different epoch, then a root SessionStart, report a new context.
         let other_epoch = state
-            .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 4)
+            .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 4)
             .unwrap();
         assert!(
             !other_epoch.plan().pulls[0]
@@ -2721,17 +2812,17 @@ argv.claude-code = ["{exe}", "memory"]
     /// whose items do not all fit is dropped whole and not committed.
     #[test]
     fn exchange_keeps_authority_budget_and_shadow_rules() {
-        let state = PullState::new(config());
+        let state = PullState::in_memory(config());
         let ups = payload(HookKind::UserPromptSubmit, None);
         let root = admission(HookKind::UserPromptSubmit, "s1");
         let plan = |offer| {
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, offer, 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, offer, 3)
                 .unwrap()
         };
         let stored = |state: &PullState| {
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                 .unwrap()
                 .plan()
                 .pulls
@@ -2782,10 +2873,10 @@ argv.claude-code = ["{exe}", "memory"]
         assert_eq!(stored(&state), [false, true]);
         let mut small = config();
         small.budget = 8;
-        let state = PullState::new(small);
+        let state = PullState::in_memory(small);
         let pulled = play(
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                 .unwrap(),
             Some(3),
             |plan| {
@@ -2812,10 +2903,10 @@ argv.claude-code = ["{exe}", "memory"]
     /// writes are compare-and-set.
     #[test]
     fn exchange_fails_closed_and_deduplicates() {
-        let state = PullState::new(config());
+        let state = PullState::in_memory(config());
         let ups = payload(HookKind::UserPromptSubmit, None);
         let root = admission(HookKind::UserPromptSubmit, "s1");
-        let plan = || state.plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3);
+        let plan = || state.plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3);
         assert!(play(plan().unwrap(), Some(3), |_| None).is_none());
         assert!(
             play(plan().unwrap(), Some(3), |plan| {
@@ -2839,16 +2930,16 @@ argv.claude-code = ["{exe}", "memory"]
         let pre = payload(HookKind::PreToolUse, Some("call-1"));
         let root_pre = admission(HookKind::PreToolUse, "s1");
         let once = state
-            .plan(Harness::CLAUDE_CODE, &root_pre, &pre, deliver(), 3)
+            .plan_now(Harness::CLAUDE_CODE, &root_pre, &pre, deliver(), 3)
             .unwrap();
         let parallel = payload(HookKind::PreToolUse, Some("call-2"));
         let other = state
-            .plan(Harness::CLAUDE_CODE, &root_pre, &parallel, deliver(), 3)
+            .plan_now(Harness::CLAUDE_CODE, &root_pre, &parallel, deliver(), 3)
             .unwrap();
         drop((once, other));
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &root_pre, &pre, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root_pre, &pre, deliver(), 3)
                 .is_none()
         );
         let first = plan().unwrap();
@@ -2888,7 +2979,7 @@ argv.claude-code = ["{exe}", "memory"]
     /// tool call plannable.
     #[test]
     fn planning_counts_the_time_since_accept() {
-        let state = PullState::new(config());
+        let state = PullState::in_memory(config());
         let ups = payload(HookKind::UserPromptSubmit, None);
         let root = admission(HookKind::UserPromptSubmit, "s1");
         let spent = |ms: u64| PullAsk {
@@ -2900,7 +2991,7 @@ argv.claude-code = ["{exe}", "memory"]
         // A 6500 ms ceiling with 5000 ms spent leaves at most 1500 ms for runs
         // the producers would otherwise get 2500 ms for.
         let planned = state
-            .plan(Harness::CLAUDE_CODE, &root, &ups, spent(5000), 3)
+            .plan_now(Harness::CLAUDE_CODE, &root, &ups, spent(5000), 3)
             .unwrap();
         let plan = planned.plan();
         assert!(plan.deadline_ms <= 1500, "{}", plan.deadline_ms);
@@ -2912,19 +3003,19 @@ argv.claude-code = ["{exe}", "memory"]
         drop(planned);
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, spent(6450), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, spent(6450), 3)
                 .is_none()
         );
         let pre = payload(HookKind::PreToolUse, Some("call-1"));
         let root_pre = admission(HookKind::PreToolUse, "s1");
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &root_pre, &pre, spent(3500), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root_pre, &pre, spent(3500), 3)
                 .is_none()
         );
         assert_eq!(state.memory().active, 0);
         let fresh = state
-            .plan(Harness::CLAUDE_CODE, &root_pre, &pre, deliver(), 3)
+            .plan_now(Harness::CLAUDE_CODE, &root_pre, &pre, deliver(), 3)
             .unwrap();
         assert_eq!(fresh.plan().deadline_ms, 2500);
     }
@@ -2937,7 +3028,7 @@ argv.claude-code = ["{exe}", "memory"]
     /// report (a first offer) planning is unchanged.
     #[test]
     fn a_busy_retry_plans_only_what_the_host_has_left() {
-        let state = PullState::new(config());
+        let state = PullState::in_memory(config());
         let ups = payload(HookKind::UserPromptSubmit, None);
         let root = admission(HookKind::UserPromptSubmit, "s1");
         let ask = |spent_ms: Option<u64>, since_ms: u64| PullAsk {
@@ -2947,7 +3038,7 @@ argv.claude-code = ["{exe}", "memory"]
                 .unwrap(),
             ..deliver()
         };
-        let plan = |ask: PullAsk| state.plan(Harness::CLAUDE_CODE, &root, &ups, ask, 3);
+        let plan = |ask: PullAsk| state.plan_now(Harness::CLAUDE_CODE, &root, &ups, ask, 3);
         let left = |planned: &Planned<'_>| planned.plan().deadline_ms;
         // Legacy control: the producers' 2500 ms within the 6500 ms ceiling.
         let first = ask(None, 0);
@@ -3121,7 +3212,7 @@ argv.claude-code = ["{exe}", "memory"]
                 let served: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let hook = serde_json::from_value(served["payload"].clone()).unwrap();
                 let ask = ask_of(&served, accepted).unwrap();
-                let planned = state.plan(Harness::CLAUDE_CODE, &root, &hook, ask, 3);
+                let planned = state.plan_now(Harness::CLAUDE_CODE, &root, &hook, ask, 3);
                 let planned = planned.unwrap();
                 let shape = (planned.plan().deadline_ms, planned.budget_end);
                 let pulled = planned.exchange(&mut reader, &mut writer, || Some(3));
@@ -3170,7 +3261,7 @@ argv.claude-code = ["{exe}", "memory"]
         let dir = private_dir();
         let (sink, mut channel) = queued_channel();
         let config = recording_config(&dir.join("request"));
-        channel.pull = Some(Arc::new(PullState::new(config)));
+        channel.pull = Some(Arc::new(PullState::in_memory(config)));
         let seen = stand_in(&channel, &dir, First::RefusedBusy(BUSY_MS));
         let told = told_deadline(&dir.join("request"));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3200,7 +3291,7 @@ argv.claude-code = ["{exe}", "memory"]
         legacy["pull"].as_object_mut().unwrap().remove("spent_ms");
         let hook = serde_json::from_value(legacy["payload"].clone()).unwrap();
         let ask = ask_of(&legacy, Instant::now()).unwrap();
-        let unreported = state.plan(Harness::CLAUDE_CODE, &draining(), &hook, ask, 3);
+        let unreported = state.plan_now(Harness::CLAUDE_CODE, &draining(), &hook, ask, 3);
         let full = u64::from(unreported.unwrap().plan().deadline_ms);
         assert_eq!(full, CEILING_MS);
         assert!(spent + full > CEILING_MS + REPORT_MARGIN_MS);
@@ -3222,7 +3313,7 @@ argv.claude-code = ["{exe}", "memory"]
         let dir = private_dir();
         let (sink, mut channel) = queued_channel();
         let config = recording_config(&dir.join("request"));
-        channel.pull = Some(Arc::new(PullState::new(config)));
+        channel.pull = Some(Arc::new(PullState::in_memory(config)));
         let seen = stand_in(&channel, &dir, First::AcceptedLate(QUEUED_MS));
         let told = told_deadline(&dir.join("request"));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3262,7 +3353,7 @@ argv.claude-code = ["{exe}", "memory"]
         let dir = private_dir();
         let (sink, mut channel) = queued_channel();
         let config = recording_config(&dir.join("request"));
-        channel.pull = Some(Arc::new(PullState::new(config)));
+        channel.pull = Some(Arc::new(PullState::in_memory(config)));
         let seen = stand_in(&channel, &dir, First::AcceptedLate(QUEUED_MS));
         let producer_started = dir.join("request").exists();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3351,7 +3442,7 @@ argv.claude-code = ["{exe}", "memory"]
             custody: Arc::new(LateCustody::default()),
             delivery: sink,
             timing: DispatchTiming::default(),
-            pull: Some(Arc::new(PullState::new(config()))),
+            pull: Some(Arc::new(PullState::in_memory(config()))),
             running: AtomicBool::new(true),
             active: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
@@ -3466,7 +3557,7 @@ argv.claude-code = ["{exe}", "memory"]
         let mut writer = daemon.try_clone().unwrap();
         let mut reader = BufReader::new(daemon);
         let planned = state
-            .plan(harness, &root, &payload(root.kind, None), ask, 3)
+            .plan_now(harness, &root, &payload(root.kind, None), ask, 3)
             .unwrap();
         assert!(!client_gone(&mut reader));
         hook.shutdown(std::net::Shutdown::Write).unwrap();
@@ -3503,7 +3594,7 @@ argv.claude-code = ["{exe}", "memory"]
     /// Standalone shadow treats an observed departure before plan write as terminal.
     #[test]
     fn standalone_shadow_departure_after_planning_skips_push() {
-        check_departure_after_planning(PullState::new(config()));
+        check_departure_after_planning(PullState::in_memory(config()));
     }
 
     /// System shadow treats an observed departure before plan write as terminal.
@@ -3534,7 +3625,7 @@ argv.claude-code = ["{exe}", "memory"]
                 ..deliver()
             };
             let mut planned = state
-                .plan(harness, &root, &payload(root.kind, None), ask, 3)
+                .plan_now(harness, &root, &payload(root.kind, None), ask, 3)
                 .unwrap();
             let mut window = state.shadow_window(harness, root.kind, ask);
             if case == "late" {
@@ -3619,12 +3710,6 @@ argv.claude-code = ["{exe}", "memory"]
             assert_eq!(sink.reserving.load(Ordering::SeqCst), 0);
             let shadow = state.mode_memory(PullMode::Shadow);
             assert_eq!(shadow.active, 0);
-            assert!(
-                shadow
-                    .addresses
-                    .values()
-                    .all(|address| address.cookies.is_empty())
-            );
             assert!(state.memory().addresses.is_empty());
         }
     }
@@ -3633,7 +3718,7 @@ argv.claude-code = ["{exe}", "memory"]
     #[test]
     fn standalone_shadow_keeps_its_original_reply_path() {
         check_shadow_completion(
-            PullState::new(config()),
+            PullState::in_memory(config()),
             &[("valid", 1), ("late", 1), ("malformed", 1), ("departed", 1)],
         );
     }
@@ -3660,11 +3745,11 @@ argv.claude-code = ["{exe}", "memory"]
     /// Either mode can plan the same tool call once, independently.
     #[test]
     fn shadow_and_deliver_deduplicate_independently() {
-        let state = PullState::new(config());
+        let state = PullState::in_memory(config());
         let admission = admission(HookKind::PreToolUse, "s1");
         let payload = payload(admission.kind, Some("Grep"));
         let plan = |generation| {
-            state.plan(
+            state.plan_now(
                 Harness::CLAUDE_CODE,
                 &admission,
                 &payload,
@@ -3706,9 +3791,13 @@ argv.claude-code = ["{exe}", "memory"]
             ..deliver()
         };
         let inactive = PullState::system_shadow(config.clone(), rpc, || false).unwrap();
-        assert!(inactive.plan(harness, &root, &payload, ask, 3).is_none());
+        assert!(
+            inactive
+                .plan_now(harness, &root, &payload, ask, 3)
+                .is_none()
+        );
         let state = PullState::system_shadow(config, rpc, || true).unwrap();
-        let planned = state.plan(harness, &root, &payload, ask, 3).unwrap();
+        let planned = state.plan_now(harness, &root, &payload, ask, 3).unwrap();
         assert_eq!(
             planned.budget_end,
             ask.accepted + Duration::from_millis(1250)
@@ -3725,7 +3814,7 @@ argv.claude-code = ["{exe}", "memory"]
         nearly_spent.offer.spent_ms = Some(5000);
         assert!(
             state
-                .plan(harness, &root, &payload, nearly_spent, 3)
+                .plan_now(harness, &root, &payload, nearly_spent, 3)
                 .is_none()
         );
         assert!(
@@ -3751,7 +3840,7 @@ argv.claude-code = ["{exe}", "memory"]
         let root = draining();
         let plan = || {
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                 .unwrap()
         };
         let results = |planned: &Planned<'_>| {
@@ -4269,7 +4358,7 @@ argv.claude-code = ["{exe}", "memory"]
         let root = draining();
         let plan = || {
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                 .unwrap()
         };
         let mut planned = plan();
@@ -4383,7 +4472,7 @@ argv.claude-code = ["{exe}", "memory"]
         let root = draining();
         let plan = || {
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                 .unwrap()
         };
         let peer = crate::os::PeerIdentity {
@@ -4519,7 +4608,7 @@ argv.claude-code = ["{exe}", "memory"]
         let root = draining();
         let plan = || {
             state
-                .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                 .unwrap()
         };
         let stored = || {
@@ -4741,7 +4830,7 @@ argv.claude-code = ["{exe}", "memory"]
             let root = draining();
             let plan = || {
                 state
-                    .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                    .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
                     .unwrap()
             };
             let stored = || {
@@ -4793,7 +4882,7 @@ argv.claude-code = ["{exe}", "memory"]
         let ups = payload(HookKind::UserPromptSubmit, None);
         let root = draining();
         let planned = state
-            .plan(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+            .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
             .unwrap();
         let accepted = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&accepted);
@@ -5115,7 +5204,7 @@ argv.codex = ["{exe}"]
     /// producers keep their fields; Bash and Grep share the producer's cookie.
     #[test]
     fn search_plans_match_the_hook_exactly() {
-        let state = PullState::new(PullConfig::parse(&search_toml(), 4242).unwrap());
+        let state = PullState::in_memory(PullConfig::parse(&search_toml(), 4242).unwrap());
         let root = admission(HookKind::PreToolUse, "s1");
         let native = |tool: &str, call: &str, input: serde_json::Value| {
             serde_json::json!({
@@ -5125,7 +5214,7 @@ argv.codex = ["{exe}"]
         };
         let plan_for = |harness: Harness, actor: &HookAdmission, value: &serde_json::Value| {
             let payload: HookPayload = serde_json::from_value(value.clone()).unwrap();
-            state.plan(harness, actor, &payload, deliver(), 3)
+            state.plan_now(harness, actor, &payload, deliver(), 3)
         };
         let fields = |planned: &Planned<'_>| -> Vec<Vec<String>> {
             planned
@@ -5238,17 +5327,17 @@ argv.codex = ["{exe}"]
             serde_json::from_value(native("Bash", "call-7", serde_json::json!({}))).unwrap();
         assert!(
             state
-                .plan(Harness::CLAUDE_CODE, &root, &payload, marked, 3)
+                .plan_now(Harness::CLAUDE_CODE, &root, &payload, marked, 3)
                 .is_none()
         );
         assert_eq!(state.memory().active, 0);
         // A configured `tool_name` is never repeated, which the hook refuses.
         let mut config = PullConfig::parse(&search_toml(), 4242).unwrap();
         config.producers[0].fields.insert(0, "tool_name".into());
-        let named = PullState::new(config);
+        let named = PullState::in_memory(config);
         let payload: HookPayload = serde_json::from_value(bash.clone()).unwrap();
         let planned = named
-            .plan(Harness::CLAUDE_CODE, &root, &payload, deliver(), 3)
+            .plan_now(Harness::CLAUDE_CODE, &root, &payload, deliver(), 3)
             .unwrap();
         assert_eq!(
             planned.plan().pulls[0].fields,
@@ -5538,8 +5627,8 @@ argv.codex = ["{exe}"]
     /// the plan, as the current hook does for an unknown selector.
     #[test]
     fn run_bind_plans_name_only_the_receipt_selector() {
-        let state = PullState::new(PullConfig::parse(&run_bind_toml(), 4242).unwrap());
-        let search = PullState::new(PullConfig::parse(&search_toml(), 4242).unwrap());
+        let state = PullState::in_memory(PullConfig::parse(&run_bind_toml(), 4242).unwrap());
+        let search = PullState::in_memory(PullConfig::parse(&search_toml(), 4242).unwrap());
         let claude = admission(HookKind::PostToolUse, "s1");
         let codex_address = bridge_core::NativeAddress::new(
             "host".to_owned(),
@@ -5569,10 +5658,13 @@ argv.codex = ["{exe}"]
         let plan_for = |harness: Harness, actor: &HookAdmission, ask: PullAsk, tool: &str| {
             calls.set(calls.get() + 1);
             let value = native("PostToolUse", tool, Some(&format!("call-{}", calls.get())));
-            (state.plan(harness, actor, &payload(&value), ask, 3), value)
+            (
+                state.plan_now(harness, actor, &payload(&value), ask, 3),
+                value,
+            )
         };
         let plan_claude = |actor: &HookAdmission, value: &serde_json::Value| {
-            state.plan(Harness::CLAUDE_CODE, actor, &payload(value), deliver(), 3)
+            state.plan_now(Harness::CLAUDE_CODE, actor, &payload(value), deliver(), 3)
         };
         let entries = |planned: &Planned<'_>| -> Vec<(String, Vec<String>)> {
             planned
@@ -5739,12 +5831,484 @@ argv.codex = ["{exe}"]
         .enumerate()
         {
             let value = native("PreToolUse", tool, Some(&format!("pre-{index}")));
-            let with = state.plan(harness, actor, &payload(&value), deliver(), 3);
-            let without = search.plan(harness, actor, &payload(&value), deliver(), 3);
+            let with = state.plan_now(harness, actor, &payload(&value), deliver(), 3);
+            let without = search.plan_now(harness, actor, &payload(&value), deliver(), 3);
             let with = with.map(|planned| entries(&planned));
             assert!(with.is_some(), "{tool}");
             assert_eq!(with, without.map(|planned| entries(&planned)), "{tool}");
         }
+        assert_eq!(state.memory().active, 0);
+    }
+
+    /// The store successive states share, as a daemon's store is across restarts.
+    fn shared_store() -> Arc<Mutex<bridge_core::Storage>> {
+        let limits = bridge_core::Limits::new(64);
+        Arc::new(Mutex::new(
+            bridge_core::Storage::open_in_memory(limits).unwrap(),
+        ))
+    }
+
+    /// A state of a new run over `store`.
+    fn new_run(store: &Arc<Mutex<bridge_core::Storage>>) -> PullState {
+        PullState::new(config(), Arc::clone(store) as Arc<dyn Custody>).unwrap()
+    }
+
+    /// The stored rows of `actor` at the address of session `session`.
+    fn stored_rows(
+        store: &Arc<Mutex<bridge_core::Storage>>,
+        actor: &HookAdmission,
+    ) -> Vec<StoredPullCookie> {
+        let address = actor.address.to_canonical_string();
+        let mut rows = store
+            .lock()
+            .unwrap()
+            .pull_cookies(&address, &actor.native_id)
+            .unwrap();
+        rows.sort_by(|a, b| a.producer.cmp(&b.producer));
+        rows
+    }
+
+    /// The first planned producer's request for `actor` at `epoch`.
+    fn first_request(state: &PullState, actor: &HookAdmission, epoch: u64) -> PullRequestV1 {
+        let call = is_tool_event(actor.kind).then(|| {
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+            format!("probe-{}", CALLS.fetch_add(1, Ordering::SeqCst))
+        });
+        state
+            .plan_now(
+                Harness::CLAUDE_CODE,
+                actor,
+                &payload(actor.kind, call.as_deref()),
+                deliver(),
+                epoch,
+            )
+            .unwrap()
+            .plan()
+            .pulls[0]
+            .request
+            .clone()
+    }
+
+    /// The cookie text and `same_context` the first producer of `actor` sees.
+    fn seen(state: &PullState, actor: &HookAdmission, epoch: u64) -> Option<(String, bool)> {
+        first_request(state, actor, epoch)
+            .last_delivered
+            .map(|last| (last.cookie.unwrap().as_str().to_owned(), last.same_context))
+    }
+
+    /// Delivers one item with `update` from the first producer of `actor` and
+    /// flushes it.
+    fn deliver_cookie(
+        state: &PullState,
+        actor: &HookAdmission,
+        call: Option<&str>,
+        epoch: u64,
+        update: PullCookieUpdate,
+    ) {
+        let planned = state
+            .plan_now(
+                Harness::CLAUDE_CODE,
+                actor,
+                &payload(actor.kind, call),
+                deliver(),
+                epoch,
+            )
+            .unwrap();
+        let pulled = play(planned, Some(epoch), |plan| {
+            Some(vec![reply(
+                &plan.pulls[0],
+                PullStatus::Ok,
+                &["item"],
+                update,
+            )])
+        })
+        .unwrap();
+        flush(state, pulled, epoch);
+    }
+
+    /// The root's prompt hook.
+    fn prompt_root() -> HookAdmission {
+        admission(HookKind::UserPromptSubmit, "s1")
+    }
+
+    #[test]
+    fn a_new_run_reports_a_new_context_until_a_new_commit() {
+        let store = shared_store();
+        let root = prompt_root();
+        deliver_cookie(&new_run(&store), &root, None, 3, cookie("m1"));
+        let second = new_run(&store);
+        assert_eq!(seen(&second, &root, 4), Some(("m1".into(), false)));
+        deliver_cookie(&second, &root, None, 4, cookie("m2"));
+        assert_eq!(seen(&second, &root, 4), Some(("m2".into(), true)));
+    }
+
+    /// A managed root can keep its endpoint epoch across a restart, so the
+    /// epoch alone never proves the context.
+    #[test]
+    fn the_same_endpoint_epoch_does_not_prove_the_context_across_runs() {
+        let store = shared_store();
+        let root = prompt_root();
+        let first = new_run(&store);
+        deliver_cookie(&first, &root, None, 3, cookie("m1"));
+        assert_eq!(seen(&first, &root, 3), Some(("m1".into(), true)));
+        drop(first);
+        let second = new_run(&store);
+        assert_eq!(seen(&second, &root, 3), Some(("m1".into(), false)));
+    }
+
+    #[test]
+    fn a_new_run_starts_above_every_earlier_generation_and_version() {
+        let store = shared_store();
+        let root = prompt_root();
+        let first = new_run(&store);
+        first.observe(&admission(HookKind::SessionStart, "s1"));
+        deliver_cookie(&first, &root, None, 3, cookie("m1"));
+        deliver_cookie(&first, &root, None, 3, cookie("m2"));
+        let highest = stored_rows(&store, &root)
+            .iter()
+            .map(|row| row.generation.max(row.version))
+            .max()
+            .unwrap()
+            .max(first_request(&first, &root, 3).actor.context_gen);
+        drop(first);
+        assert!(first_request(&new_run(&store), &root, 3).actor.context_gen > highest);
+    }
+
+    #[test]
+    fn a_session_start_between_plan_and_flush_refuses_the_write() {
+        let store = shared_store();
+        let state = new_run(&store);
+        let root = prompt_root();
+        let planned = state
+            .plan_now(
+                Harness::CLAUDE_CODE,
+                &root,
+                &payload(root.kind, None),
+                deliver(),
+                3,
+            )
+            .unwrap();
+        let pulled = play(planned, Some(3), |plan| {
+            Some(vec![reply(
+                &plan.pulls[0],
+                PullStatus::Ok,
+                &["item"],
+                cookie("m1"),
+            )])
+        })
+        .unwrap();
+        state.observe(&admission(HookKind::SessionStart, "s1"));
+        flush(&state, pulled, 3);
+        assert!(stored_rows(&store, &root).is_empty());
+    }
+
+    #[test]
+    fn shadow_and_system_states_touch_neither_table_nor_counter() {
+        let next_run = |store: &Arc<Mutex<bridge_core::Storage>>| {
+            store.lock().unwrap().begin_pull_run().unwrap()
+        };
+        let shadow = PullAsk {
+            offer: PullOffer {
+                generation: 11,
+                ..OFFER
+            },
+            ..deliver()
+        };
+        let exercise = |state: &PullState| {
+            let root = prompt_root();
+            let planned = state
+                .plan_now(
+                    Harness::CLAUDE_CODE,
+                    &root,
+                    &payload(root.kind, None),
+                    shadow,
+                    3,
+                )
+                .unwrap();
+            let pulled = play(planned, Some(3), |plan| {
+                Some(vec![reply(
+                    &plan.pulls[0],
+                    PullStatus::Ok,
+                    &["shadow"],
+                    cookie("s1"),
+                )])
+            })
+            .unwrap();
+            flush(state, pulled, 3);
+        };
+        // A deliver-capable daemon opened its one run; its shadow plans add
+        // no row and no further run.
+        let store = shared_store();
+        exercise(&new_run(&store));
+        assert!(stored_rows(&store, &prompt_root()).is_empty());
+        assert_eq!(next_run(&store), 2);
+        // A shadow-only daemon opens none.
+        let store = shared_store();
+        let mut only_shadow = config();
+        only_shadow.deliver.clear();
+        let state = PullState::new(only_shadow, Arc::clone(&store) as Arc<dyn Custody>).unwrap();
+        exercise(&state);
+        assert!(stored_rows(&store, &prompt_root()).is_empty());
+        assert_eq!(next_run(&store), 1);
+        #[cfg(target_os = "linux")]
+        {
+            let mut only_shadow = config();
+            only_shadow.deliver.clear();
+            let system =
+                PullState::system_shadow(only_shadow, Duration::from_secs(3), || true).unwrap();
+            assert!(system.custody.is_none());
+            exercise(&system);
+        }
+    }
+
+    /// Custody that requires the registry to be free on every call.
+    struct Unlocked {
+        /// The store.
+        store: Arc<Mutex<bridge_core::Storage>>,
+        /// The channel's registry.
+        registry: Arc<Mutex<Registry>>,
+        /// Calls made.
+        calls: AtomicUsize,
+    }
+
+    impl Custody for Unlocked {
+        /// Asserts the registry lock is free, then runs on the store.
+        fn run(&self, action: &mut dyn FnMut(&mut bridge_core::Storage)) -> bool {
+            assert!(
+                self.registry.try_lock().is_ok(),
+                "the cookie store was used under the registry lock"
+            );
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.store.run(action)
+        }
+    }
+
+    #[test]
+    fn the_cookie_store_is_never_used_under_the_registry_lock() {
+        let mut channel = channel(Arc::new(Sink::default()));
+        let custody = Arc::new(Unlocked {
+            store: shared_store(),
+            registry: Arc::clone(&channel.registry),
+            calls: AtomicUsize::new(0),
+        });
+        let state = PullState::new(config(), Arc::clone(&custody) as Arc<dyn Custody>).unwrap();
+        channel.pull = Some(Arc::new(state));
+        let admitted = draining();
+        lock_registry(&channel.registry).fixture_install_inject_binding(&admitted.address, 3);
+        let (daemon, hook) = UnixStream::pair().unwrap();
+        let mut writer = daemon.try_clone().unwrap();
+        let mut reader = BufReader::new(daemon);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut hook_in = BufReader::new(hook.try_clone().unwrap());
+                let mut hook = hook;
+                let HookReply::Plan(plan) = received(&mut hook_in) else {
+                    panic!("expected a plan");
+                };
+                let results = vec![
+                    reply(&plan.pulls[0], PullStatus::Ok, &["brief"], cookie("m1")),
+                    reply(&plan.pulls[1], PullStatus::Empty, &[], cookie("q1")),
+                ];
+                complete(&mut hook, &plan, results);
+                let HookReply::Channel(ChannelResponse::Inject { digest, .. }) =
+                    received(&mut hook_in)
+                else {
+                    panic!("expected inject");
+                };
+                hook.write_all(&flushed_line(&digest)).unwrap();
+                let _ = hook_in.read_to_end(&mut Vec::new());
+            });
+            let step = serve(
+                &channel,
+                Harness::CLAUDE_CODE,
+                &admitted,
+                &payload(admitted.kind, None),
+                Some((deliver(), Some(3))),
+                &mut reader,
+                &mut writer,
+            );
+            reply_hook(
+                &channel,
+                crate::os::PeerIdentity {
+                    pid: std::process::id(),
+                    uid: 0,
+                },
+                Harness::CLAUDE_CODE,
+                &admitted,
+                step,
+                &mut reader,
+                &mut writer,
+            );
+            drop((reader, writer));
+        });
+        assert_eq!(stored_rows(&custody.store, &admitted).len(), 2);
+        // Run, load, `empty` commit and flush commit, then the read above.
+        assert!(custody.calls.load(Ordering::SeqCst) >= 4);
+    }
+
+    /// Custody that can be made unavailable.
+    struct Flaky {
+        /// The store.
+        store: Arc<Mutex<bridge_core::Storage>>,
+        /// While set, no call runs.
+        down: AtomicBool,
+    }
+
+    impl Custody for Flaky {
+        /// Runs on the store unless it is down.
+        fn run(&self, action: &mut dyn FnMut(&mut bridge_core::Storage)) -> bool {
+            !self.down.load(Ordering::SeqCst) && self.store.run(action)
+        }
+    }
+
+    #[test]
+    fn a_failed_read_plans_without_a_cookie_and_cannot_overwrite_it() {
+        let store = shared_store();
+        let custody = Arc::new(Flaky {
+            store: Arc::clone(&store),
+            down: AtomicBool::new(false),
+        });
+        let state = PullState::new(config(), Arc::clone(&custody) as Arc<dyn Custody>).unwrap();
+        let root = prompt_root();
+        deliver_cookie(&state, &root, None, 3, cookie("m1"));
+        custody.down.store(true, Ordering::SeqCst);
+        let planned = state
+            .plan_now(
+                Harness::CLAUDE_CODE,
+                &root,
+                &payload(root.kind, None),
+                deliver(),
+                3,
+            )
+            .unwrap();
+        custody.down.store(false, Ordering::SeqCst);
+        assert!(planned.plan().pulls[0].request.last_delivered.is_none());
+        let pulled = play(planned, Some(3), |plan| {
+            Some(vec![reply(
+                &plan.pulls[0],
+                PullStatus::Ok,
+                &["item"],
+                cookie("m2"),
+            )])
+        })
+        .unwrap();
+        flush(&state, pulled, 3);
+        assert_eq!(stored_rows(&store, &root)[0].cookie.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn only_a_flushed_ok_or_a_valid_empty_writes_a_cookie() {
+        // An `ok` the budget drops writes nothing.
+        let store = shared_store();
+        let mut small = config();
+        small.budget = 2;
+        let state = PullState::new(small, Arc::clone(&store) as Arc<dyn Custody>).unwrap();
+        let root = prompt_root();
+        deliver_cookie(&state, &root, None, 3, cookie("m1"));
+        assert!(stored_rows(&store, &root).is_empty());
+        // A wrong digest or no `flushed` keeps only the `empty` cookie, which
+        // was written before the reply.
+        for wrong_digest in [true, false] {
+            let store = shared_store();
+            let (_sink, mut channel) = bound_channel();
+            channel.pull = Some(Arc::new(new_run(&store)));
+            let root = draining();
+            let planned = channel
+                .pull
+                .as_deref()
+                .unwrap()
+                .plan_now(
+                    Harness::CLAUDE_CODE,
+                    &root,
+                    &payload(root.kind, None),
+                    deliver(),
+                    3,
+                )
+                .unwrap();
+            let before_flush = Arc::clone(&store);
+            let actor = draining();
+            confirm_after(&channel, planned, move |hook, _, _| {
+                let rows = stored_rows(&before_flush, &actor);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].cookie.as_deref(), Some("q1"));
+                if wrong_digest {
+                    hook.write_all(&flushed_line("0000")).unwrap();
+                }
+                let _ = hook.shutdown(std::net::Shutdown::Write);
+            });
+            let rows = stored_rows(&store, &root);
+            assert_eq!(rows.len(), 1, "wrong digest: {wrong_digest}");
+            assert_eq!(rows[0].producer, "quota");
+        }
+    }
+
+    #[test]
+    fn keep_preserves_clear_removes_and_replace_stores() {
+        let store = shared_store();
+        let state = new_run(&store);
+        let root = prompt_root();
+        deliver_cookie(&state, &root, None, 3, cookie("m1"));
+        let written = stored_rows(&store, &root);
+        state.observe(&admission(HookKind::SessionStart, "s1"));
+        deliver_cookie(&state, &root, None, 3, PullCookieUpdate::Keep);
+        assert_eq!(stored_rows(&store, &root), written);
+        assert_eq!(seen(&state, &root, 3), Some(("m1".into(), false)));
+        deliver_cookie(&state, &root, None, 3, cookie("m2"));
+        assert_eq!(seen(&state, &root, 3), Some(("m2".into(), true)));
+        deliver_cookie(&state, &root, None, 3, PullCookieUpdate::Clear);
+        assert_eq!(seen(&state, &root, 3), None);
+    }
+
+    #[test]
+    fn actors_and_addresses_never_see_each_others_cookies() {
+        let store = shared_store();
+        let state = new_run(&store);
+        let root = admission(HookKind::PreToolUse, "s1");
+        let child = admission(HookKind::PreToolUse, "agent-7");
+        let mut other = admission(HookKind::PreToolUse, "s1");
+        other.address = bridge_core::NativeAddress::new(
+            "host".to_owned(),
+            Harness::CLAUDE_CODE,
+            "store".to_owned(),
+            "s2".to_owned(),
+        )
+        .unwrap();
+        other.native_id = "s2".into();
+        for (actor, call, text) in [
+            (&root, "call-1", "root"),
+            (&child, "call-2", "child"),
+            (&other, "call-3", "other"),
+        ] {
+            assert_eq!(seen(&state, actor, 3), None);
+            deliver_cookie(&state, actor, Some(call), 3, cookie(text));
+        }
+        for (actor, text) in [(&root, "root"), (&child, "child"), (&other, "other")] {
+            assert_eq!(seen(&state, actor, 3), Some((text.into(), true)));
+            assert_eq!(stored_rows(&store, actor).len(), 1);
+        }
+    }
+
+    /// A spent clock could repeat a generation, so nothing more is planned;
+    /// the largest run still fits the protocol's integer range.
+    #[test]
+    fn a_spent_clock_stops_planning_within_the_integer_range() {
+        let state = PullState::in_memory(config());
+        {
+            let mut memory = state.memory();
+            memory.run = (1 << 31) - 1;
+            memory.clock = CLOCK_LIMIT - 1;
+            assert_eq!(memory.tick(), i64::MAX as u64);
+        }
+        let root = prompt_root();
+        let plan = state.plan_now(
+            Harness::CLAUDE_CODE,
+            &root,
+            &payload(root.kind, None),
+            deliver(),
+            3,
+        );
+        assert!(plan.is_none());
+        assert!(state.memory().exhausted);
         assert_eq!(state.memory().active, 0);
     }
 }
