@@ -6846,3 +6846,359 @@ executable_markers = ["bridge-fixture"]
     assert!(daemon2.wait().unwrap().success(), "{}", log2());
     harness.stop();
 }
+
+/// Opt-in cross-binary acceptance: the real Memory CLI answers a primary
+/// `SessionStart` through Bridge Pull, its synthetic task marker matches the
+/// legacy isolated brief exactly, and neither a plain hook nor a request without
+/// `native.cwd` falls back to direct or producer-directory context.
+#[test]
+#[ignore = "requires explicit BRIDGE_TEST_MEMORY absolute candidate path"]
+fn real_memory_cli_primary_session_start_matches_legacy_brief() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    const IDENTITY: [&str; 8] = [
+        "AGENT_RUN_LAUNCH_ID",
+        "AGENT_RUN_AGENT_ID",
+        "AGENT_RUN_EXECUTION_ID",
+        "AGENT_BRIDGE_SESSION_ID",
+        "BRIDGE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+        "AGENT_MEMORY_CONFIG",
+    ];
+    const TASK_MARKER: &str = "Synthetic Bridge pull acceptance task";
+
+    let memory = std::env::var_os("BRIDGE_TEST_MEMORY")
+        .expect("BRIDGE_TEST_MEMORY absolute candidate path required for ignored test");
+    let memory = std::path::PathBuf::from(memory);
+    assert!(memory.is_absolute(), "BRIDGE_TEST_MEMORY must be absolute");
+    let memory = memory.canonicalize().expect("BRIDGE_TEST_MEMORY exists");
+
+    let dir = TempDir::new("pm");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let private = |name: &str| {
+        let path = dir.0.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        path
+    };
+    let synthetic_home = private("home");
+    let setup_state = private("setup-state");
+    let bridge_state = private("bridge-state");
+    let legacy_state = private("legacy-state");
+    let socket_dir = private("memory-socket");
+    let store = private("store");
+    let workspace = private("atlas");
+    let service = dir.0.join("service.toml");
+    std::fs::write(&service, "").unwrap();
+    let status = Command::new("git")
+        .current_dir(&workspace)
+        .args([
+            "-c",
+            "user.name=Memory Test",
+            "-c",
+            "user.email=memory@example.test",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "init",
+            "-q",
+            "-b",
+            "main",
+        ])
+        .status()
+        .expect("git starts");
+    assert!(status.success(), "git init must succeed");
+    let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let memory_cmd = |cwd: &std::path::Path, state: &std::path::Path| {
+        let mut command = Command::new(&memory);
+        command
+            .current_dir(cwd)
+            .arg("--service-config")
+            .arg(&service)
+            .env("HOME", &synthetic_home)
+            .env("XDG_STATE_HOME", state)
+            .env("AGENT_MEMORY_HERMETIC", "1");
+        for key in IDENTITY {
+            command.env_remove(key);
+        }
+        command
+    };
+
+    let init = memory_cmd(&workspace, &setup_state)
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "memory init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let socket = socket_dir.join("s");
+    let mut resident_command = memory_cmd(&workspace, &setup_state);
+    resident_command
+        .args(["serve", "--refresh-seconds", "1", "--socket"])
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let resident = ChildGuard::spawn(resident_command);
+    assert!(
+        eventually(10_000, || socket.exists()),
+        "Memory resident socket did not appear"
+    );
+    let mut mcp_command = memory_cmd(&workspace, &setup_state);
+    mcp_command
+        .args(["mcp", "--structured", "--socket"])
+        .arg(&socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut mcp = ChildGuard::spawn(mcp_command);
+    let added = {
+        let mut input = mcp.stdin.take().expect("MCP stdin");
+        let mut output = BufReader::new(mcp.stdout.take().expect("MCP stdout"));
+        let mut id = 0_u64;
+        let mut send =
+            |method: &str, params: serde_json::Value, reply: bool| -> serde_json::Value {
+                let request = if reply {
+                    id += 1;
+                    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+                } else {
+                    json!({"jsonrpc":"2.0","method":method,"params":params})
+                };
+                writeln!(input, "{request}").unwrap();
+                input.flush().unwrap();
+                if !reply {
+                    return serde_json::Value::Null;
+                }
+                let mut line = String::new();
+                output.read_line(&mut line).unwrap();
+                let response: serde_json::Value =
+                    serde_json::from_str(&line).expect("MCP response JSON");
+                assert_eq!(response["id"], id, "{response}");
+                response
+            };
+        let initialized = send(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "bridge-pull-acceptance", "version": "1"}
+            }),
+            true,
+        );
+        assert!(initialized.get("result").is_some(), "{initialized}");
+        send("notifications/initialized", json!({}), false);
+        send(
+            "tools/call",
+            json!({
+                "name": "memory_note_add",
+                "arguments": {
+                    "category": "task",
+                    "title": TASK_MARKER,
+                    "body": "Synthetic task marker for the Bridge Pull acceptance.",
+                    "fields": {"status": "in_progress"}
+                }
+            }),
+            true,
+        )
+    };
+    assert_ne!(added["result"]["isError"], true, "{added}");
+    assert_eq!(
+        added["result"]["structuredContent"]["action"], "added",
+        "{added}"
+    );
+    drop(mcp);
+    drop(resident);
+
+    let session = "ses-memory-pull";
+    let cwd = workspace.to_string_lossy().into_owned();
+    let legacy_input = json!({
+        "cwd": cwd,
+        "session_id": session,
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+        "prompt": "synthetic prompt with no model"
+    })
+    .to_string();
+    let mut legacy_command = memory_cmd(&workspace, &legacy_state);
+    legacy_command
+        .args(["hook", "context", "--host", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut legacy = legacy_command.spawn().expect("legacy Memory hook starts");
+    legacy
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(legacy_input.as_bytes())
+        .unwrap();
+    let legacy_output = legacy.wait_with_output().unwrap();
+    assert!(
+        legacy_output.status.success(),
+        "legacy hook failed: {}",
+        String::from_utf8_lossy(&legacy_output.stderr)
+    );
+    assert!(legacy_output.stderr.is_empty());
+    let legacy_envelope: serde_json::Value =
+        serde_json::from_slice(&legacy_output.stdout).expect("legacy hook JSON");
+    assert_eq!(
+        legacy_envelope["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    let legacy_context = legacy_envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("legacy brief context");
+    assert!(legacy_context.contains(TASK_MARKER), "{legacy_context}");
+
+    let pull_config = dir.0.join("pull.toml");
+    let pull_text = format!(
+        r#"version = 1
+deliver_generations = [12]
+budget_bytes = 16384
+[harness.claude-code]
+events = ["SessionStart"]
+host_timeout_ms = {{ SessionStart = 6500 }}
+[[producer]]
+name = "memory"
+order = 10
+events = ["SessionStart"]
+fields = ["session_id", "hook_event_name", "cwd", "source"]
+deadline_ms = 2500
+max_bytes = 16384
+argv.claude-code = ["{memory}", "--service-config", "{service}", "hook", "bridge-pull", "--host", "claude"]
+"#,
+        memory = memory.display(),
+        service = service.display(),
+    );
+    std::fs::write(&pull_config, pull_text).unwrap();
+    std::fs::set_permissions(&pull_config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let channel_dir = dir.0.join("ch");
+    bridge_adapters::server::private_directory(&channel_dir).unwrap();
+    let channel = channel_dir.join("c.sock");
+    let core = dir.0.join("core.sock");
+    let config_path = dir.0.join("bridge.toml");
+    let config = format!(
+        r#"database = "{db}"
+socket = "{core}"
+[limits]
+max_admitted_events = 10
+[pull]
+config = "{pull_config}"
+[adapters]
+channel = "{channel}"
+host_id = "{HOST}"
+[[adapters.harnesses]]
+harness = "ClaudeCode"
+namespace = "claude-lab"
+inject = true
+message = true
+executable_markers = ["bridge-fixture"]
+"#,
+        db = dir.0.join("b.db").display(),
+        core = core.display(),
+        channel = channel.display(),
+        pull_config = pull_config.display(),
+    );
+    std::fs::write(&config_path, config).unwrap();
+    let daemon_log = dir.0.join("daemon.log");
+    let mut daemon = spawn_native_daemon(
+        &config_path,
+        Stdio::from(std::fs::File::create(&daemon_log).unwrap()),
+    );
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    assert!(
+        eventually(10_000, || {
+            log().contains("native_daemon_started") && channel.exists() && core.exists()
+        }),
+        "{}",
+        log()
+    );
+    let hook_pull = dir.0.join("hook-pull");
+    let unset: String = IDENTITY
+        .iter()
+        .map(|key| format!("{key} "))
+        .collect::<String>();
+    let script = format!(
+        "#!/bin/sh\nunset {unset}\nexport HOME={} XDG_STATE_HOME={} AGENT_MEMORY_HERMETIC=1\nexec {} \"$1\" \"$2\" --pull-gen 12\n",
+        shell_quote(&synthetic_home.to_string_lossy()),
+        shell_quote(&bridge_state.to_string_lossy()),
+        shell_quote(&hook_exe().to_string_lossy()),
+    );
+    std::fs::write(&hook_pull, script).unwrap();
+    std::fs::set_permissions(&hook_pull, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &store);
+    let first = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": {
+            "hook_event_name": "SessionStart",
+            "session_id": session,
+            "cwd": cwd,
+            "source": "startup"
+        }
+    }));
+    assert_eq!(first["status"], 0, "{first}");
+    let first_stdout = first["stdout"].as_str().unwrap().trim_end();
+    assert!(!first_stdout.contains('\n'), "one envelope: {first_stdout}");
+    let primary: serde_json::Value = serde_json::from_str(first_stdout).unwrap();
+    assert_eq!(primary.as_object().unwrap().len(), 1, "{primary}");
+    assert_eq!(
+        primary["hookSpecificOutput"]["hookEventName"], "SessionStart",
+        "{primary}"
+    );
+    let context = primary["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("primary brief context");
+    assert!(context.contains(TASK_MARKER), "{context}");
+    assert!(
+        context.contains("Project memory brief — atlas"),
+        "{context}"
+    );
+    assert_eq!(context, legacy_context, "primary pull differs from legacy");
+
+    let plain = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "ses-plain-no-fallback",
+            "cwd": cwd,
+            "source": "startup"
+        }),
+    );
+    assert_eq!(plain["status"], 0, "{plain}");
+    assert_eq!(plain["stdout"], "", "no direct fallback: {plain}");
+
+    let no_cwd = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": {
+            "hook_event_name": "SessionStart",
+            "session_id": "ses-no-cwd-fallback",
+            "source": "startup"
+        }
+    }));
+    assert_eq!(no_cwd["status"], 0, "{no_cwd}");
+    assert_eq!(no_cwd["stdout"], "", "no cwd fallback: {no_cwd}");
+    assert!(
+        eventually(5_000, || log().contains("\"code\":\"unavailable\"")),
+        "{}",
+        log()
+    );
+    std::process::Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(daemon.wait().unwrap().success(), "{}", log());
+    harness.stop();
+}
