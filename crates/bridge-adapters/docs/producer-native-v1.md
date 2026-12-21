@@ -270,6 +270,45 @@ linkage, endpoint renewal and issuer boot loss. Existing native message/inject
 regression remains covered. Controlled implementation mutations must fail these
 public checks and restoration must pass again.
 
+## Opt-in Pull hook exchange
+
+`bridge-hook <channel> <harness> --pull-gen <G>` offers [Pull v1](../../bridge-protocol/docs/pull-v1.md)
+with the decimal hook-set generation `G`; without the flag, or with a missing or
+malformed value, the hook line and every reply are handled exactly as before. Only
+Claude Code and Codex offer Pull. The hook first verifies the channel as for every
+hook (private directory, listener of the same user). A daemon without Pull, or
+without a plan for the event, answers the offer like any hook; a hook token still
+answers an unplanned `PreToolUse` only. Daemon configuration is described in
+[Opt-in Pull](../../../docs/configuration.md#opt-in-pull-standalone-daemon).
+
+When the daemon answers with a `pull_plan`, the hook checks it against its own
+event before it starts anything and refuses the whole plan (nothing runs, nothing
+is sent, the connection closes) unless: it names one to five distinct producers
+within the plan deadline (1–60000 ms); each request is valid, carries an empty
+`native`, the `request_id` `<event_key>:<producer>`, the payload's own pull event
+(`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`; tool events
+need their `tool_use_id`) and source, this harness, and the same mode and actor
+as the others; a child-marked payload is planned only for the `child` role; and
+each command has 1–32 arguments of at most 1024 bytes. A plan the hook did not
+offer for is never run. The hook then copies only the planned string selectors
+from its own payload into each request; `prompt`, `tool_input` and
+`tool_response` are never copied.
+
+Producers run in parallel, at most five, directly (never through a shell), as the
+hook's user with its environment and working directory, each in its own process
+group with stderr discarded. `argv[0]` must again pass the daemon's trust check
+(absolute, canonical, owned by the user or root, not group- or world-writable,
+neither setuid nor setgid) immediately before it starts. Each producer gets one
+request line and end of input and must write one reply line and exit
+successfully within its request deadline, capped by the plan deadline counted
+from the plan's receipt. A run whose reply is not complete and whose producer has
+not exited by then, or whose output is oversized, is killed with its whole process
+group and reaped; only a reply valid for its own request from a successful exit is
+reported, every other run as a closed failure class. The hook then sends one `pull_complete` with one result per planned
+producer on the same connection and handles the following `ok`, `inject` (print,
+flush, `flushed`) or refusal exactly as an ordinary hook reply. It never retries
+a plan, and one producer's request or reply never reaches another producer.
+
 ## Native-owner busy delivery fences
 
 The owner-routed Codex, Claude Code and OpenCode message carriers hold a

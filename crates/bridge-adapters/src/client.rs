@@ -8,7 +8,10 @@
 //! event (an unconfirmed reply is a retained unknown outcome, never a
 //! re-offer).
 //!
-//! [`pull`] holds the hook's parallel Pull v1 producer runner.
+//! With opt-in Pull ([`ChannelClient::run_hook_with_pull`]) the hook offers
+//! its generation, checks any plan the daemon answers against its own event,
+//! runs the planned producers with [`pull`] and reports the results on the same
+//! connection before the ordinary reply. Without the offer nothing changes.
 
 pub mod pull;
 
@@ -19,12 +22,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bridge_core::Harness;
+use serde::Serialize;
 
 use crate::os;
 use crate::registry::{
     CallerAttestor, CorrelationError, PresentedMeta, SealedProof, VerifiedCaller,
 };
+use crate::server::pull::{
+    HookReply, PULL_OFFER_V1, PullHookRequest, PullOffer, decode_hook_reply,
+};
 use crate::server::{ChannelRequest, ChannelResponse, is_busy, sha256_hex};
+
+/// Connection to the daemon after the first exchange: the reply, the stream for
+/// writing and the buffered reader for later lines.
+type Exchanged<T> = (T, UnixStream, BufReader<UnixStream>);
 
 /// Largest hook payload read from the harness, in bytes.
 pub const MAX_HOOK_INPUT_BYTES: usize = 64 * 1024;
@@ -102,16 +113,31 @@ impl ChannelClient {
     /// runs once per native call, still deliver its token to the same call
     /// after a burst. Every other failure (a reset, EOF or timeout after the
     /// request was written is uncertain) is returned at once and never retried.
-    fn exchange(
+    fn exchange(&self, request: &ChannelRequest) -> std::io::Result<Exchanged<ChannelResponse>> {
+        let (reply, stream, reader) = self.exchange_with(request, |line| {
+            serde_json::from_str(line).map(HookReply::Channel)
+        })?;
+        match reply {
+            HookReply::Channel(response) => Ok((response, stream, reader)),
+            HookReply::Plan(_) => Err(std::io::Error::other("unexpected pull plan")),
+        }
+    }
+
+    /// [`Self::exchange`] for any request line, with the first response line
+    /// decoded by `decode`; the busy refusal is recognized and repeated the
+    /// same way.
+    fn exchange_with(
         &self,
-        request: &ChannelRequest,
-    ) -> std::io::Result<(ChannelResponse, UnixStream, BufReader<UnixStream>)> {
+        request: &impl Serialize,
+        decode: fn(&str) -> serde_json::Result<HookReply>,
+    ) -> std::io::Result<Exchanged<HookReply>> {
         let started = Instant::now();
         // Spread concurrent clients (one process each) so they do not return together.
         let mut backoff = Duration::from_millis(40 + u64::from(std::process::id() % 40));
         loop {
-            let exchange = self.exchange_once(request)?;
-            let busy = matches!(&exchange.0, ChannelResponse::Refused { class, detail }
+            let exchange = self.exchange_once(request, decode)?;
+            let busy = matches!(&exchange.0,
+                HookReply::Channel(ChannelResponse::Refused { class, detail })
                 if is_busy(class, detail));
             if !busy || started.elapsed() + backoff >= self.timeout {
                 return Ok(exchange);
@@ -121,27 +147,64 @@ impl ChannelClient {
         }
     }
 
-    /// One connection, one request, one response.
+    /// One connection, one request, one response decoded by `decode`.
     fn exchange_once(
         &self,
-        request: &ChannelRequest,
-    ) -> std::io::Result<(ChannelResponse, UnixStream, BufReader<UnixStream>)> {
+        request: &impl Serialize,
+        decode: fn(&str) -> serde_json::Result<HookReply>,
+    ) -> std::io::Result<Exchanged<HookReply>> {
         let mut stream = self.connect()?;
-        let mut line = serde_json::to_vec(request).map_err(std::io::Error::other)?;
-        line.push(b'\n');
-        stream.write_all(&line)?;
-        stream.flush()?;
+        write_line(&mut stream, request)?;
         let mut reader = BufReader::new(stream.try_clone()?);
-        let mut text = String::new();
-        reader
-            .by_ref()
-            .take(MAX_RESPONSE_BYTES as u64 + 1)
-            .read_line(&mut text)?;
-        if text.len() > MAX_RESPONSE_BYTES || !text.ends_with('\n') {
-            return Err(std::io::Error::other("malformed channel response"));
-        }
-        let response = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+        let text = read_response(&mut reader)?;
+        let response = decode(&text).map_err(std::io::Error::other)?;
         Ok((response, stream, reader))
+    }
+
+    /// Offers pull with `generation` for one hook event and, when the daemon
+    /// answers with a plan, completes it on the same connection: checks it
+    /// ([`pull::plan_jobs`]), runs its producers within the plan deadline
+    /// ([`pull::run_pulls`]), sends `pull_complete` and reads the reply that
+    /// follows. Returns the ordinary reply either way.
+    ///
+    /// A refused plan runs nothing and sends nothing: the connection is closed,
+    /// so the daemon abandons the plan. After a plan only `ok`, `inject` and a
+    /// refusal are accepted; a hook token belongs to unplanned events only.
+    fn offer_pull(
+        &self,
+        harness: Harness,
+        payload: serde_json::Value,
+        generation: u64,
+    ) -> std::io::Result<Exchanged<ChannelResponse>> {
+        let request = PullHookRequest {
+            harness,
+            payload,
+            pull: PullOffer {
+                v: PULL_OFFER_V1,
+                generation,
+            },
+        };
+        let (reply, mut stream, mut reader) = self.exchange_with(&request, decode_hook_reply)?;
+        let plan = match reply {
+            HookReply::Channel(response) => return Ok((response, stream, reader)),
+            HookReply::Plan(plan) => plan,
+        };
+        let jobs =
+            pull::plan_jobs(&plan, harness, &request.payload).map_err(std::io::Error::other)?;
+        let outcomes = pull::run_pulls(&jobs, Duration::from_millis(plan.deadline_ms.into()))
+            .map_err(std::io::Error::other)?;
+        let complete = ChannelRequest::PullComplete {
+            event_key: plan.event_key.clone(),
+            results: pull::plan_results(&plan, outcomes),
+        };
+        write_line(&mut stream, &complete)?;
+        let text = read_response(&mut reader)?;
+        match serde_json::from_str(&text).map_err(std::io::Error::other)? {
+            response @ (ChannelResponse::Ok
+            | ChannelResponse::Inject { .. }
+            | ChannelResponse::Refused { .. }) => Ok((response, stream, reader)),
+            _ => Err(std::io::Error::other("unexpected reply after pull")),
+        }
     }
 
     /// Runs one hook event: forwards the native payload, and when the
@@ -155,6 +218,36 @@ impl ChannelClient {
     /// unknown outcome). The payload must be a JSON object of at most
     /// [`MAX_HOOK_INPUT_BYTES`].
     pub fn run_hook(&self, harness: Harness, input: &[u8], out: &mut dyn Write) -> HookRun {
+        self.hook(harness, input, out, None)
+    }
+
+    /// [`Self::run_hook`] that also offers opt-in Pull with the hook-set
+    /// `generation`. Only Claude Code and Codex offer it; any other harness
+    /// runs exactly as [`Self::run_hook`]. A daemon without pull, or one that
+    /// plans nothing for this event, answers as without the offer. When it
+    /// answers with a plan, the plan's producers run as this user before the
+    /// ordinary reply is handled, after the hook checked the plan against its
+    /// own event (`pull::plan_jobs`); a refused or failed plan prints nothing
+    /// and reports [`HookRun::Failed`].
+    pub fn run_hook_with_pull(
+        &self,
+        harness: Harness,
+        input: &[u8],
+        out: &mut dyn Write,
+        generation: u64,
+    ) -> HookRun {
+        self.hook(harness, input, out, Some(generation))
+    }
+
+    /// One hook event, with a pull offer when `generation` is set and the
+    /// harness has pull.
+    fn hook(
+        &self,
+        harness: Harness,
+        input: &[u8],
+        out: &mut dyn Write,
+        generation: Option<u64>,
+    ) -> HookRun {
         if input.len() > MAX_HOOK_INPUT_BYTES {
             return HookRun::Failed("hook payload too large".into());
         }
@@ -164,11 +257,15 @@ impl ChannelClient {
         };
         // Kept locally for a hook-token reply; never sent back to the daemon.
         let tool_input = payload.get("tool_input").cloned();
-        let (response, mut stream, _reader) =
-            match self.exchange(&ChannelRequest::Hook { harness, payload }) {
-                Ok(exchange) => exchange,
-                Err(error) => return HookRun::Failed(error.to_string()),
-            };
+        let offer = generation.filter(|_| matches!(harness, Harness::CLAUDE_CODE | Harness::CODEX));
+        let exchanged = match offer {
+            None => self.exchange(&ChannelRequest::Hook { harness, payload }),
+            Some(generation) => self.offer_pull(harness, payload, generation),
+        };
+        let (response, mut stream, _reader) = match exchanged {
+            Ok(exchange) => exchange,
+            Err(error) => return HookRun::Failed(error.to_string()),
+        };
         match response {
             ChannelResponse::Ok => HookRun::Admitted,
             ChannelResponse::Refused { class, detail } => HookRun::Refused(class, detail),
@@ -222,6 +319,28 @@ impl ChannelClient {
             ChannelResponse::Caller { .. } => HookRun::Failed("unexpected channel response".into()),
         }
     }
+}
+
+/// Writes `request` as one JSON line and flushes it.
+fn write_line(stream: &mut UnixStream, request: &impl Serialize) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(request).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    stream.flush()
+}
+
+/// Reads one newline-terminated response line of at most
+/// [`MAX_RESPONSE_BYTES`].
+fn read_response(reader: &mut BufReader<UnixStream>) -> std::io::Result<String> {
+    let mut text = String::new();
+    reader
+        .by_ref()
+        .take(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_line(&mut text)?;
+    if text.len() > MAX_RESPONSE_BYTES || !text.ends_with('\n') {
+        return Err(std::io::Error::other("malformed channel response"));
+    }
+    Ok(text)
 }
 
 /// The cross-process [`CallerAttestor`]: asks the Bridge daemon's
@@ -332,5 +451,263 @@ impl CallerAttestor for RegistryAttestor {
         now_ms: u64,
     ) -> Result<VerifiedCaller, CorrelationError> {
         self.request(meta, false, now_ms).map(|(caller, _)| caller)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Hook-side opt-in Pull against a scripted stand-in daemon on a private
+    //! socket: the offer, plan checks, producer runs, `pull_complete`, and the
+    //! unchanged plain, legacy and hook-token paths. No real daemon or harness.
+    use super::*;
+    use crate::server::pull::{PlannedPull, PullPlan};
+    use bridge_protocol::pull::{PullActor, PullEvent, PullMode, PullProtocol, PullRequestV1};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::thread::JoinHandle;
+
+    /// A fresh private directory (mode 0700) under `TMPDIR`.
+    fn scratch() -> PathBuf {
+        let entropy = os::random_bytes().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "p{:x}",
+            u32::from_le_bytes(entropy[..4].try_into().unwrap())
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// A stand-in daemon serving one connection: for each entry of `replies`
+    /// it reads one request line and, when the entry is `Some`, answers it;
+    /// then it reads to end of input. Returns every request line it read.
+    fn daemon(dir: &Path, replies: Vec<Option<String>>) -> JoinHandle<Vec<String>> {
+        let listener = UnixListener::bind(dir.join("s")).unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut lines = Vec::new();
+            for reply in replies.into_iter().chain(std::iter::repeat(None)) {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                lines.push(line.trim_end().to_owned());
+                if let Some(reply) = reply {
+                    writer.write_all(format!("{reply}\n").as_bytes()).unwrap();
+                }
+            }
+            lines
+        })
+    }
+
+    /// A Codex `SessionStart` payload with a prompt that is never projected.
+    fn payload() -> Vec<u8> {
+        serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "session-1",
+            "source": "startup",
+            "prompt": "private prompt",
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// A one-producer `pull_plan` line whose producer, a shell script, checks
+    /// that it got its projected session and no prompt, touches `marker` and
+    /// answers `ok` with one item.
+    fn plan_line(marker: &Path) -> String {
+        let reply = r#"{"protocol":"bridge.pull.v1","request_id":"ev-1:alpha","status":"ok","items":[{"kind":"note","text":"pulled"}],"diag":{"code":"ok","ms":1}}"#;
+        let script = format!(
+            r#"input=$(cat); : > "$1"; case "$input" in *prompt*) exit 8;; *'"session_id":"session-1"'*) printf '%s\n' '{reply}';; esac"#
+        );
+        let sh = std::fs::canonicalize("/bin/sh").unwrap();
+        let plan = PullPlan {
+            event_key: "ev-1".into(),
+            deadline_ms: 3000,
+            pulls: vec![PlannedPull {
+                producer: "alpha".into(),
+                argv: vec![
+                    sh.to_str().unwrap().into(),
+                    "-c".into(),
+                    script,
+                    "producer".into(),
+                    marker.to_str().unwrap().into(),
+                ],
+                fields: vec!["session_id".into(), "prompt".into()],
+                request: PullRequestV1 {
+                    protocol: PullProtocol::V1,
+                    request_id: "ev-1:alpha".into(),
+                    mode: PullMode::Deliver,
+                    deadline_ms: 2000,
+                    max_bytes: 1024,
+                    event: PullEvent {
+                        name: "SessionStart".into(),
+                        source: Some("startup".into()),
+                    },
+                    actor: PullActor {
+                        address: "local/codex/store-a/session-1".into(),
+                        harness: "codex".into(),
+                        role: "root".into(),
+                        context_gen: 1,
+                    },
+                    last_delivered: None,
+                    native: serde_json::Map::new(),
+                },
+            }],
+        };
+        let mut value = serde_json::to_value(&plan).unwrap();
+        value["result"] = "pull_plan".into();
+        value.to_string()
+    }
+
+    /// An `inject` line for `stdout` with its digest.
+    fn inject_line(stdout: &str) -> String {
+        serde_json::json!({"result": "inject", "stdout": stdout, "digest": sha256_hex(stdout.as_bytes())})
+            .to_string()
+    }
+
+    /// A client of the stand-in daemon in `dir`.
+    fn client(dir: &Path) -> ChannelClient {
+        ChannelClient::new(dir.join("s"), Duration::from_secs(5))
+    }
+
+    /// Offer, plan, producer run, `pull_complete` on the same connection, then
+    /// the ordinary `inject` printed and confirmed with `flushed`.
+    #[test]
+    fn a_plan_runs_and_completes_before_the_inject() {
+        let dir = scratch();
+        let marker = dir.join("ran");
+        let stdout = r#"{"hookSpecificOutput":{"additionalContext":"pulled"}}"#;
+        let served = daemon(
+            &dir,
+            vec![Some(plan_line(&marker)), Some(inject_line(stdout)), None],
+        );
+        let mut out = Vec::new();
+        let run = client(&dir).run_hook_with_pull(Harness::CODEX, &payload(), &mut out, 7);
+        let lines = served.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(run, HookRun::Injected);
+        assert_eq!(out, format!("{stdout}\n").into_bytes());
+        assert_eq!(lines.len(), 3);
+        let offer: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(offer["op"], "hook");
+        assert_eq!(offer["pull"], serde_json::json!({"v": 1, "gen": 7}));
+        let complete: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(complete["op"], "pull_complete");
+        assert_eq!(complete["event_key"], "ev-1");
+        let result = &complete["results"][0];
+        assert_eq!(result["producer"], "alpha");
+        assert_eq!(result["reply"]["items"][0]["text"], "pulled");
+        assert!(result.get("failure").is_none());
+        let flushed: serde_json::Value = serde_json::from_str(&lines[2]).unwrap();
+        assert_eq!(flushed["op"], "flushed");
+        assert_eq!(flushed["digest"], sha256_hex(stdout.as_bytes()));
+    }
+
+    /// A daemon without pull (or without a plan for the event) answers the
+    /// offer like any hook, and a plain hook carries no offer at all.
+    #[test]
+    fn without_a_plan_the_hook_is_unchanged() {
+        for offered in [true, false] {
+            let dir = scratch();
+            let served = daemon(&dir, vec![Some(r#"{"result":"ok"}"#.into())]);
+            let mut out = Vec::new();
+            let run = if offered {
+                client(&dir).run_hook_with_pull(Harness::CODEX, &payload(), &mut out, 7)
+            } else {
+                client(&dir).run_hook(Harness::CODEX, &payload(), &mut out)
+            };
+            let lines = served.join().unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(run, HookRun::Admitted);
+            assert!(out.is_empty());
+            assert_eq!(lines.len(), 1);
+            let hook: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+            assert_eq!(hook.get("pull").is_some(), offered);
+        }
+    }
+
+    /// A harness without pull never offers it, even when asked to.
+    #[test]
+    fn opencode_never_offers_pull() {
+        let dir = scratch();
+        let served = daemon(&dir, vec![Some(r#"{"result":"ok"}"#.into())]);
+        let mut out = Vec::new();
+        let run = client(&dir).run_hook_with_pull(Harness::OPENCODE, &payload(), &mut out, 7);
+        let lines = served.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(run, HookRun::Admitted);
+        let hook: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert!(hook.get("pull").is_none());
+    }
+
+    /// A plan the hook did not ask for, or one that does not match its event,
+    /// runs nothing, prints nothing and sends no `pull_complete`.
+    #[test]
+    fn unrequested_or_mismatched_plans_run_nothing() {
+        for offered in [false, true] {
+            let dir = scratch();
+            let marker = dir.join("ran");
+            let mut plan: serde_json::Value = serde_json::from_str(&plan_line(&marker)).unwrap();
+            if offered {
+                plan["pulls"][0]["request"]["event"]["name"] = "UserPromptSubmit".into();
+            }
+            let served = daemon(&dir, vec![Some(plan.to_string())]);
+            let mut out = Vec::new();
+            let run = if offered {
+                client(&dir).run_hook_with_pull(Harness::CODEX, &payload(), &mut out, 7)
+            } else {
+                client(&dir).run_hook(Harness::CODEX, &payload(), &mut out)
+            };
+            let lines = served.join().unwrap();
+            let ran = marker.exists();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(matches!(run, HookRun::Failed(_)));
+            assert!(out.is_empty() && !ran);
+            assert_eq!(lines.len(), 1);
+        }
+    }
+
+    /// A hook token answers an offered `PreToolUse` exactly as before, while a
+    /// token after a completed plan is refused without printing.
+    #[test]
+    fn hook_tokens_stay_unplanned() {
+        let token = r#"{"result":"call_token","token":"tok-1"}"#;
+        let tool = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "session-1",
+            "tool_use_id": "call-1",
+            "tool_input": {"a": 1},
+        })
+        .to_string();
+        let dir = scratch();
+        let served = daemon(&dir, vec![Some(token.into())]);
+        let mut out = Vec::new();
+        let run = client(&dir).run_hook_with_pull(Harness::CODEX, tool.as_bytes(), &mut out, 7);
+        served.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(run, HookRun::Tokened);
+        let reply: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            reply["hookSpecificOutput"]["updatedInput"],
+            serde_json::json!({"a": 1, (crate::registry::CALL_TOKEN_ARGUMENT): "tok-1"})
+        );
+
+        let dir = scratch();
+        let marker = dir.join("ran");
+        let served = daemon(&dir, vec![Some(plan_line(&marker)), Some(token.into())]);
+        let mut out = Vec::new();
+        let run = client(&dir).run_hook_with_pull(Harness::CODEX, &payload(), &mut out, 7);
+        let lines = served.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(run, HookRun::Failed(_)));
+        assert!(out.is_empty());
+        assert_eq!(lines.len(), 2);
     }
 }
