@@ -63,8 +63,11 @@ native scope allowlists before binding/process lookup. Core capabilities always
 advertise `host_observations=false`; core refuses these operations as requiring
 native ingress and never attaches mutation reconciliation to them.
 Existing recipient, kind, mode and policy allowlists remain the publication
-constraints. Kind is bounded to the existing canonical core limit of 64 bytes;
-other opaque request/operation/event keys are at most 256 bytes.
+constraints; explicit address publication is additionally bounded by the grant's
+`native_scopes` prefix allowlist only when that list is nonempty, while omitted
+and empty lists keep the legacy direct-address behavior. Kind is bounded to the
+existing canonical core limit of 64 bytes; other opaque request/operation/event
+keys are at most 256 bytes.
 
 One immutable `Arc<ProducerAuthorizer>` is constructed from the validated boot
 configuration and installed in both service state and Storage. Native adapter
@@ -205,6 +208,15 @@ Publication first authenticates and compares an existing immutable v1 intent;
 exact accepted retry returns original custody even after route closure/expiry
 or policy tightening. New custody checks current grant, frozen route constraints,
 route/lifetime openness and canonical renderability in the same transaction.
+An explicit `Destination::Address` publication requires `direct_address = true`,
+a canonical parsed address admitted by the recipient allowlist, and the
+unchanged kind, mode and policy allowlists. When the grant declares a nonempty
+`native_scopes` list, the parsed address must also lie within its exact
+host/harness/store prefix allowlist. Omitted and empty `native_scopes` lists are
+indistinguishable and keep the legacy direct-address behavior: only
+`direct_address` and the existing recipient, kind, mode and policy allowlists
+apply. Route destinations keep their frozen route constraints; exact accepted
+retries are not re-evaluated against tightened policy.
 Normalized intent includes tagged route/address destination, event data,
 absolute event expiry and optional producer-owned delivery_scope_key; it omits
 outer request id/credential/native evidence. Core reuses protocol `publication_intent_fingerprint(&PublishParams)`, SHA-256
