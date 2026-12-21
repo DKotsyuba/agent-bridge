@@ -423,6 +423,91 @@ fn immediate_close_after_answer_is_not_retried() {
     fs::remove_file(&socket).unwrap();
 }
 
+/// The effective UID of this test process, read from a file it just created; no
+/// libc call or environment label is involved.
+fn own_uid(probe: &std::path::Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(probe).unwrap().uid()
+}
+
+/// An explicitly bound server UID that the connected server does not have is
+/// refused before any byte is written: the real listener reads EOF with no
+/// credential or request byte, and the publication is reported `NotSent` with
+/// its original reconciliation key. `Client::new` keeps the same-UID binding.
+#[test]
+fn explicit_server_uid_mismatch_sends_nothing() {
+    let socket = path("uid-mismatch");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let uid = own_uid(&socket);
+    let worker = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut observed = Vec::new();
+        std::io::Read::read_to_end(&mut stream, &mut observed).unwrap();
+        assert!(observed.is_empty(), "bytes reached a refused server");
+    });
+    let mut config = Config::new(
+        &socket,
+        &socket,
+        Secret::new("credential-must-not-cross"),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    config.reconnect_once = false;
+    assert_eq!(
+        Client::new(config.clone()).unwrap().expected_server_uid(),
+        None
+    );
+    let client = Client::with_expected_server_uid(config, uid.wrapping_add(1)).unwrap();
+    assert_eq!(client.expected_server_uid(), Some(uid.wrapping_add(1)));
+    let error = client.publish("uid-mismatch", publication()).unwrap_err();
+    assert_eq!(
+        error,
+        ClientError::Transport {
+            outcome: TransportOutcome::NotSent,
+            reconciliation: Some(ReconciliationKey::Event {
+                event_id: "independent-event".into()
+            }),
+            reason: "peer user mismatch",
+        }
+    );
+    assert!(!format!("{error:?}").contains("credential-must-not-cross"));
+    worker.join().unwrap();
+    fs::remove_file(&socket).unwrap();
+}
+
+/// A server running under exactly the bound UID is served like a same-UID
+/// server: one request, one correlated receipt, no extra connection.
+#[test]
+fn explicit_server_uid_match_exchanges_once() {
+    let socket = path("uid-match");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let uid = own_uid(&socket);
+    let worker = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let request = decode_request(line.trim_end().as_bytes()).unwrap();
+        stream.write_all(&acknowledge(&request)).unwrap();
+    });
+    let client = Client::with_expected_server_uid(
+        Config::new(
+            &socket,
+            &socket,
+            Secret::new("fixture-credential"),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+        uid,
+    )
+    .unwrap();
+    let receipt = client.publish("uid-match", publication()).unwrap().receipt;
+    assert_eq!(receipt.event_id, "independent-event");
+    worker.join().unwrap();
+    fs::remove_file(&socket).unwrap();
+}
+
 /// Pre-urgency wire intent and an explicit false flag have the same stable hash.
 #[test]
 fn urgent_publication_is_additive_and_part_of_immutable_intent() {

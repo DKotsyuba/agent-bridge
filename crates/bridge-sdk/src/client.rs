@@ -7,12 +7,40 @@ use bridge_protocol::*;
 pub struct Client {
     /// Explicit trusted deployment configuration, never auto-discovered.
     pub(crate) config: Config,
+    /// Kernel UID every connected server must have before any byte is written;
+    /// `None` binds the caller's own effective UID.
+    pub(crate) server_uid: Option<u32>,
 }
 impl Client {
-    /// Validates configuration without connecting or consuming evidence.
+    /// Validates configuration without connecting or consuming evidence. Every
+    /// exchange requires the connected server to run under the caller's own
+    /// effective UID.
     pub fn new(config: Config) -> Result<Self, ClientError> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            server_uid: None,
+        })
+    }
+    /// Validates configuration like [`Client::new`], without I/O, and binds every
+    /// exchange to a server whose kernel peer UID is exactly `server_uid`, for
+    /// example a Bridge producer ingress owned by another local account. The
+    /// connected server's UID is compared before any credential or request byte
+    /// is written; a mismatch or an unreadable peer refuses as
+    /// [`crate::TransportOutcome::NotSent`]. This is OS user identity only, not
+    /// process attestation. Managed attempt methods ignore this binding and keep
+    /// their own same-UID and executable checks.
+    pub fn with_expected_server_uid(config: Config, server_uid: u32) -> Result<Self, ClientError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            server_uid: Some(server_uid),
+        })
+    }
+    /// The explicit server UID binding, or `None` when every exchange requires
+    /// the caller's own effective UID.
+    pub fn expected_server_uid(&self) -> Option<u32> {
+        self.server_uid
     }
     /// Executes an explicit generic operation with caller-persisted identity.
     /// Native observations/resolution and capabilities use the adapter endpoint;
@@ -38,6 +66,7 @@ impl Client {
             &request,
             self.config.timeout,
             self.config.reconnect_once,
+            self.server_uid,
         )?;
         if let Some(error) = response.error {
             return Err(ClientError::Service(error));

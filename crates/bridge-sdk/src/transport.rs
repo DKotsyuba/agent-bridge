@@ -11,23 +11,29 @@ use std::{
 };
 
 /// Exchanges an immutable request at most twice within one absolute deadline.
-/// The expected effective UID comes from a fresh kernel-owned socket pair; each
-/// connected server is checked before any credential/request byte is written.
-/// All retried mutations reuse identical bytes and correlation/event IDs. A lost
-/// response never grants a direct native fallback or a replacement identity.
+/// The expected server UID is `server_uid` when the client was explicitly bound
+/// to one, otherwise this process's effective UID from a fresh kernel-owned
+/// socket pair; each connected server is checked before any credential/request
+/// byte is written. All retried mutations reuse identical bytes and
+/// correlation/event IDs. A lost response never grants a direct native fallback
+/// or a replacement identity.
 pub(crate) fn exchange(
     path: &Path,
     request: &Request,
     timeout: Duration,
     reconnect: bool,
+    server_uid: Option<u32>,
 ) -> Result<Response, ClientError> {
     let mut bytes = encode_request(request).map_err(ClientError::InvalidRequest)?;
     bytes.push(b'\n');
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(ClientError::InvalidConfig("deadline overflow"))?;
-    let expected_uid =
-        current_uid().map_err(|_| failure(request, false, "current user identity unavailable"))?;
+    let expected_uid = match server_uid {
+        Some(uid) => uid,
+        None => current_uid()
+            .map_err(|_| failure(request, false, "current user identity unavailable"))?,
+    };
     let mut last = None;
     let mut uncertain = false;
     for _ in 0..if reconnect { 2 } else { 1 } {
@@ -97,8 +103,9 @@ fn failure(request: &Request, write_attempted: bool, reason: &'static str) -> Cl
     }
 }
 /// Owns one bounded connection and correlated response frame. `expected_uid` is
-/// the caller's kernel-observed effective UID; missing/mismatching peer credentials
-/// refuse before any write. Credentials and request bytes never enter errors.
+/// the explicitly bound server UID or the caller's kernel-observed effective UID;
+/// missing/mismatching peer credentials refuse before any write. Credentials and
+/// request bytes never enter errors.
 fn once(
     path: &Path,
     request: &Request,
