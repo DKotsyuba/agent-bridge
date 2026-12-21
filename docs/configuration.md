@@ -50,6 +50,24 @@ unverified native recipient is held rather than guessed; an uncertain hand-off
 is not automatically repeated. Linux Codex `auto` cannot promise an atomic
 idle-only native operation.
 
+Each account's own daemon configuration may optionally include `[pull]` with
+`config = "/ABS/path/pull.toml"`. The account worker, running as the account
+user after UID drop, loads and validates that file itself with the same
+trusted-path, size, ownership, and executable checks as standalone Pull. Without
+`[pull]`, system behavior is unchanged. In system mode only
+`shadow_generations` may be configured; any `deliver_generations` entry
+refuses startup, and there is no system-mode deliver path. The Linux `--system`
+service continues to refuse `[[producer_ingress]]`.
+
+System shadow plans run only on an active account worker connected to the
+coordinator at its current generation, and only for an authenticated, eligible
+hook on that account's channel whose offered `--pull-gen <G>` matches a
+configured shadow generation. They reuse the existing Pull hook wire and
+coordinator IPC. Shadow plans add no items to the hook reply and change no
+cookies or context state; normal Push on the same reply is preserved subject to
+its existing deadlines. No system-mode deliver or automatic rollout is added;
+configuring `[pull]` neither installs nor activates hooks.
+
 ## Daemon configuration
 
 ```toml
@@ -600,9 +618,9 @@ Pull lets a hook ask local producer commands for context at a native hook event;
 config = "/absolute/canonical/path/pull.toml"
 ```
 
-- Only the standalone daemon reads `[pull]`; the Linux `--system` service refuses it.
+- The standalone daemon reads `[pull]` for deliver and shadow plans. Linux `--system` account workers also accept an optional shadow-only `[pull]` after UID drop as described under [Linux system service](#linux-system-service); they refuse any deliver generation and keep `[[producer_ingress]]` refused.
 - The file (at most 256 KiB), every enabled producer's `argv[0]` (a regular executable, and the hook additionally refuses setuid or setgid files before starting it) and every ancestor directory of both must be owned by the daemon user or root and must not be group- or world-writable. Paths must be absolute and canonical (no symbolic links). An invalid or untrusted file stops the daemon before anything is served (`pull_config_invalid`).
-- A hook keeps its current behavior unless its command is `bridge-hook <channel> <harness> --pull-gen <G>` with a decimal `u64` generation `G` listed in `deliver_generations` or `shadow_generations`. Only Claude Code and Codex offer Pull; a missing or malformed `--pull-gen` value offers nothing (with a stderr notice). Configuring `[pull]` or adding `--pull-gen <G>` neither installs nor activates hooks in working applications; installation remains an explicit separate operator step. See the [Pull v1 contract](../crates/bridge-protocol/docs/pull-v1.md).
+- A hook keeps its current behavior unless its command is `bridge-hook <channel> <harness> --pull-gen <G>` with a decimal `u64` generation `G` listed in `deliver_generations` or `shadow_generations` (system mode accepts only shadow generations). Only Claude Code and Codex offer Pull; a missing or malformed `--pull-gen` value offers nothing (with a stderr notice). Configuring `[pull]` or adding `--pull-gen <G>` neither installs nor activates hooks in working applications; installation remains an explicit separate operator step. See the [Pull v1 contract](../crates/bridge-protocol/docs/pull-v1.md).
 
 ```toml
 version = 1
@@ -627,7 +645,7 @@ argv.claude-code = ["/usr/local/bin/example-producer", "pull"]
 | Key | Contract |
 |---|---|
 | `version` | Exactly 1. Unknown keys are refused in every table. |
-| `deliver_generations`, `shadow_generations` | Distinct, disjoint sets of at most 16 hook-set generations. Deliver plans deliver items; shadow plans only validate and log replies, deliver nothing and store nothing. |
+| `deliver_generations`, `shadow_generations` | Distinct, disjoint sets of at most 16 hook-set generations. Deliver plans deliver items (standalone only); shadow plans only validate and log replies, deliver nothing and store nothing. |
 | `budget_bytes` | Total item text of one event, 1–24576 (default 24576). Push frames keep the rest of the bounded hook reply. |
 | `[harness.<name>]` | `claude-code` or `codex`; OpenCode has no Pull. `events` lists pull events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`); `host_timeout_ms` gives each listed event's native hook timeout, 1600–600000. The host timeout starts before the daemon accepts the connection: the event ceiling is that timeout minus 1500 ms and at most 60000 ms, and a plan gets only what remains after admission and planning (less than 100 ms of the event ceiling left yields no plan). |
 | `[[producer]]` | `name` (`[a-z][a-z0-9-]{0,63}`, unique); `order` (delivery order, ties by name); `events`; `roles` (default `["root"]`; `"child"` is an explicit opt-in); `fields`; `deadline_ms` (1–60000); `max_bytes` (1–`budget_bytes`); `enabled` (default `true`); `argv.<harness>` (1–32 entries of at most 1024 bytes, run directly by the hook as the hook's own user, never through a shell); `tools.<harness>` (required for tool events, refused otherwise: exact native tool names or `"*"`). |

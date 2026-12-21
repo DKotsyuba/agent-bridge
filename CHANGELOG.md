@@ -20,21 +20,34 @@ source, and the crates are not published to crates.io.
 - `Client::with_expected_server_uid` binds SDK exchanges to an explicit Bridge
   server UID. The server's UID is checked before any byte is written.
   `Client::new` keeps requiring the caller's own UID.
-- Opt-in Pull v1 (`bridge.pull.v1`) for the standalone native daemon. A trusted
-  `[pull]` configuration names up to 16 producers and bounded in-memory state;
-  the Linux `--system` service refuses it. Claude Code and Codex hooks opt in per
-  command with `bridge-hook <channel> <harness> --pull-gen <G>`; missing or
-  malformed values run the plain hook. Producers answer one bounded stdin/stdout
-  request per event and must write one LF-terminated reply and exit 0 within
-  their deadline (`serve_stdio` exits `124` when it passes). Bridge delivers
-  their items ahead of push frames in the same hook reply and commits `ok`
-  reply cookies only after the hook's verified `flushed` confirmation; `empty`
-  reply cookies commit at assembly while binding, context and cookie version
-  are unchanged and remain if the later reply is unconfirmed; configuring Pull
-  neither installs nor activates hooks. `bridge-protocol`
-  supplies the DTOs, strict codec and std-only helpers, re-exported by
-  `bridge-sdk`. See the [Pull v1 contract](crates/bridge-protocol/docs/pull-v1.md)
-  and [configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
+- Opt-in Pull v1 (`bridge.pull.v1`) for the standalone native daemon, with
+  optional shadow-only support in the Linux system service. A trusted `[pull]`
+  configuration names up to 16 producers and bounded in-memory state; Claude
+  Code and Codex hooks opt in per command with `bridge-hook <channel> <harness>
+  --pull-gen <G>`; missing or malformed values run the plain hook. Producers
+  answer one bounded stdin/stdout request per event and must write one
+  LF-terminated reply and exit 0 within their deadline (`serve_stdio` exits
+  `124` when it passes). Bridge delivers their items ahead of push frames in the
+  same hook reply and commits `ok` reply cookies only after the hook's verified
+  `flushed` confirmation; `empty` reply cookies commit at assembly while
+  binding, context and cookie version are unchanged and remain if the later
+  reply is unconfirmed; configuring Pull neither installs nor activates hooks.
+  `bridge-protocol` supplies the DTOs, strict codec and std-only helpers,
+  re-exported by `bridge-sdk`. See the
+  [Pull v1 contract](crates/bridge-protocol/docs/pull-v1.md) and
+  [configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
+- Linux system-service Pull shadow mode: an account worker loads its optional
+  `[pull]` configuration after dropping to the account UID with the same trust
+  checks; it accepts only `shadow_generations` and refuses any
+  `deliver_generations` entry at startup, while absent `[pull]` is unchanged.
+  `[[producer_ingress]]` remains refused. Shadow plans run only on an active,
+  coordinator-connected worker for an authenticated, eligible hook whose
+  `--pull-gen` is paired to a configured shadow generation, using the existing
+  hook wire and coordinator IPC. They deliver no shadow items and change no
+  cookies, while normal Push remains subject to its deadlines. No system
+  deliver or automatic rollout is added; configuring Pull neither installs nor
+  activates hooks. See
+  [Linux system service](docs/configuration.md#linux-system-service).
 - Pull `tool_projection = "search_v1"` lets an opt-in root Claude Code
   `PreToolUse` producer receive bounded `tool_input` for configured Bash and/or
   Grep tools. One enabled producer per matching tool, one cookie across both
