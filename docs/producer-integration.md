@@ -200,7 +200,11 @@ committed, release only your local publication intention and leave delivery to B
 no native fallback, duplicate sender or second event id repairs an uncertain result.
 
 An authorized producer can instead use `Destination::Address` when `direct_address` is
-enabled. No recipient registration and no receiver `bridge_me` call is required, but the
+enabled. When the grant also declares a nonempty `native_scopes`, the destination
+address must lie within its exact host/harness/store prefix allowlist; omitted and
+empty `native_scopes` lists preserve the prior behavior. Before upgrading, audit
+grants that combine `direct_address = true` with nonempty `native_scopes`.
+No recipient registration and no receiver `bridge_me` call is required, but the
 recipient must still have an attested native route: an absent, dead or input-waiting
 recipient is a visible hold, never a guessed alternate chat.
 

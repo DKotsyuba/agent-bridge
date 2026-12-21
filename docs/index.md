@@ -23,6 +23,7 @@ archive before assuming unreleased changes on `main` are included.
 - [Interfaces](../crates/bridge-interfaces/README.md) — restricted root MCP, operator recovery guide, outbound Telegram notifier, packaging, and `bridge observe`
 - [Producer SDK](../crates/bridge-sdk/README.md) — synchronous v1 Rust client, transport deadlines, and Linux managed-attempt pinning
 - [Wire contract v1](../crates/bridge-protocol/docs/wire-v1.md) — NDJSON envelope, DTO bounds, fingerprints, and exact native reads
+- [Pull v1 contract](../crates/bridge-protocol/docs/pull-v1.md) — opt-in stdin/stdout context exchange, cookie commit rules; protocol-only, daemon and hook integration pending
 - [Core contract v1](../crates/bridge-core/docs/producer-core-v1.md) — core producer authority, bounded root delivery, routes, and lifetimes
 - [Native ingress contract v1](../crates/bridge-adapters/docs/producer-native-v1.md) — adapter channel registration, evidence claims, and audience assertions
 - [Attempt binding v1](../crates/bridge-adapters/docs/attempt-binding-v1.md) — Linux managed-attempt private journal, B1/B2 wire, and owner v2 boundaries

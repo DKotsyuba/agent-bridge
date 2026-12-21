@@ -20,6 +20,19 @@ source, and the crates are not published to crates.io.
 - `Client::with_expected_server_uid` binds SDK exchanges to an explicit Bridge
   server UID. The server's UID is checked before any byte is written.
   `Client::new` keeps requiring the caller's own UID.
+- `bridge-protocol` defines the opt-in Pull v1 stdin/stdout context exchange
+  (`bridge.pull.v1`) with strict bounded DTOs, a codec and a std-only producer
+  helper; `bridge-sdk` re-exports it. This is protocol-only for now: the Bridge
+  daemon and hook integration is pending. See the
+  [Pull v1 contract](crates/bridge-protocol/docs/pull-v1.md).
+
+### Fixed
+
+- Explicit-address producer v1 publications are now bounded by the grant's
+  nonempty `native_scopes` prefix allowlist; omitted and empty lists keep the
+  prior behavior. Audit grants that combine `direct_address = true` with
+  nonempty `native_scopes` before upgrading. See the
+  [wire v1 contract](crates/bridge-protocol/docs/wire-v1.md#publish).
 
 ## [0.10.3] - 2026-12-06
 

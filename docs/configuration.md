@@ -181,6 +181,16 @@ Use narrower prefixes, recipients, modes and kinds when the deployment allows.
 session address receive replies there; it never grants root identity or any
 product permission. See [Producer integration](producer-integration.md).
 
+`direct_address = true` permits explicit-address publication, but when
+`native_scopes` is nonempty the canonical destination's exact host/harness/store
+prefix must match an entry (or `*`). Omitted and empty `native_scopes` lists
+preserve the prior behavior: only `direct_address` and the recipient, kind, mode
+and policy allowlists apply. Before upgrading, audit grants that combine
+`direct_address = true` with a nonempty `native_scopes`; publications outside
+those scopes are now refused. Exact accepted retries keep their original custody.
+See the [core contract](../crates/bridge-core/docs/producer-core-v1.md#shared-per-boot-authority)
+for the full rule.
+
 For a managed OpenCode recipient, grant message publication explicitly; this
 example uses a direct native address and does not enable standalone root MCP:
 

@@ -1,6 +1,6 @@
 # Pull v1 — producer context exchange
 
-Contract: `bridge.pull.v1`, revision 1, opt-in. Provider: `bridge-protocol` (DTOs, strict codec and the std-only `serve_once` helper in `bridge_protocol::pull`), re-exported by `bridge-sdk` as `bridge_sdk::pull`. Consumers: producers that answer one native hook event with context items, and the Bridge hook that asks them. The push API of the [wire v1 contract](wire-v1.md) is unchanged and independent.
+Contract: `bridge.pull.v1`, revision 1, opt-in. Provider: `bridge-protocol` (DTOs, strict codec and the std-only `serve_once` helper in `bridge_protocol::pull`), re-exported by `bridge-sdk` as `bridge_sdk::pull`. Consumers: producers that answer one native hook event with context items, and the Bridge hook that asks them. Bridge daemon and hook integration is pending: the repository currently provides the protocol, codec and producer-side helper only. The push API of the [wire v1 contract](wire-v1.md) is unchanged and independent.
 
 Bridge alone delivers context. A pull producer only answers the request it receives on stdin; it never writes into a native session itself and has no fallback route.
 
@@ -15,7 +15,7 @@ Bridge alone delivers context. A pull producer only answers the request it recei
 1. Bridge starts the producer, writes exactly one request line (frame plus one LF) to its stdin and then **closes stdin**. The bridge hook must close the child's stdin after writing; `serve_once` reads until EOF and would otherwise wait.
 2. The producer writes exactly one reply line (frame plus one LF) to stdout and exits. `deadline_ms` is its time budget.
 3. Frames are single UTF-8 JSON objects without raw CR or LF, without trailing data, and without duplicate keys at any depth (the same strict framing as wire v1). Errors carry only static field names and reasons, never input text.
-4. No line, an invalid line, a mismatched `request_id` or a missed deadline is a failed pull: nothing is delivered and the stored cookie is unchanged. A producer that cannot answer writes `status: "unavailable"` instead.
+4. No line, an invalid line, a mismatched `request_id`, a nonzero exit or a missed deadline is a failed pull: nothing is delivered and the stored cookie is unchanged. A producer that cannot answer writes `status: "unavailable"` instead.
 
 ## Request
 
@@ -28,7 +28,7 @@ Bridge alone delivers context. A pull producer only answers the request it recei
 | `max_bytes` | Integer 1–65536; ceiling on the total UTF-8 bytes of all reply item texts. |
 | `event` | `{name, source?}`: native hook event name and optional source, each 1–64 bytes without control characters. |
 | `actor` | `{address, harness, role, context_gen}`: canonical four-component native address as in [wire v1](wire-v1.md#scalar-values-canonicalization-and-secrets) (uppercase escapes, re-encoding unchanged); `harness` equals the address harness component; `role` 1–64 bytes without control characters; `context_gen` integer 0–i64::MAX. |
-| `last_delivered` | Optional `{cookie?, same_context}`. `cookie` is the producer's stored cookie (absent or `null`: none stored). `same_context` is true iff the last delivery is still in the actor's current native context. |
+| `last_delivered` | Optional `{cookie?, same_context}`. `cookie` is the producer's stored cookie (absent or `null`: none stored). `same_context` is true iff Bridge holds a stored cookie that was committed in the actor's current `context_gen`; false when no cookie is stored or the last committed cookie belongs to an earlier generation. |
 | `native` | Object of at most 32 projected keys, each 1–64 bytes without control characters; values are opaque JSON. |
 
 Unknown request fields are ignored at every object level, so Bridge can extend the request additively. Missing required fields and invalid known fields are rejected. The request frame is at most 524288 bytes.
@@ -53,6 +53,17 @@ Status combinations:
 | `unavailable` | none | absent only |
 
 The total item text is at most the request's `max_bytes` (and never more than 65536 bytes); oversize is refused, never truncated. Unknown fields in the reply, its items or with a non-integer value in `diag` are rejected. The reply frame is at most 262144 bytes.
+
+## Cookie commit and context generation
+
+Cookie persistence is Bridge's decision, not the producer's. These rules are normative for the future Bridge daemon and hook consumer; daemon and hook integration is pending, so they are protocol-only today.
+
+- Bridge commits a cookie update only when the producer exits with status 0 within `deadline_ms` and the reply is valid. Producer stderr is discarded.
+- For `ok`, the commit happens only after every included item is verified `Flushed` into the actor's native context. A budget drop or an unverified flush commits nothing.
+- For `empty`, there are no items and the commit happens immediately once the reply is valid and the exit requirement above holds.
+- `unavailable`, `shadow` mode, a missing, stale, revoked or late reply, a nonzero exit or any error never commits a cookie update.
+- The commit is a compare-and-swap on the actor's generation/epoch: it applies only while the actor's current generation still matches the request's `actor.context_gen`.
+- `cookie` absent retains the stored cookie without refreshing its generation; `null` clears it; a string replaces it, recorded in the current actor generation.
 
 ## Normative examples
 
@@ -95,7 +106,7 @@ let result = serve_stdio(|request| {
 std::process::exit(if result.is_ok() { 0 } else { 1 });
 ```
 
-`serve_once(input, output, handler)` is the same helper over any `Read`/`Write` pair for tests. It reads to EOF (one frame plus one optional LF; reading stops once the input exceeds the frame bound), calls the handler once, sets `diag.ms` to the elapsed time, validates the reply against the request and writes one LF-terminated line. On `PullServeError::Read` or `InvalidRequest` the handler did not run; on `InvalidRequest` and `InvalidReply` nothing is written. Errors carry I/O kinds or static protocol errors only.
+`serve_once(input, output, handler)` is the same helper over any `Read`/`Write` pair for tests. It reads to EOF (one frame plus one optional LF; reading stops once the input exceeds the frame bound), calls the handler once, sets `diag.ms` to the elapsed time, validates the reply against the request and writes one LF-terminated line. It neither commits cookies nor talks to a daemon. On `PullServeError::Read` or `InvalidRequest` the handler did not run; on `InvalidRequest` and `InvalidReply` nothing is written. Errors carry I/O kinds or static protocol errors only.
 
 ## Executable fixture
 
