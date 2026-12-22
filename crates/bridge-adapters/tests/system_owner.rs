@@ -284,8 +284,9 @@ fn a_cut_during_an_active_hand_off_never_repeats_it() {
     }
 }
 
-/// Tool-boundary hooks of the running session race its owner for a stream of
-/// urgent messages: each message goes one way, once.
+/// The owner of a running session takes an urgent message while no hook runs,
+/// and tool-boundary hooks then race it for a stream of them: each message goes
+/// one way, once.
 #[test]
 fn tool_boundaries_and_the_owner_never_hand_over_the_same_message() {
     let unit = Unit::start_messaging(HARNESSES);
@@ -293,6 +294,9 @@ fn tool_boundaries_and_the_owner_never_hand_over_the_same_message() {
         let (to, from) = (&unit.accounts[target], &unit.accounts[source]);
         let mut native = running(to, Some("active_v1"));
         script(&mut native, active_receipt(to).0);
+        // Without this the hooks alone could take the whole stream below.
+        publish(from, to, "owner-alone", true, None);
+        assert!(eventually(30_000, || copies(&mut native, "owner-alone") == 1));
         let events: Vec<_> = (10..22).map(|index| format!("race-{index}")).collect();
         let mut hooked = String::new();
         let mut boundary = |native: &mut Harnessed| {
