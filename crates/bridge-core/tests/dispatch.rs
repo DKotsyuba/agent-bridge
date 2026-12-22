@@ -12,7 +12,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use bridge_core::dispatch::{
     AttemptFence, AttemptState, Attestation, CODEX_OWNER_RECHECK_ROUTE, Capabilities,
     DispatchCarrier, DispatchReport, DispatchTiming, EffectiveMode, Invoked, Lifecycle,
-    OWNER_AWAITING_INPUT, OWNER_NOT_IDLE, Outcome, Selection, dispatch_message, resolve_mode,
+    OWNER_AWAITING_INPUT, OWNER_FINISHED, OWNER_NOT_IDLE, Outcome, Selection, dispatch_message,
+    resolve_mode,
 };
 use bridge_core::framing::PROVENANCE_STATEMENT;
 use bridge_core::recovery::{DeliveryState, EvidenceEffect, EvidenceTier, IncidentState};
@@ -4852,4 +4853,181 @@ fn active_input_unknown_is_never_offered_twice() {
         storage.drain_inject(&owner, 1_000_001, &timing()).unwrap(),
         Selection::Idle
     );
+}
+
+/// Reserves, invokes and refuses one message-path attempt of `owner` at `now`.
+/// Returns its first member and whether it was active input, or `None` when
+/// nothing was due.
+fn refuse_due(
+    storage: &mut Storage,
+    owner: &Attestation,
+    evidence: &str,
+    now: u64,
+) -> Option<(String, bool)> {
+    let selection = storage
+        .reserve_next(owner, EffectiveMode::Message, now, &timing())
+        .unwrap();
+    let Selection::Attempt(record) = selection else {
+        assert!(matches!(selection, Selection::Held(_)), "{selection:?}");
+        return None;
+    };
+    assert!(matches!(
+        storage.mark_invoking(&record.fence, owner, now).unwrap(),
+        Invoked::Invoking(_)
+    ));
+    let outcome = if evidence == OWNER_FINISHED {
+        Outcome::KnownUnsent {
+            evidence: evidence.into(),
+        }
+    } else {
+        Outcome::DeferredKnownUnsent {
+            evidence: evidence.into(),
+        }
+    };
+    storage.record_outcome(&record.fence, outcome, now).unwrap();
+    Some((record.members[0].event_id.clone(), record.active_input()))
+}
+
+/// An owner that keeps refusing an urgent message during a turn is asked again
+/// with a delay that doubles from one to sixty seconds, for each refusal reason.
+/// Waiting normal work keeps its own sixty-second Codex recheck, the hold keeps
+/// its age, and PostToolUse may take the urgent message at once.
+#[test]
+fn refused_active_input_backs_off_without_delaying_other_routes() {
+    for evidence in [OWNER_FINISHED, OWNER_NOT_IDLE, OWNER_AWAITING_INPUT] {
+        let mut storage = store();
+        let recipient = codex("active-refused");
+        let owner = owner_input(&recipient, Lifecycle::Active, true);
+        // The urgent message is the older one, so age never favors the normal one.
+        storage
+            .publish(&urgent("urgent", &recipient), 1_000)
+            .unwrap();
+        storage
+            .publish(
+                &keep_all("agent-run", "normal", &recipient, Mode::Message),
+                1_001,
+            )
+            .unwrap();
+        let (mut steers, mut rechecks) = (Vec::new(), Vec::new());
+        for second in 2..=3_601 {
+            if let Some((event, active)) =
+                refuse_due(&mut storage, &owner, evidence, second * 1_000)
+            {
+                assert_eq!(event, if active { "urgent" } else { "normal" });
+                if active { &mut steers } else { &mut rechecks }.push(second);
+            }
+        }
+        let gaps: Vec<u64> = steers.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert_eq!(gaps[..7], [1, 2, 4, 8, 16, 32, 60], "{evidence}");
+        // A due recheck and a due steer may share a second; one waits for the next.
+        assert!(gaps[7..].iter().all(|gap| (60..=61).contains(gap)));
+        assert!((60..=66).contains(&steers.len()), "{}", steers.len());
+        assert!((57..=60).contains(&rechecks.len()), "{}", rechecks.len());
+        let hold = &storage.holds(10).unwrap()[0];
+        assert_eq!(hold.since_ms, 2_000);
+        assert_eq!(hold.reason, evidence);
+
+        let refused = steers[steers.len() - 1] * 1_000;
+        let hook = attempt(storage.drain_inject(&owner, refused, &timing()).unwrap());
+        assert_eq!(hook.members[0].event_id, "urgent");
+    }
+}
+
+/// A refused urgent message with nothing else waiting keeps the age of its hold,
+/// so it becomes a visible incident, and the Codex recheck never takes it. A new
+/// endpoint epoch asks at once.
+#[test]
+fn refused_active_input_hold_ages_and_a_new_epoch_resets_the_backoff() {
+    let mut storage = store();
+    let recipient = codex("active-aging");
+    let owner = owner_input(&recipient, Lifecycle::Active, true);
+    storage
+        .publish(&urgent("urgent", &recipient), 1_000)
+        .unwrap();
+    let mut last = 0;
+    for second in 2..=1_000 {
+        if let Some((_, active)) = refuse_due(&mut storage, &owner, OWNER_FINISHED, second * 1_000)
+        {
+            assert!(active);
+            last = second * 1_000;
+        }
+    }
+    assert_eq!(storage.holds(10).unwrap()[0].since_ms, 2_000);
+    storage.run_maintenance(1_000_000).unwrap();
+    assert!(
+        storage
+            .incidents(false, 1_000_000, 10)
+            .unwrap()
+            .iter()
+            .any(|incident| incident.kind == "recipient_held")
+    );
+    let renewed = Attestation::verified(
+        recipient.clone(),
+        recipient.native_session_id.clone(),
+        2,
+        Lifecycle::Active,
+        Capabilities {
+            inject: true,
+            message: true,
+        },
+        "fixture-proof",
+    )
+    .unwrap()
+    .with_active_input(true);
+    let record = attempt(
+        storage
+            .reserve_next(&renewed, EffectiveMode::Message, last + 1, &timing())
+            .unwrap(),
+    );
+    storage
+        .mark_invoking(&record.fence, &renewed, last + 2)
+        .unwrap();
+    storage
+        .record_outcome(
+            &record.fence,
+            Outcome::NativeAccepted {
+                evidence: "fixture owner receipt".into(),
+            },
+            last + 3,
+        )
+        .unwrap();
+    assert!(storage.holds(10).unwrap().is_empty());
+}
+
+/// The durable no-wake pause holds active input visibly, at reservation and
+/// before invocation; a natural PostToolUse still takes the urgent message.
+#[test]
+fn no_wake_pause_holds_active_input_but_not_the_tool_boundary() {
+    let mut storage = store();
+    let recipient = codex("active-paused");
+    let owner = owner_input(&recipient, Lifecycle::Active, false);
+    storage
+        .publish(&urgent("urgent", &recipient), 1_000)
+        .unwrap();
+    let reserved = attempt(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 1_001, &timing())
+            .unwrap(),
+    );
+    storage
+        .set_no_wake(
+            &recipient.to_canonical_string(),
+            true,
+            Some("owner paused the session"),
+            "ops-1",
+            1_002,
+        )
+        .unwrap();
+    assert!(matches!(
+        storage.mark_invoking(&reserved.fence, &owner, 1_003).unwrap(),
+        Invoked::Released(reason) if reason.contains("no-wake")
+    ));
+    assert!(matches!(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 10_000, &timing())
+            .unwrap(),
+        Selection::Held(reason) if reason.contains("no-wake")
+    ));
+    let hook = attempt(storage.drain_inject(&owner, 10_001, &timing()).unwrap());
+    assert_eq!(hook.members[0].event_id, "urgent");
 }
