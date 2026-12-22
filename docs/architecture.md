@@ -204,10 +204,13 @@ Rules enforced by core:
   reservation, so one of them takes the message. The reservation is released
   before invocation if the recipient, its epoch, its binding or its opt-in
   changed, or a member expired; a retired delivery scope is refused.
-- A refunded active-input refusal delays only the owner route for a running
-  recipient: 1 second, doubling to at most 60 seconds, counted from the event's
-  refusals under the current endpoint epoch. `PostToolUse` and idle delivery may
-  take the message at once. The refusal updates the reason of an existing owner
+- An active-input attempt that is provably unsent, for any reason, is refunded: it
+  uses no retry, send or managed epoch budget, so it never ends the event. It
+  delays only the owner route for a running recipient: 1 second, doubling to at
+  most 60 seconds, counted from the event's unsent and released active-input
+  attempts under the current endpoint epoch. `PostToolUse` and idle delivery may
+  take the message at once. An unknown outcome is never refunded or sent again,
+  and expiry still ends the event. An owner refusal updates the reason of an existing owner
   hold but not its timer, so the owner recheck of other work stays on schedule,
   and that recheck leaves urgent messages to active input.
 - Held and written-without-receipt hand-offs are non-terminal with recheck deadlines
