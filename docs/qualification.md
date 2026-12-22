@@ -219,6 +219,30 @@ credentials, and confines its processes with a paired network-denial control whe
 no network is intended. Keep the resulting logs and session identifiers private; publish
 only the build identity, the scope and the pass or fail result, as this page does.
 
+## Joint Pull test with the real producers
+
+[`pull_joint.rs`](../crates/bridge-adapters/tests/pull_joint.rs) runs a Bridge daemon and
+`bridge-hook` with the real `agent-memory`, `agent-run` and `agent-quota` programs on
+synthetic private state, with a stand-in host and without a model or network. It is ignored
+by default, and prints `SKIPPED` unless all three paths are set:
+
+```sh
+umask 022
+BRIDGE_TEST_NODE=/path/to/node \
+BRIDGE_JOINT_MEMORY=/path/to/agent-memory \
+BRIDGE_JOINT_RUN=/path/to/agent-run \
+BRIDGE_JOINT_QUOTA=/path/to/agent-quota \
+cargo nextest run -p bridge-adapters --offline --locked --test it \
+  --run-ignored only --no-capture -E 'test(pull_joint)'
+```
+
+It needs Linux, `git`, `mkfifo`, a private (`0700`) `TMPDIR` short enough for Unix socket
+paths, and a target directory outside group-writable parents (inherited ACLs count too),
+or the daemon does not admit the hook. The report lists what each scenario delivered,
+`bridge-hook` wall times with the load average, and the *known failures*: expectations
+that a real program does not meet today. A known failure that starts to hold fails the
+test until its marker is removed.
+
 ## Linux two-account system shadow lab
 
 Run this opt-in acceptance fixture in a fresh, disposable Linux VM with its
