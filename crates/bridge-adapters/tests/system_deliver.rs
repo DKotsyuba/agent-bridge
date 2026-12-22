@@ -588,9 +588,15 @@ impl Unit {
     }
 
     /// SIGKILLs every worker, then ends the coordinator, as a dying unit does.
+    /// Returns once their relays are gone too, as systemd does before a restart:
+    /// a next worker that reaches an old relay refuses to start.
     pub(crate) fn kill(&mut self) {
         self.workers.clear();
         self.coordinator = None;
+        for account in &self.accounts {
+            let relay = account.state().join("relay.sock");
+            assert!(eventually(10_000, || UnixStream::connect(&relay).is_err()));
+        }
     }
 
     /// Closes the link of account `a`; see [`Unit::cut_link_of`].
