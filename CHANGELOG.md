@@ -4,6 +4,15 @@ All notable changes to Agent Bridge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions describe the
 source, and the crates are not published to crates.io.
 
+## [0.12.1] - 2026-12-22
+
+### Fixed
+
+- The Pull projection `run_bind_v1` reads the Agent Run receipt that Claude Code
+  passes to `PostToolUse`: the structured content as one JSON string. Until now
+  every Claude Code receipt was omitted, so a Pull producer could not bind the
+  started run to its session. Failed and inexact results still give no receipt.
+
 ## [0.12.0] - 2026-12-22
 
 ### Added

@@ -6,11 +6,11 @@ Full docs map: [docs/index.md](docs/index.md).
 
 ## Current source and platform scope
 
-- **Source state:** `main` currently carries Cargo version `0.12.0`, storage
+- **Source state:** `main` currently carries Cargo version `0.12.1`, storage
   schema 11 (`crates/bridge-core/src/schema.rs`), producer API v1 (wire
   revision 4, core/native revision 3), and Rust `1.98.1` (`rust-toolchain.toml`).
-  Published `v0.12.0` release archives differ from `main`; do not imply
-  unreleased changes on `main` are in published `0.12.0`.
+  Published `v0.12.1` release archives differ from `main`; do not imply
+  unreleased changes on `main` are in published `0.12.1`.
 - **Platforms:** macOS Apple silicon is the supported release platform; Linux
   x86_64 and ARM64 are source and local-bundle candidates. Native qualification
   is route-specific and manual; see [docs/qualification.md](docs/qualification.md).
