@@ -5069,21 +5069,21 @@ argv.claude-code = ["{exe}", "memory"]
                 let _ = hook.write_all(&flushed_line(digest));
             }),
             ("no extension", |hook, line, digest| {
-                // The confirmation deadline is 400 ms after the reply was
+                // The confirmation deadline is 1 s after the reply was
                 // written. Each repeat comes within it, but the `flushed`
                 // after it would match only if a repeat renewed it.
+                std::thread::sleep(Duration::from_millis(400));
+                hook.write_all(line).unwrap();
                 std::thread::sleep(Duration::from_millis(200));
                 hook.write_all(line).unwrap();
-                std::thread::sleep(Duration::from_millis(150));
-                hook.write_all(line).unwrap();
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(600));
                 let _ = hook.write_all(&flushed_line(digest));
             }),
         ];
         for (case, confirm) in cases {
             let (sink, mut channel) = bound_channel();
             if case == "no extension" {
-                channel.timing.handoff_ms = 400;
+                channel.timing.handoff_ms = 1_000;
             }
             let state = channel.pull.as_deref().unwrap();
             let ups = payload(HookKind::UserPromptSubmit, None);
