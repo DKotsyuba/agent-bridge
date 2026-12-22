@@ -824,7 +824,10 @@ fn a_bad_pull_file_disables_pull_for_its_account_only() {
     assert_eq!(good.prompt(&mut harness, 12), "ITEM_A");
     let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &bad.store());
     good.publish("push", bad, "PUSH_ONLY");
-    let context = bad.prompt(&mut harness, 12);
+    let context = (0..PUSH_HOOKS)
+        .map(|_| bad.prompt(&mut harness, 12))
+        .find(|context| !context.is_empty())
+        .unwrap_or_else(|| panic!("no Push: {}", unit.log()));
     assert!(context.contains("PUSH_ONLY"), "{context}");
     assert!(!context.contains("ITEM_"), "{context}");
 }

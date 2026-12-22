@@ -4420,10 +4420,21 @@ argv.claude-code = ["{exe}", "memory"]
         epoch: u64,
         client: impl FnOnce(&mut BufReader<UnixStream>) + Send,
     ) -> bool {
+        system_hook_as(channel, &draining_at(epoch), generation, epoch, client)
+    }
+
+    /// Like [`system_hook`] for the given `admission`.
+    #[cfg(target_os = "linux")]
+    fn system_hook_as(
+        channel: &ChannelState,
+        admission: &HookAdmission,
+        generation: u64,
+        epoch: u64,
+        client: impl FnOnce(&mut BufReader<UnixStream>) + Send,
+    ) -> bool {
         let (daemon, hook) = UnixStream::pair().unwrap();
         let mut writer = daemon.try_clone().unwrap();
         let mut reader = BufReader::new(daemon);
-        let admission = draining_at(epoch);
         let harness = Harness::CLAUDE_CODE;
         let ask = PullAsk {
             offer: PullOffer {
@@ -4437,7 +4448,7 @@ argv.claude-code = ["{exe}", "memory"]
             let step = serve(
                 channel,
                 harness,
-                &admission,
+                admission,
                 &payload(admission.kind, None),
                 Some((ask, Some(epoch))),
                 &mut reader,
@@ -4451,7 +4462,7 @@ argv.claude-code = ["{exe}", "memory"]
                     uid: 0,
                 },
                 harness,
-                &admission,
+                admission,
                 step,
                 &mut reader,
                 &mut writer,
@@ -4730,11 +4741,16 @@ argv.claude-code = ["{exe}", "memory"]
     }
 
     /// A session bound again, or a worker fenced, while the hook runs its producers
-    /// gets no item: no cookie is written and no Push is reserved.
+    /// gets no item: no cookie is written and no Push is reserved, whether or not
+    /// the hook could drain Push.
     #[cfg(target_os = "linux")]
     #[test]
     fn system_deliver_change_before_completion_delivers_nothing() {
-        for rebind in [true, false] {
+        let start = admission(HookKind::SessionStart, "s1");
+        for (rebind, hook) in [true, false]
+            .into_iter()
+            .flat_map(|rebind| [(rebind, draining()), (rebind, start.clone())])
+        {
             let (sink, mut channel) = queued_channel();
             let store = shared_store();
             let custody = Arc::clone(&store) as Arc<dyn Custody>;
@@ -4747,7 +4763,7 @@ argv.claude-code = ["{exe}", "memory"]
             channel.pull = Some(Arc::new(state.unwrap()));
             let root = draining();
             lock_registry(&channel.registry).fixture_install_inject_binding(&root.address, 3);
-            assert!(!system_hook(&channel, 12, 3, |hook| {
+            assert!(!system_hook_as(&channel, &hook, 12, 3, |hook| {
                 let HookReply::Plan(plan) = system_reply(hook) else {
                     panic!("expected plan");
                 };
@@ -4764,7 +4780,8 @@ argv.claude-code = ["{exe}", "memory"]
                     HookReply::Channel(ChannelResponse::Ok)
                 ));
             }));
-            assert!(stored_rows(&store, &root).is_empty(), "rebind: {rebind}");
+            let rows = stored_rows(&store, &root);
+            assert!(rows.is_empty(), "rebind: {rebind}, {}", hook.kind.as_str());
             assert_eq!(
                 sink.queued_state(),
                 (DeliveryState::Unhanded, "none".into())
