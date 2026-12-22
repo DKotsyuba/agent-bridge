@@ -647,10 +647,17 @@ fn protocol_error(_: ProtocolError) -> ApiError {
     failure(ErrorClass::Invalid, "invalid_request")
 }
 /// Maps precommit storage failure classes without native/SQLite diagnostics.
+///
+/// `Busy` (a held write lock, fenced ingress or a full disk) has committed
+/// nothing, so its hint asks for the exact same request again. A hint of `never`
+/// would let a producer drop a request that was not accepted.
 fn storage_error(error: impl Into<CoreError>) -> ApiError {
     match error.into() {
         CoreError::Capacity { .. } => failure(ErrorClass::Capacity, "capacity"),
-        CoreError::Busy(_) => failure(ErrorClass::Busy, "storage_busy"),
+        CoreError::Busy(_) => ApiError {
+            retry_hint: RetryHint::SameIdentity,
+            ..failure(ErrorClass::Busy, "storage_busy")
+        },
         CoreError::Conflict { .. } => failure(ErrorClass::Conflict, "custody_conflict"),
         CoreError::Unsupported(_) => failure(ErrorClass::Unsupported, "native_mode_unsupported"),
         CoreError::InvalidEnvelope(_) => failure(ErrorClass::Invalid, "invalid_envelope"),

@@ -224,6 +224,8 @@ in-flight operation cannot still commit.
   *unknown*. A later retry-only refusal cannot erase that uncertainty, and the SDK keeps
   the original reconciliation key. One absolute deadline covers connect, write, read and
   at most one identical reconnect; partial traffic never renews it.
+- A `storage_busy` error committed nothing and carries `same_identity`. Keep the
+  intention and repeat the exact request after a delay. The SDK does not retry it.
 - Exact committed registration recovery is historical, spends no proof twice, and
   restores the route association after a restart, never a fresh invocation. A new request
   for an existing operation requires fresh same-origin evidence; closed and expired routes
