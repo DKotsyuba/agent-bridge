@@ -160,16 +160,22 @@ export default {
 
     /** Offer one native context point of a bound session. Requests of parallel calls
      * overlap, so a slow producer delays only its own call. A tool call of an ended
-     * execution is offered nothing.
+     * execution is offered nothing. Bridge may admit a request's hook event after the
+     * `Stop` of an execution that ended while it ran, which would leave the session
+     * marked active, so another `Stop` follows unless a new execution has begun.
      * @param {'PostToolUse'|'UserPromptSubmit'} kind Normalized event. @param {string} sessionID Native actor id.
      * @param {object} call Native call metadata only. @param {(context:string)=>void} apply Synchronous native mutation.
      * @returns {Promise<void>} Fail-open completion. */
     async function offerContext(kind, sessionID, call, apply) {
       const actor = sessions.get(sessionID);
       if (!active || !actor || contexts.size >= MAX_PENDING || (kind === 'PostToolUse' && ended.has(sessionID))) return;
+      const before = ended.get(sessionID);
       const { done, cancel } = requestContext({ hook_event_name: kind, session_id: sessionID, ...(actor.child ? { agent_id: sessionID } : {}), ...call }, apply);
       contexts.set(done, { kind, sessionID, cancel });
       try { await done; } finally { contexts.delete(done); }
+      const now = ended.get(sessionID);
+      // Not awaited: the native call does not wait for the observation.
+      if (now && now !== before) void observe('Stop', sessionID);
     }
 
     /** Read immutable native parent facts. A timeout only discards metadata;

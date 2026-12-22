@@ -596,6 +596,34 @@ for (const end of ['interrupted', 'failed']) test(`an execution ${end} during a 
   } finally { await host.dispose(); }
 });
 
+for (const restarted of [false, true]) test(`a context hook admitted after the execution ended ${restarted ? 'is left to the new execution' : 'is followed by another Stop'}`, { timeout: 20000 }, async () => {
+  const host = await contextHost('2.6.6', 'exit 0', { timeoutMs: 10000, pullGeneration: 9 });
+  /** @type {string[]} Lifecycle events in the order the daemon admits them. */
+  const admitted = [];
+  try {
+    await host.hooks.get('execute.before')({ sessionID: 'root', id: 'a', tool: 'edit' });
+    replaceExecFile((real, command, args, options, callback) => {
+      let name;
+      const finish = () => { admitted.push(name); callback(null, '', ''); };
+      const stdin = new Writable({ write(bytes, encoding, done) {
+        name = JSON.parse(bytes.toString()).hook_event_name;
+        done();
+        // The context request reaches the daemon late and cannot be recalled.
+        if (args.includes('--pull-gen')) setTimeout(finish, 300); else finish();
+      } });
+      return { stdin, stdout: new EventEmitter(), kill: () => true };
+    });
+    const call = host.hooks.get('execute.after')(completed('a', { content: 'DONE' }));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    host.publish({ type: 'session.execution.interrupted', data: { sessionID: 'root' } });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    if (restarted) host.publish({ type: 'session.execution.started', data: { sessionID: 'root' } });
+    await call;
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.deepEqual(admitted, restarted ? ['Stop', 'OpenCodeActivity', 'PostToolUse'] : ['Stop', 'PostToolUse', 'Stop']);
+  } finally { try { await host.dispose(); } finally { restoreExecFile(); } }
+});
+
 test('without the inject option nothing changes: no result hook, no offer, no compaction event', { timeout: 20000 }, async () => {
   const host = await contextHost('2.6.6', reply('CONTEXT'), null);
   try {
