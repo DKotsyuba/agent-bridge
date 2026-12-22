@@ -174,6 +174,7 @@ Retirement fences new custody and (for retire_unhanded) new invoking transitions
 - Classes: `auth`, `forbidden`, `invalid`, `unsupported`, `conflict`, `capacity`, `busy`, `unavailable`, `outcome_unknown`.
 - Retry hints: `never`, `same_identity`, `fresh_evidence_same_identity`, `observe_same_identity`.
 - Mutation effects: `not_committed`, `committed`, `committed_replay`, `unknown`.
+- `busy` with reason `storage_busy` committed nothing and carries `same_identity`: the write lock was held, ingress or the recipient was fenced, or the disk was full. Repeat the exact request later, with a delay; a full disk clears only when space is freed. A failure at commit is `outcome_unknown`, never `storage_busy`.
 - Reconciliation key tagged `type`: `registration` with `request_id`, `event` with `event_id`, `close` with `request_id`, `consume` with `request_id`, `retire` with `request_id`.
 
 Reasons include `unsupported_host_path`, `needs_new_attestation`, `caller_scope_conflict`, `immutable_operation_conflict`, `intent_conflict`, `legacy_event_identity`, `route_not_accessible`, `route_closed`, `route_expired`, `shared_session_policy_required`, `assertion_expired`, `assertion_consumed`, `assertion_audience_mismatch`, `assertion_invocation_mismatch`, and qualified evidence missing/mixed/ambiguous/stale/duplicate reasons. Reasons are generic service/native semantics, never product handlers.

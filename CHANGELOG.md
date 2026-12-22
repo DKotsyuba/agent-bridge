@@ -22,6 +22,12 @@ source, and the crates are not published to crates.io.
   per dispatch pass instead of up to four, so its backlog delays other
   recipients less.
 
+### Fixed
+
+- The producer v1 `storage_busy` error, which commits nothing, now carries the
+  retry hint `same_identity` instead of `never`, so a producer that follows the
+  hint no longer drops a request that Bridge did not accept.
+
 ## [0.11.0] - 2026-12-22
 
 ### Fixed

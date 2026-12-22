@@ -2823,3 +2823,51 @@ fn native_scope_grant_preserves_route_delivery() {
         1
     );
 }
+
+/// A second connection holding the write lock past the busy timeout commits
+/// nothing and asks for the exact request again. That retry is accepted once,
+/// and a repeat after an unnoticed success returns the same receipt.
+#[test]
+fn busy_publication_asks_for_the_same_identity_and_is_accepted_once() {
+    let dir = TempDir::new("busy-publication");
+    let path = dir.path("state.db");
+    let mut storage = store(&path);
+    let route = storage
+        .register_call(
+            TOKEN,
+            "register",
+            &registration("job"),
+            Some(&origin("use", "root")),
+            &|| 1000,
+        )
+        .unwrap();
+    let request = publication(&route.route_key, "event", None);
+    let holder = rusqlite::Connection::open(&path).unwrap();
+    let events = || -> i64 {
+        holder
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap()
+    };
+
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let refused = storage.publish_v1(TOKEN, &request, &|| 1001).unwrap_err();
+    assert_eq!(refused.class, ErrorClass::Busy);
+    assert_eq!(refused.reason, "storage_busy");
+    assert_eq!(refused.retry_hint, RetryHint::SameIdentity);
+    assert_eq!(refused.effect, Some(MutationEffect::NotCommitted));
+    assert_eq!(
+        refused.reconciliation,
+        Some(ReconciliationKey::Event {
+            event_id: "event".into()
+        })
+    );
+    holder.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(events(), 0);
+
+    let accepted = storage.publish_v1(TOKEN, &request, &|| 1002).unwrap();
+    assert!(!accepted.replayed);
+    let repeated = storage.publish_v1(TOKEN, &request, &|| 1003).unwrap();
+    assert!(repeated.replayed);
+    assert_eq!(repeated.receipt, accepted.receipt);
+    assert_eq!(events(), 1);
+}
