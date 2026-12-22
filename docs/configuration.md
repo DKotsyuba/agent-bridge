@@ -745,4 +745,24 @@ Input limits are layered. Every ordinary hook input is capped at 64 KiB. The rea
 
 The paired `agent-run hook bridge-pull` producer supports only `--transport codex_queue` (default) and `claude_uds`, matching the request harness, and refuses OpenCode and `--quiet`; it answers `empty` for non-root, other events or non-Run tools and `unavailable` for transport, harness, native-field or session mismatch, never falls back to legacy hooks, and keeps its existing status rules (0 after a reply line, 1 when no valid reply could be written with payload-free stderr, 124 missed deadline, 2 usage or local precondition); `shadow` makes no durable writes. The existing `agent-run hook bind --quiet` remains an independent binding-only fallback: it performs the same bindings (including per-job batch outcomes), prints `{}` instead of host context, keeps its stderr diagnostics and exit status (a failed batch job still exits 2), is refused on `hook context` and `hook bridge-pull`, and shares one binding with Pull in either order; it is not a context route.
 
+### Checking Pull before adding `--pull-gen`
+
+`bridge doctor --daemon-config <FILE>` adds `pull.*` checks. They only read and
+connect: no producer is started and nothing is written. Run doctor as the daemon
+user with `--home`, `--state`, `--config` (with `[operator]`, over the same core
+socket) and `--daemon-config`.
+
+| Check | Meaning and action |
+| --- | --- |
+| `pull.config` | `not_configured`: no `[pull]`, Pull is off. `fail`: the daemon's own loader refuses the file (`reason` quotes no value), so the daemon would not start; fix the file. `warn`: valid, but no generation, event or producer can produce a plan. |
+| `pull.producer.<name>` | Events, deadline, byte limit, cookie use and, per harness, whether the command passes the daemon's and the hook's trust rules. `fail`: install it at a canonical path, owned by the daemon user or root, not group- or world-writable and not setuid or setgid. |
+| `pull.budget` | Per harness event: the host timeout, the 1500 ms Bridge reserves and the rest for producers. `warn` when a `deadline_ms` exceeds that rest (the run is cut short) or the rest is smaller than the reserve. Raise the host hook timeout together with `host_timeout_ms`, or lower `deadline_ms`. |
+| `pull.build` | `fail`: `bridge-hook` of the active release and the running daemon are different builds, an unsupported pair; restart the daemon from the active release. `not_verified`: one of them cannot be read, or both are unlabelled `dev` builds. |
+| `pull.state` | What the running daemon reports: `off`, `shadow`, `deliver` or `store_unavailable`. `store_unavailable` is `fail`: repair the store and restart. A state that differs from the file is `warn`: restart the daemon. An older or unreachable daemon is `not_verified`. |
+
+Doctor does not read the host hook configuration, so neither `--pull-gen` nor
+the real host timeouts are checked, and no `ok` establishes live host behavior.
+The checks describe a standalone daemon; a system account accepts only shadow
+generations, which doctor does not check.
+
 ## Environment

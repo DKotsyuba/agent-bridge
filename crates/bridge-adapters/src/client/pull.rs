@@ -622,7 +622,7 @@ fn exchange(
 /// ([`trusted_executable`]: absolute, canonical, an executable regular file
 /// that only `uid` or root can replace) and refuses setuid and setgid files, so
 /// the producer always runs as this user.
-fn trusted_program(program: &Path, uid: u32) -> Result<(), PullFailure> {
+pub(crate) fn trusted_program(program: &Path, uid: u32) -> Result<(), PullFailure> {
     trusted_executable(program, uid).map_err(|_| PullFailure::Untrusted)?;
     match std::fs::metadata(program) {
         Ok(metadata) if metadata.mode() & 0o6000 == 0 => Ok(()),

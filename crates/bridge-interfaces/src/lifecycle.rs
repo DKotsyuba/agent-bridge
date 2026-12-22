@@ -238,7 +238,7 @@ pub fn alive(record: &PidRecord) -> bool {
 /// Whether `exe` is the component's executable inside a sealed release of
 /// `home`: `<home>/releases/<id>/bin/<executable>` (both canonical), a
 /// regular file.
-fn managed_exe(home: &Path, component: Component, exe: &Path) -> bool {
+pub(crate) fn managed_exe(home: &Path, component: Component, exe: &Path) -> bool {
     let Ok(releases) = home.join("releases").canonicalize() else {
         return false;
     };

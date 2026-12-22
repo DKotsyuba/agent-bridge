@@ -585,6 +585,8 @@ pub struct ChannelServer {
     identity: (u64, u64),
     /// Shared state.
     state: Arc<ChannelState>,
+    /// A Pull configuration was given but its run could not be recorded.
+    pull_store_unavailable: bool,
     /// Accept loop.
     accept: Option<JoinHandle<()>>,
     /// Exclusive endpoint lock (`<socket>.lock`), held for the server's whole
@@ -776,6 +778,7 @@ impl ChannelServer {
         let delivery = Arc::new(LocalDelivery::new(Arc::clone(&custody)));
         // Pull is optional: a store that cannot record the run must not take
         // Push down with it.
+        let configured = pull.is_some();
         let pull = pull.and_then(|config| {
             pull::PullState::new(config, Arc::clone(&custody))
                 .inspect_err(|_| {
@@ -783,7 +786,8 @@ impl ChannelServer {
                 })
                 .ok()
         });
-        Self::start_limited(
+        let unavailable = configured && pull.is_none();
+        let mut server = Self::start_limited(
             socket,
             registry,
             custody,
@@ -791,7 +795,22 @@ impl ChannelServer {
             delivery,
             Limits::DEFAULT,
             pull.map(Arc::new),
-        )
+        )?;
+        server.pull_store_unavailable = unavailable;
+        Ok(server)
+    }
+
+    /// What Pull does on this channel: `off`, `shadow`, `deliver`, or
+    /// `store_unavailable` (configured, but off until the next restart).
+    pub fn pull_state(&self) -> &'static str {
+        if self.pull_store_unavailable {
+            "store_unavailable"
+        } else {
+            self.state
+                .pull
+                .as_deref()
+                .map_or("off", pull::PullState::label)
+        }
     }
 
     /// Starts the channel with an explicit delivery boundary and local producer custody.
@@ -925,6 +944,7 @@ impl ChannelServer {
             .name("bridge-adapter-channel".into())
             .spawn(move || accept_loop(listener, accept_state))?;
         Ok(ChannelServer {
+            pull_store_unavailable: false,
             socket: socket.to_path_buf(),
             identity: (metadata.dev(), metadata.ino()),
             state,

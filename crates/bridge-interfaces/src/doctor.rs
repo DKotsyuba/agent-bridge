@@ -7,7 +7,10 @@
 //! `warn`, `not_configured` or `not_verified`. Declared adapter
 //! capabilities and the Telegram channel are always `not_verified`: only
 //! separately recorded host qualification evidence can establish them.
-//! The overall qualification is `not_verified`.
+//! The overall qualification is `not_verified`. With a daemon configuration
+//! the `pull.*` checks say whether opt-in Pull would work.
+
+mod pull;
 
 use std::path::{Path, PathBuf};
 
@@ -142,14 +145,25 @@ pub fn run(input: &DoctorInput) -> Vec<Check> {
             }
         }
     }
+    let mut loaded = None;
     if let Some(path) = &input.config {
         match InterfacesConfig::load(path) {
-            Ok(config) => interfaces(&config, &mut push),
+            Ok(config) => {
+                interfaces(&config, &mut push);
+                loaded = Some(config);
+            }
             Err(error) => push("config.interfaces", "fail", json!(error)),
         }
     }
     if let Some(path) = &input.daemon_config {
         adapters(path, release_dir.as_deref(), &mut push);
+        let context = pull::Context {
+            home: input.home.as_deref(),
+            state: input.state.as_deref(),
+            release: release_dir.as_deref(),
+            interfaces: loaded.as_ref(),
+        };
+        pull::checks(path, &context, &mut push);
     }
     push(
         "qualification",

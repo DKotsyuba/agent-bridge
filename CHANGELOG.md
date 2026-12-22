@@ -19,6 +19,11 @@ source, and the crates are not published to crates.io.
 
 ### Added
 
+- `bridge doctor --daemon-config` reports read-only `pull.*` checks: the Pull
+  file by the daemon's own loader, producer command trust, host timeout budget,
+  matching hook and daemon builds and the running daemon's Pull state.
+- The operator `counts` response carries an optional `daemon` object with the
+  daemon's build and Pull state.
 - The standalone native daemon can open an opt-in cross-account producer
   ingress (`[[producer_ingress]]`). It is off by default, and the Linux system
   service refuses it. Each entry serves one other local account and one

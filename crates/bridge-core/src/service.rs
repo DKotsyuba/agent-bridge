@@ -314,6 +314,19 @@ pub struct DeliveryCounts {
     pub open_incidents: u64,
 }
 
+/// What the process serving a core socket says about itself. Every field is
+/// optional: a daemon that does not report it leaves it unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    /// Release identity of the daemon, `<version>+<build label>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// Pull state: `off`, `shadow`, `deliver` or `store_unavailable`; a
+    /// string so that a later state does not break an older client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<String>,
+}
+
 /// A bearer token that never appears in `Debug` output.
 ///
 /// On the wire it is a plain JSON string (the early wire format is
@@ -632,6 +645,10 @@ pub enum Response {
     Counts {
         /// Count of events per delivery tier.
         counts: DeliveryCounts,
+        /// Facts the serving daemon reports about itself; absent from a
+        /// daemon that reports none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daemon: Option<DaemonInfo>,
     },
     /// An operator action was applied (and audited).
     Done,
@@ -736,6 +753,8 @@ type BoxedCarrier = Box<dyn DispatchCarrier + Send>;
 
 /// Shared server state behind the worker threads.
 struct ServiceState {
+    /// Set once by the hosting daemon, reported with the delivery counts.
+    daemon_info: std::sync::OnceLock<DaemonInfo>,
     /// The custody store; its lock also fences shutdown against publishes.
     storage: Mutex<Storage>,
     /// Wakes the standalone dispatch loop at shutdown or after a full backlog burst.
@@ -884,6 +903,7 @@ fn start_inner(
         .set_nonblocking(true)
         .map_err(|error| io_failure(format!("cannot set socket non-blocking: {error}")))?;
     let state = Arc::new(ServiceState {
+        daemon_info: std::sync::OnceLock::new(),
         storage: Mutex::new(storage),
         dispatch_wake,
         authorizer,
@@ -940,6 +960,12 @@ fn io_failure(detail: String) -> CoreError {
 }
 
 impl Running {
+    /// Records what the hosting daemon reports with the delivery counts; only
+    /// the first call has an effect.
+    pub fn set_daemon_info(&self, info: DaemonInfo) {
+        let _ = self.state.daemon_info.set(info);
+    }
+
     /// Subscribes to coalesced custody commits before coordinated ingress is activated.
     pub fn coordinated_acceptance(&self) -> Option<mpsc::Receiver<()>> {
         let mut storage = lock_storage(&self.state.storage);
@@ -1669,6 +1695,7 @@ fn serve(state: &ServiceState, request: Request) -> Result<Response, Refusal> {
             let storage = lock_storage(&state.storage);
             let count = |state: DeliveryState| storage.count_delivery(state);
             Ok(Response::Counts {
+                daemon: state.daemon_info.get().cloned(),
                 counts: DeliveryCounts {
                     unhanded: count(DeliveryState::Unhanded)?,
                     reserved: count(DeliveryState::Reserved)?,

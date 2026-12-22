@@ -46,6 +46,18 @@ bridge doctor \
 adapter capabilities and Telegram always report `not_verified` because
 configuration is not live qualification.
 
+With `--daemon-config`, `pull.*` checks answer whether opt-in Pull would work:
+the file (`pull.config`), each producer's command (`pull.producer.<name>`), the
+host timeout budget (`pull.budget`), hook and daemon builds (`pull.build`) and
+the daemon's Pull state (`pull.state`). `fail` needs a fix before adding
+`--pull-gen` to host hooks; see
+[Checking Pull](configuration.md#checking-pull-before-adding---pull-gen).
+
+The operator `counts` response carries an optional `daemon` object
+(`build`: `<version>+<label>`, `pull`: `off`, `shadow`, `deliver` or
+`store_unavailable`). Older clients ignore it; when it is absent, as from an
+older daemon or a system account, both values are unknown.
+
 ### Packaging, install, lifecycle, and rollback
 
 ```sh

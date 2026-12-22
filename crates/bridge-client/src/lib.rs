@@ -17,7 +17,7 @@
 pub use bridge_core::recovery::{
     EvidenceTier, HoldView, IncidentPage, IncidentView, LineageScope, RetentionView,
 };
-pub use bridge_core::service::{DeliveryCounts, DeliveryEvidence};
+pub use bridge_core::service::{DaemonInfo, DeliveryCounts, DeliveryEvidence};
 pub use bridge_core::{
     CoreError, CustodyReceipt, Envelope, EnvelopeHash, EventId, ExpiresAt, Harness, Kind, Metadata,
     Mode, NativeAddress, Payload, Policy, PublisherId, SCHEMA_VERSION, StreamId,
@@ -455,13 +455,22 @@ impl BridgeClient {
     /// Reads bounded delivery counts (events per tier plus open
     /// incidents); operator grants only.
     pub fn counts(&mut self, token: &str) -> Result<DeliveryCounts, ProtocolError> {
+        self.counts_report(token).map(|(counts, _)| counts)
+    }
+
+    /// [`BridgeClient::counts`] with what the daemon reports about itself,
+    /// `None` when it reports nothing; operator grants only.
+    pub fn counts_report(
+        &mut self,
+        token: &str,
+    ) -> Result<(DeliveryCounts, Option<DaemonInfo>), ProtocolError> {
         match self.round_trip(
             &Request::Counts {
                 token: Token::new(token),
             },
             false,
         )? {
-            Response::Counts { counts } => Ok(counts),
+            Response::Counts { counts, daemon } => Ok((counts, daemon)),
             Response::Error { class, detail } => Err(ProtocolError { class, detail }),
             other => Err(ProtocolError {
                 class: "internal".into(),
