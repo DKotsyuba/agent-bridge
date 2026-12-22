@@ -3459,17 +3459,24 @@ fn concurrent_publishers_and_dispatch_share_one_database_without_losing_events()
                 let mut storage = Storage::open(&db, Limits::new(1_000)).unwrap();
                 barrier.wait();
                 for index in 0..20 {
-                    storage
-                        .publish(
-                            &keep_all(
-                                publisher,
-                                &format!("evt-{index}"),
-                                &recipient,
-                                Mode::Message,
-                            ),
-                            1_000 + index,
-                        )
-                        .unwrap();
+                    let event = keep_all(
+                        publisher,
+                        &format!("evt-{index}"),
+                        &recipient,
+                        Mode::Message,
+                    );
+                    // SQLite does not queue writers, so on a slow disk the
+                    // dispatcher can outlast a busy timeout. `Busy` commits
+                    // nothing: retry the same identity, as a publisher does.
+                    let mut tries = 0;
+                    let receipt = loop {
+                        tries += 1;
+                        match storage.publish(&event, 1_000 + index) {
+                            Err(CoreError::Busy(_)) if tries < 20 => {}
+                            result => break result.unwrap(),
+                        }
+                    };
+                    assert!(!receipt.receipt.replayed, "a busy publish committed nothing");
                 }
             })
         })
@@ -3503,6 +3510,8 @@ fn concurrent_publishers_and_dispatch_share_one_database_without_losing_events()
     // Drain whatever the racing dispatcher did not reach.
     let shared = Mutex::new(Storage::open(&db, Limits::new(1_000)).unwrap());
     let mut carrier = ScriptedCarrier::new(Lifecycle::Inactive, ScriptedCarrier::accepted());
+    // Reclaims a reservation the racing dispatcher could not invoke in time.
+    shared.lock().unwrap().run_maintenance(500_000).unwrap();
     while matches!(
         drive(&shared, &mut carrier, &recipient, 500_000),
         DispatchReport::Sent { .. }
