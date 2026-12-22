@@ -728,12 +728,22 @@ Other harnesses keep only the general reply bound.
   with one item each can exceed it; every further item needs 2 more bytes.
 - Push frames, with the recipient note, take what is left. A backlog is split
   into frames of that size, and events that do not fit stay queued for the next
-  hook.
+  hook. When items alone leave no room for the next event, Bridge logs
+  `push_deferred` with code `beside_items`.
 - One event that is above the limit by itself is still delivered, but only in a
   reply without anything else. The host then shows its beginning and the path of
   the full text, and Bridge logs `hook_reply_oversized` with the size. While a
   reply carries items, such an event waits and is logged as `push_deferred` with
   code `larger_than_hook_reply`.
+- **Known limit:** items go first at every context point, and nothing bounds how
+  long an event can wait behind them. If producers fill the reply at every point,
+  an event that does not fit beside them is never sent through a hook; an event
+  above 10,000 bytes is never sent while any item is present. Bridge does not
+  drop an item to let it through, because a producer need not offer a dropped
+  item again (a session-start brief or a result for one tool call may have no
+  later event). Repeated `push_deferred` lines show this case; lower the
+  `max_bytes` of the producers of that event to make room. Messages taken by an
+  idle or running-turn owner route do not use the hook reply.
 
 A Codex hook whose own `additionalContextLimit` is set below 2,500 cuts replies
 that Bridge considers whole. Leave it unset for the Bridge hook.

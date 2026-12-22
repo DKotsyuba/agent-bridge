@@ -2311,7 +2311,9 @@ impl Storage {
     ///
     /// Whatever `hook_budget` leaves out of the whole hook reply is context
     /// assembled outside custody, at four wire bytes per byte of text. An event
-    /// too large for any reply of its harness goes out only in a reply of its own.
+    /// that does not fit beside that context stays queued and is logged as
+    /// `push_deferred`; one too large for any reply of its harness goes out only
+    /// in a reply of its own. Nothing bounds how many replies can defer it.
     fn drain_hook_frames_in(
         mut tx: Transaction<'_>,
         attestation: &Attestation,
@@ -2358,14 +2360,19 @@ impl Storage {
             };
             let frame_bytes = record.manifest.len() + frame_note;
             if frame_bytes > room && context_bytes > 0 {
-                if frame_bytes > ceiling {
+                // With no frame taken yet, only context assembled outside
+                // custody is in the way; a frame behind another is an ordinary
+                // backlog split and is not logged.
+                let code = if frame_bytes > ceiling {
+                    Some("larger_than_hook_reply")
+                } else {
+                    records.is_empty().then_some("beside_items")
+                };
+                if let Some(code) = code {
                     crate::service::log_event(
                         "warn",
                         "push_deferred",
-                        &[
-                            ("code", "larger_than_hook_reply"),
-                            ("bytes", &frame_bytes.to_string()),
-                        ],
+                        &[("code", code), ("bytes", &frame_bytes.to_string())],
                     );
                 }
                 break;

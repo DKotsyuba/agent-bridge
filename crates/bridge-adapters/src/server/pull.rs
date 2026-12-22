@@ -130,8 +130,9 @@ pub(crate) const MAX_COMPLETION_REPEATS: usize = 2;
 const REPORT_MARGIN_MS: u64 = 250;
 
 /// Default and largest total item text of one event. Escaped twice it stays
-/// small enough that the largest push frame still fits beside it in the bounded
-/// hook reply, so pull never starves push.
+/// within the hook reply's wire bound beside the largest push frame. It does not
+/// protect Push from the smaller text limit of Claude Code and Codex, which
+/// items are served from first: see [`hook_context_bytes`].
 const MAX_BUDGET_BYTES: u32 = 24 * 1024;
 
 /// Host hook time kept back beyond an event's ceiling: the hook's start before
