@@ -202,19 +202,14 @@ pub(super) fn projection<'plan>(
     ))
 }
 
-/// A JSON-encoded Codex result or a parsed MCP response. All recognized
-/// mirrors must agree. Text blocks can supply a batch or restart marker;
+/// A JSON-encoded result or a parsed MCP response. Codex encodes the whole MCP
+/// result; Claude Code passes only its structured content, as one JSON string.
+/// All recognized mirrors must agree. Text blocks can supply a batch or restart marker;
 /// single admissions require structured content.
 fn receipt(call: Call, response: &Value) -> Option<Value> {
     let decoded;
     let response = if let Some(text) = response.as_str() {
         decoded = decode_strict_object(text.as_bytes(), MAX_RUN_HOOK_INPUT_BYTES).ok()?;
-        if !["content", "structuredContent"]
-            .iter()
-            .any(|key| decoded.get(*key).is_some())
-        {
-            return None;
-        }
         &decoded
     } else {
         response
@@ -593,13 +588,6 @@ mod tests {
             receipt(START, Some(&json!(restart_result(7).to_string()))),
             Some(json!({"accepted": false, "agent_run_restart_id": 7}))
         );
-        assert_eq!(
-            receipt(
-                START,
-                Some(&json!(envelope["structuredContent"].to_string()))
-            ),
-            None
-        );
         let duplicate = json!(
             r#"{"isError":true,"isError":false,"structuredContent":{"accepted":false,"agent_run_restart_id":7}}"#
         );
@@ -662,6 +650,45 @@ mod tests {
         }
     }
 
+    /// Claude Code 2.1.354 passes the structured content of an MCP result as
+    /// one JSON string; the shapes below were recorded from its real hook.
+    #[test]
+    fn claude_json_strings_keep_machine_receipts() {
+        let string = |value: Value| json!(value.to_string());
+        let single = json!({"agent_id": ID, "sequence": 3});
+        for tool in [START, RESUME] {
+            let response = string(single.clone());
+            assert_eq!(receipt(tool, Some(&response)), Some(single.clone()));
+        }
+        let batch = json!({
+            "receipt": {"version": 1, "store_id": "private-store", "request_id": "private-request",
+                "jobs": [{"index": 0, "agent_id": ID, "sequence": 3, "execution_ref": "private-ref"}]},
+            "replayed": false, "warnings": {ID: ["private warning"]}
+        });
+        assert_eq!(
+            receipt(BATCH, Some(&string(batch))),
+            Some(json!({"jobs": [single]}))
+        );
+        let restart = json!({"accepted": false, "agent_run_restart_id": 7, "message": "m"});
+        assert_eq!(
+            receipt(START, Some(&string(restart))),
+            Some(json!({"accepted": false, "agent_run_restart_id": 7}))
+        );
+        for refused in [
+            json!({"agent_id": ID, "sequence": 3, "run_id": "r"}),
+            json!({"agent_id": ID, "sequence": 3, "isError": true}),
+            json!({"code": "SequenceMismatch", "latest_sequence": 2}),
+        ] {
+            assert_eq!(receipt(START, Some(&string(refused))), None);
+        }
+        for text in [
+            format!("started {ID} sequence 3"),
+            format!(r#"{{"agent_id":"{ID}","sequence":3,"sequence":4}}"#),
+        ] {
+            assert_eq!(receipt(START, Some(&json!(text))), None);
+        }
+    }
+
     /// A large Codex envelope contributes only its normalized selectors.
     #[test]
     fn large_codex_envelope_projects_only_compact_receipt() {
@@ -702,7 +729,6 @@ mod tests {
             result(vec![], Some(json!({"agent_id": ID}))),
             result(vec![], Some(json!({"sequence": 3}))),
             json!({"content": "not blocks", "structuredContent": single}),
-            json!(format!("{{\"agent_id\":\"{ID}\",\"sequence\":3}}")),
             Value::Null,
             json!(7),
         ];
