@@ -13,12 +13,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use bridge_core::dispatch::{
-    AttemptRecord, AttemptState, Attestation, DispatchCarrier, DispatchTiming, EffectiveMode,
-    InjectDrain, Invoked, MAX_HOOK_RESERVED_WIRE_BYTES, Outcome, Selection,
+    AttemptFence, AttemptRecord, AttemptState, Attestation, DispatchCarrier, DispatchTiming,
+    EffectiveMode, InjectDrain, Invoked, MAX_HOOK_RESERVED_WIRE_BYTES, Outcome, Selection,
 };
 use bridge_core::recovery::EvidenceTier;
-use bridge_core::service::{self, current_unix_millis};
-use bridge_core::{Harness, NativeAddress};
+use bridge_core::service::{self, DaemonInfo, current_unix_millis};
+use bridge_core::{CoreError, Harness, NativeAddress};
 use serde::Deserialize;
 
 use crate::claude::{ClaudeLaterCarrier, ClaudeTiming};
@@ -26,7 +26,7 @@ use crate::codex::{CodexQueueCarrier, DEFAULT_HELPER_TIMEOUT};
 use crate::native_config::NativeConfig;
 use crate::owner_only::OwnerOnlyCarrier;
 use crate::registry::{Registry, refresh_executables, stop_executable_refresh};
-use crate::server::pull::{PullConfig, PullState};
+use crate::server::pull::{PullConfig, PullState, SYSTEM_DRAIN_RPC};
 use crate::server::{
     ChannelServer, Custody, DeliveryRef, DeliverySink, HookSelection, private_directory,
 };
@@ -46,11 +46,8 @@ const READY: u8 = 2;
 const ACTIVE: u8 = 3;
 /// No further operations may start.
 const STOPPING: u8 = 4;
-/// Full worker RPC window, including the coordinator's 2.4 s drain window.
-const HOOK_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Only a live coordinator link and activated custody admit new shadow plans.
-fn shadow_active(phase: &AtomicU8, link: &Link) -> bool {
+/// Only a live coordinator link and activated custody admit new Pull plans.
+fn pull_active(phase: &AtomicU8, link: &Link) -> bool {
     phase.load(Ordering::SeqCst) == ACTIVE && !link.is_closed()
 }
 
@@ -81,6 +78,7 @@ fn attestation_hold_reason(reason: &str) -> &'static str {
         | "native owner socket is not connectable" => "native owner socket unavailable",
         "native owner locator is not valid UTF-8"
         | "native harness environment is unreadable, owner route not excluded"
+        | "native owner features are unreadable"
         | "managed owner harness identity unavailable"
         | "managed owner harness identity changed"
         | "native owner peer is unidentified"
@@ -136,6 +134,7 @@ fn facts(attestation: &Attestation, note: Option<&RecipientNote>) -> BindingFact
         capabilities: attestation.capabilities(),
         proof_ref: attestation.proof_ref().to_owned(),
         multi_event_frames: attestation.multi_event_frames(),
+        active_input: attestation.active_input(),
         recipient_note_bytes: note.map_or(0, RecipientNote::framed_bytes),
     }
 }
@@ -150,7 +149,11 @@ fn verified(binding: &BindingFacts) -> Result<Attestation, &'static str> {
         binding.capabilities,
         binding.proof_ref.clone(),
     )
-    .map(|attestation| attestation.with_multi_event_frames(binding.multi_event_frames))
+    .map(|attestation| {
+        attestation
+            .with_multi_event_frames(binding.multi_event_frames)
+            .with_active_input(binding.active_input)
+    })
     .map_err(|_| "invalid binding")
 }
 
@@ -284,7 +287,7 @@ impl RemoteDelivery {
                 tool_boundary,
                 reserved_wire_bytes,
             },
-            HOOK_DRAIN_TIMEOUT,
+            SYSTEM_DRAIN_RPC,
         ) {
             Ok(Response::HookFrames { source_uid, frames })
                 if frames.iter().all(|frame| {
@@ -481,8 +484,8 @@ struct Worker {
     lifecycle: Mutex<Lifecycle>,
     /// Current admission and startup phase.
     phase: Arc<AtomicU8>,
-    /// Account-local shadow planning state, when configured.
-    pull: Option<Arc<PullState>>,
+    /// This account's validated Pull configuration, when configured.
+    pull: Option<PullConfig>,
     /// Whether the parent completed preparation.
     prepared: AtomicBool,
     /// Bounded number of request handlers currently running.
@@ -515,24 +518,26 @@ impl Worker {
             .set_epoch_floor(epoch)
             .map_err(|_| "epoch floor refused")?;
         let custody = Arc::clone(&self.running) as Arc<dyn Custody>;
-        let channel = match &self.pull {
-            None => ChannelServer::start_with_delivery(
-                &self.channel_path,
-                Arc::clone(&self.registry),
-                custody,
-                DispatchTiming::default(),
-                Arc::clone(&self.delivery),
-            ),
-            Some(pull) => ChannelServer::start_system_shadow(
-                &self.channel_path,
-                Arc::clone(&self.registry),
-                custody,
-                DispatchTiming::default(),
-                Arc::clone(&self.delivery),
-                Arc::clone(pull),
-            ),
-        }
+        let pull = self.pull.clone().map(|config| {
+            let phase = Arc::clone(&self.phase);
+            let link = self.link.clone();
+            PullState::system(config, Arc::clone(&custody), SYSTEM_DRAIN_RPC, move || {
+                pull_active(&phase, &link)
+            })
+        });
+        let channel = ChannelServer::start_with_delivery(
+            &self.channel_path,
+            Arc::clone(&self.registry),
+            custody,
+            DispatchTiming::default(),
+            Arc::clone(&self.delivery),
+            pull,
+        )
         .map_err(|_| "native channel unavailable")?;
+        self.running.set_daemon_info(DaemonInfo {
+            system: Some(true),
+            ..channel.daemon_info()
+        });
         if self.link.is_closed() || self.phase.load(Ordering::SeqCst) == STOPPING {
             return Err("IPC link closed");
         }
@@ -624,7 +629,7 @@ impl Worker {
         };
         if fresh != expected
             || attempt.actor != fresh.actor_id()
-            || attempt.proof_ref != fresh.proof_ref()
+            || !attempt.same_binding(fresh.proof_ref())
             || attempt.deadline_ms <= current_unix_millis()
             || self.link.is_closed()
             || self.phase.load(Ordering::SeqCst) != ACTIVE
@@ -745,21 +750,17 @@ impl Worker {
                 now_ms,
                 lease_ms,
                 handoff_ms,
-            } => match verified(&binding) {
-                Ok(attestation) => selection(self.running.with_storage(|storage| {
-                    storage.reserve_next_with_note_budget(
-                        &attestation,
-                        EffectiveMode::Message,
-                        now_ms,
-                        &DispatchTiming {
-                            lease_ms,
-                            handoff_ms,
-                        },
-                        binding.recipient_note_bytes,
-                    )
-                })),
-                Err(_) => Response::Failed {},
-            },
+            } => self.running.with_storage(|storage| {
+                reserve_message(
+                    storage,
+                    &binding,
+                    now_ms,
+                    &DispatchTiming {
+                        lease_ms,
+                        handoff_ms,
+                    },
+                )
+            }),
             Request::DrainInject {
                 binding,
                 tool_boundary,
@@ -784,35 +785,22 @@ impl Worker {
                 fence,
                 binding,
                 now_ms,
-            } => match verified(&binding) {
-                Ok(attestation) => match self
-                    .running
-                    .with_storage(|storage| storage.mark_invoking(&fence, &attestation, now_ms))
-                {
-                    Ok(Invoked::Invoking(attempt)) => Response::Attempt {
-                        attempt: Some(attempt),
-                    },
-                    Ok(Invoked::Released(reason)) => Response::Released { reason },
-                    Err(_) => Response::Failed {},
-                },
-                Err(_) => Response::Failed {},
-            },
+            } => self
+                .running
+                .with_storage(|storage| mark_invoking(storage, &fence, &binding, now_ms)),
             Request::ReadAttempt { attempt_seq } => match self
                 .running
                 .with_storage(|storage| storage.attempt(attempt_seq))
             {
                 Ok(attempt) => Response::Attempt {
                     attempt: attempt.map(Box::new),
+                    delivery_scope: None,
                 },
                 Err(_) => Response::Failed {},
             },
-            Request::ReleaseAttempt { fence } => response(self.running.with_storage(|storage| {
-                storage.release_attempt(
-                    &fence,
-                    "coordinator released before native handoff",
-                    current_unix_millis(),
-                )
-            })),
+            Request::ReleaseAttempt { fence } => self
+                .running
+                .with_storage(|storage| release_attempt(storage, &fence)),
             Request::RecordOutcome {
                 fence,
                 outcome,
@@ -862,9 +850,13 @@ impl Worker {
                 ticket,
                 binding,
                 mut attempt,
-            } => Response::Outcome {
-                outcome: self.send(source_uid, ticket, binding, &mut attempt).into(),
-            },
+                delivery_scope,
+            } => {
+                attempt.delivery_scope = delivery_scope;
+                Response::Outcome {
+                    outcome: self.send(source_uid, ticket, binding, &mut attempt).into(),
+                }
+            }
             _ => Response::Failed {},
         }
     }
@@ -904,14 +896,73 @@ fn response<T, E>(result: Result<T, E>) -> Response {
     }
 }
 
-/// Preserves idle, held and frozen attempt states in the wire reply.
-fn selection(result: Result<Selection, bridge_core::CoreError>) -> Response {
-    match result {
-        Ok(Selection::Attempt(attempt)) => Response::Attempt {
+/// Reserves the next message-path attempt against facts from the fixed parent.
+///
+/// A binding renewed since those facts were read reserves nothing.
+pub(super) fn reserve_message(
+    storage: &mut bridge_core::Storage,
+    binding: &BindingFacts,
+    now_ms: u64,
+    timing: &DispatchTiming,
+) -> Response {
+    let Ok(attestation) = verified(binding) else {
+        return Response::Failed {};
+    };
+    let attempt = match storage.reserve_next_with_note_budget(
+        &attestation,
+        EffectiveMode::Message,
+        now_ms,
+        timing,
+        binding.recipient_note_bytes,
+    ) {
+        Ok(Selection::Attempt(attempt)) => Some(attempt),
+        Ok(Selection::Idle) | Err(CoreError::Fence(_)) => None,
+        Ok(Selection::Held(reason)) => return Response::Held { reason },
+        Err(_) => return Response::Failed {},
+    };
+    Response::Attempt {
+        attempt,
+        delivery_scope: None,
+    }
+}
+
+/// Marks a reserved attempt invoking and returns it with its delivery scope.
+///
+/// A core fence refusal, such as a scope retired since the reservation, proves
+/// that nothing was invoked, so it is a release and not a worker failure.
+pub(super) fn mark_invoking(
+    storage: &mut bridge_core::Storage,
+    fence: &AttemptFence,
+    binding: &BindingFacts,
+    now_ms: u64,
+) -> Response {
+    let Ok(attestation) = verified(binding) else {
+        return Response::Failed {};
+    };
+    match storage.mark_invoking(fence, &attestation, now_ms) {
+        Ok(Invoked::Invoking(attempt)) => Response::Attempt {
+            delivery_scope: attempt.delivery_scope.clone(),
             attempt: Some(attempt),
         },
-        Ok(Selection::Idle) => Response::Attempt { attempt: None },
-        Ok(Selection::Held(reason)) => Response::Held { reason },
+        Ok(Invoked::Released(reason)) => Response::Released { reason },
+        Err(CoreError::Fence(_)) => Response::Released {
+            reason: "the reservation ended before invocation".into(),
+        },
+        Err(_) => Response::Failed {},
+    }
+}
+
+/// Releases a reservation; one that already ended needs no release.
+pub(super) fn release_attempt(
+    storage: &mut bridge_core::Storage,
+    fence: &AttemptFence,
+) -> Response {
+    match storage.release_attempt(
+        fence,
+        "coordinator released before native handoff",
+        current_unix_millis(),
+    ) {
+        Ok(()) | Err(CoreError::Fence(_)) => Response::Ok {},
         Err(_) => Response::Failed {},
     }
 }
@@ -1025,24 +1076,15 @@ fn prepare_new_database(path: &Path, home: &Path, uid: u32) -> Result<(), &'stat
     }
 }
 
-/// The account's shadow Pull configuration. A file that is refused, also
-/// because a producer executable is no longer trusted, is logged and turns Pull
-/// off: a lost worker would stop Push for every account.
-///
-/// # Errors
-///
-/// The file is valid but asks for deliver generations.
-fn shadow_config(path: &Path, uid: u32) -> Result<Option<PullConfig>, &'static str> {
-    match PullConfig::load(path, uid) {
-        Ok(config) => {
-            config.require_shadow_only()?;
-            Ok(Some(config))
-        }
-        Err(detail) => {
+/// The account's Pull configuration. A file that is refused, also because a
+/// producer executable is no longer trusted, is logged and turns Pull off for
+/// this account: a lost worker would stop Push for every account.
+fn pull_config(path: &Path, uid: u32) -> Option<PullConfig> {
+    PullConfig::load(path, uid)
+        .inspect_err(|detail| {
             service::log_event("warn", "pull_config_invalid", &[("detail", detail)]);
-            Ok(None)
-        }
-    }
+        })
+        .ok()
 }
 
 /// Runs one UID's service, optionally creating only its explicitly approved new database.
@@ -1066,10 +1108,10 @@ pub(crate) fn run(
     if !config.producer_ingress.is_empty() {
         return Err("producer ingress is not supported by the system service".into());
     }
-    let pull_config = match &config.pull {
-        Some(settings) => shadow_config(&settings.config, uid)?,
-        None => None,
-    };
+    let pull = config
+        .pull
+        .as_ref()
+        .and_then(|settings| pull_config(&settings.config, uid));
     let recipient_note = config.core.recipient_note.clone();
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("worker home unavailable")?);
     if let Some(path) = new_database {
@@ -1136,29 +1178,21 @@ pub(crate) fn run(
         recipient_note: recipient_note.clone(),
     });
     let phase = Arc::new(AtomicU8::new(PREPARED));
-    let pull = pull_config
-        .map(|config| {
-            let phase = Arc::clone(&phase);
-            let link = link.clone();
-            PullState::system_shadow(config, HOOK_DRAIN_TIMEOUT, move || {
-                shadow_active(&phase, &link)
-            })
-            .map(Arc::new)
-        })
-        .transpose()?;
     let claude = ClaudeLaterCarrier::new_with_delivery(
         Arc::clone(&registry),
         Arc::clone(&delivery),
         ClaudeTiming::default(),
     )
-    .map_err(|_| "carrier unavailable")?;
+    .map_err(|_| "carrier unavailable")?
+    .with_active_input();
     let codex = CodexQueueCarrier::new(
         Arc::clone(&registry),
         config.adapters.sandbox,
         DEFAULT_HELPER_TIMEOUT,
     )
+    .with_active_input()
     .with_desktop_directory(channel_dir.to_path_buf());
-    let owner = OwnerOnlyCarrier::new(Arc::clone(&registry));
+    let owner = OwnerOnlyCarrier::new(Arc::clone(&registry)).with_active_input();
     let running =
         Arc::new(service::start_coordinated(config.core).map_err(|_| "custody unavailable")?);
     let max_epoch = match running.with_storage(|storage| storage.max_endpoint_epoch()) {
@@ -1325,8 +1359,7 @@ mod tests {
             .unwrap()
             .uid
             .unwrap();
-        let missing = shadow_config(Path::new("/nonexistent/pull.toml"), uid);
-        assert!(matches!(missing, Ok(None)));
+        assert!(pull_config(Path::new("/nonexistent/pull.toml"), uid).is_none());
     }
 
     /// Static categories survive both filters; arbitrary upstream content never does.
@@ -1654,18 +1687,18 @@ mod tests {
 
     /// Plans may start only in ACTIVE while the coordinator link is live.
     #[test]
-    fn shadow_admission_tracks_worker_phase_and_link() {
+    fn pull_admission_tracks_worker_phase_and_link() {
         let (local, _peer) = UnixStream::pair().unwrap();
         let (tx, _rx) = mpsc::sync_channel(2);
         let link = Link::new(local, 1, 0, tx).unwrap();
         let phase = AtomicU8::new(PREPARED);
         for value in [PREPARED, STARTING, READY, ACTIVE, READY, STOPPING] {
             phase.store(value, Ordering::SeqCst);
-            assert_eq!(shadow_active(&phase, &link), value == ACTIVE);
+            assert_eq!(pull_active(&phase, &link), value == ACTIVE);
         }
         phase.store(ACTIVE, Ordering::SeqCst);
         link.close();
-        assert!(!shadow_active(&phase, &link));
+        assert!(!pull_active(&phase, &link));
     }
 
     /// A corrupted or unbounded manifest cannot reach a hook or message carrier.
@@ -1692,6 +1725,7 @@ mod tests {
             }],
             manifest,
             recipient_note: None,
+            delivery_scope: None,
             deadline_ms: 1,
             lease_expires_ms: None,
             recheck_ms: None,

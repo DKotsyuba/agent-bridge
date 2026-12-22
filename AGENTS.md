@@ -6,11 +6,11 @@ Full docs map: [docs/index.md](docs/index.md).
 
 ## Current source and platform scope
 
-- **Source state:** `main` currently carries Cargo version `0.11.0`, storage
+- **Source state:** `main` currently carries Cargo version `0.12.0`, storage
   schema 11 (`crates/bridge-core/src/schema.rs`), producer API v1 (wire
   revision 4, core/native revision 3), and Rust `1.98.1` (`rust-toolchain.toml`).
-  Published `v0.11.0` release archives differ from `main`; do not imply
-  unreleased changes on `main` are in published `0.11.0`.
+  Published `v0.12.0` release archives differ from `main`; do not imply
+  unreleased changes on `main` are in published `0.12.0`.
 - **Platforms:** macOS Apple silicon is the supported release platform; Linux
   x86_64 and ARM64 are source and local-bundle candidates. Native qualification
   is route-specific and manual; see [docs/qualification.md](docs/qualification.md).
@@ -25,7 +25,7 @@ Full docs map: [docs/index.md](docs/index.md).
 | `crates/bridge-protocol` | Dependency-light v1 wire DTOs, strict JSON decoding, canonical fingerprints, `peer_proof`, `attempt`, `managed_owner` |
 | `crates/bridge-sdk` | Synchronous v1 producer client (`bridge-protocol`, `serde`, `serde_json`, `socket2`, `tokio`); examples `producer`, `publish` |
 | `crates/bridge-adapters` | `bridge-native-daemon` (standalone, Linux `--system`, offline `--retire-backlog`), `bridge-hook` (hook + `mcp-proxy`), `bridge-fixture`, Codex/Claude/owner-only carriers, registry, manual probes under `qualification/` |
-| `crates/bridge-adapters/plugins/opencode` | First-party OpenCode lifecycle and `native-context` (ABI 2) plugin (`index.js`, `package.json`, `index.test.js`); `message`-only via native owner |
+| `crates/bridge-adapters/plugins/opencode` | First-party OpenCode lifecycle and `native-context` (ABI 2) plugin (`index.js`, `package.json`, `index.test.js`); messages via native owner, context into tool results and prompts via `bridge-hook` |
 | `crates/bridge-interfaces` | `bridge` CLI (`version`, `send`, `observe`, `operator`, `notify`, `package`, `verify`, `self-install`, `rollback`, `service`, `doctor`), `bridge-root-mcp`, `bridge-root-relay` |
 | `xtask` | Workspace automation: `cargo xtask package`, `qualify --prefix DIR`, `check-public`, `check-daemons` |
 | `install.sh` | Pre-execution SHA-256 bundle verifier and installer (`bridge-bundle-v1`) |

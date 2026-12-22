@@ -1,9 +1,9 @@
 # Getting started
 
 This guide builds and installs Bridge from current `main` source (Cargo version
-`0.11.0`, storage schema 11) on macOS Apple silicon or Linux x86_64/ARM64.
-Published `v0.11.0` release archives differ from `main`; do not assume
-unreleased changes on `main` are present in a prebuilt `0.11.0` archive.
+`0.12.0`, storage schema 11) on macOS Apple silicon or Linux x86_64/ARM64.
+Published `v0.12.0` release archives differ from `main`; do not assume
+unreleased changes on `main` are present in a prebuilt `0.12.0` archive.
 Native send/receive availability depends on the platform and exact harness route
 in the [qualification matrix](qualification.md). The installer downloads nothing
 and extracts no archive; it trusts only the `SHA256SUMS` digest you pass it. A
@@ -32,7 +32,7 @@ a root-owned private home as a globally accessible installation.
 | Bash and `sha256sum` or `shasum` | installer and pre-execution SHA-256 verification |
 | [rustup](https://rustup.rs) with Rust 1.98.1 | pinned in `rust-toolchain.toml` |
 | A short directory you own for `TMPDIR` | Unix socket paths are limited to about 100 bytes |
-| An exact Codex, Claude Code or managed OpenCode build, run as the same user | the native session you want to reach; OpenCode 2.0.28 requires a supervisor/owner and lifecycle plugin; see the [qualification matrix](qualification.md) |
+| An exact Codex, Claude Code or managed OpenCode build, run as the same user | the native session you want to reach; OpenCode requires a supervisor/owner and lifecycle plugin; see the [qualification matrix](qualification.md) |
 | Node.js (to run the full tests) | the full workspace tests need an absolute `BRIDGE_TEST_NODE` for the deterministic Desktop regressions, and native probes use Node; building, installing and running Bridge or the SDK does not |
 
 The daemon, hook and relay are ordinary user processes. Nothing needs `sudo`,
@@ -80,13 +80,13 @@ cargo +1.98.1 xtask package
 
 This builds every binary in release mode (offline, locked) and writes a verified
 bundle, including exactly the OpenCode plugin's `index.js` and `package.json`,
-to `dist/agent-bridge-0.11.0+<label>`, where the label is the 12-digit Git
+to `dist/agent-bridge-0.12.0+<label>`, where the label is the 12-digit Git
 commit (`-dirty` when the tree has changes; pass `--label NAME` outside a Git
 checkout). It prints the manifest (`core_schema: 11`) and `sums_sha256`. Install
 with that digest, passed exactly as printed:
 
 ```sh
-./install.sh --bundle "$PWD/dist/agent-bridge-0.11.0+<label>" --sums-sha256 <sums_sha256> \
+./install.sh --bundle "$PWD/dist/agent-bridge-0.12.0+<label>" --sums-sha256 <sums_sha256> \
   --home "$HOME/.agent-bridge" --bin-dir "$HOME/.local/bin"
 ```
 
@@ -172,7 +172,7 @@ message = true                   # and its message carrier
 [[adapters.harnesses]]
 harness = "OpenCode"
 namespace = "opencode-main"
-inject = false                   # OpenCode is message-only
+inject = false                   # true: also set the plugin's inject option
 message = true                   # requires owner + lifecycle plugin
 
 [[adapters.relays]]              # the relay_binding printed by the installer
@@ -227,7 +227,7 @@ configuration.
 ## 7. Connect a native session
 
 Codex and Claude use their own hooks and a restricted MCP server for sending.
-Managed OpenCode 2.0.28 requires its first-party lifecycle plugin and an exact
+Managed OpenCode requires its first-party lifecycle plugin and an exact
 direct-parent native owner exposing `BRIDGE_NATIVE_OWNER_SOCKET`; the supervisor
 must load the installed `plugin_binding` path/hash from step 3, with absolute
 `channel` and `hookCommand` options. Component ABI 2 (`native-context`) also needs
@@ -236,7 +236,8 @@ configured server names. The launcher wraps those local command arrays as
 `bridge-hook mcp-proxy <contextDirectory> <server> <absolute-backend> [args]`,
 using the same sealed hook executable; the reserved private worker MCP stays
 direct. Matching launcher/component deployment is required. Its native store is a private canonical
-parent of `OPENCODE_DB`. OpenCode has no inject/context path or qualified standalone
+parent of `OPENCODE_DB`. Context delivery is optional; see
+[OpenCode context](configuration.md#opencode-context). OpenCode has no qualified standalone
 root MCP path; use the v1 producer API for publication. These integrations are
 deliberate manual steps; packaging does not activate them in working applications.
 

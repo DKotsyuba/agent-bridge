@@ -59,6 +59,7 @@ impl Write {
             Outcome::OutcomeUnknown { .. } => "unknown",
             Outcome::KnownUnsent { .. } | Outcome::DeferredKnownUnsent { .. } => "known_unsent",
             Outcome::PermanentRefusal { .. } => "refused",
+            Outcome::HookSubmitted { .. } => "stdin_written",
             _ => return,
         };
         self.receipt_kind(kind);

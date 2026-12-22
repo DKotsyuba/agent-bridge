@@ -2,7 +2,7 @@
 
 Command-line tools, daemon entry points, root MCP tools, diagnostics observer,
 and producer API v1 examples verified against current `main` source (Cargo
-version `0.11.0`, storage schema 11). Published `v0.11.0` release archives differ
+version `0.12.0`, storage schema 11). Published `v0.12.0` release archives differ
 from `main`; verify any prebuilt bundle with `bridge version` and its manifest.
 
 All `bridge` CLI commands print JSON to stdout (except `bridge observe`, which
@@ -24,7 +24,7 @@ Example output (target and `build_label` match the compiled build):
 ```json
 {
   "product": "agent-bridge",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "build_label": "dev",
   "target": "x86_64-linux",
   "core_schema": 11
@@ -179,7 +179,7 @@ excludes payloads, credentials, raw addresses, and incident reasons. See
 | `bridge-native-daemon` | `bridge-native-daemon --system <system.toml>` | Linux-only multi-account coordinator spawning per-account native workers |
 | `bridge-native-daemon` | `bridge-native-daemon --retire-backlog [--apply] <daemon.toml> <recipient>...` | Offline preview or schema-11 disposition of historical backlog for confirmed retired addresses |
 | `bridge-daemon` | `bridge-daemon <daemon.toml>` | Core custody socket service without native carriers |
-| `bridge-hook` | `bridge-hook <channel.sock> <harness>` | Fail-open (exit `0`) lifecycle and context-injection hook command |
+| `bridge-hook` | `bridge-hook <channel.sock> <harness>` | Fail-open (exit `0`) lifecycle and context-injection hook command. For `opencode`, started by Bridge's plugin, stdin is one JSON line and then `applied` to confirm a printed context |
 | `bridge-hook` | `bridge-hook mcp-proxy <ctx-dir> <server> <abs-backend> [args]` | Protected persistent stdio MCP transport for managed OpenCode ABI 2 |
 | `bridge-root-mcp` | `bridge-root-mcp <channel.sock> <relay.sock>` | Harness-launched stdio MCP frontend (holds no secrets) |
 | `bridge-root-relay` | `bridge-root-relay <interfaces.toml>` | Resident relay daemon redeeming sealed proofs and enforcing root caller policies |
@@ -285,7 +285,8 @@ Reference specifications: [wire v1](../crates/bridge-protocol/docs/wire-v1.md),
 Bridge frames every delivered event with an escaped compact header (including
 its UTC custody timestamp), the payload verbatim except frame-breaking
 `<bridge`/`</bridge` tags neutralized to `&lt;`, and one provenance line. Total
-rendered frame size is bounded at 96 KiB (98,304 bytes).
+rendered frame size is bounded at 96 KiB (98,304 bytes), and by the lower
+[hook context limit](configuration.md#hook-context-limit) for hook delivery.
 
 Service notice:
 

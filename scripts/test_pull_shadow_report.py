@@ -23,6 +23,8 @@ QUOTA = "Quota update \u00b7 order by pace\nglm \u00b7 1.0 steady"
 ATLAS = "Memory \u00b7 atlas: tasks 1"
 ZEPHYR = "Memory \u00b7 zephyr: tasks 2"
 POINTER = "More: memory_brief(workspace=<name>)"
+# Memory 0.8.59 also names the CLI and ends the page with a newline.
+CLI_POINTER = f"{POINTER} or `agent-memory brief --workspace <name>`"
 
 
 def iso(t):
@@ -75,7 +77,7 @@ class Fixture:
                 "--codex", str(self.root / "codex")]
 
 
-def every_class(root, quota_text=QUOTA):
+def every_class(root, quota_text=QUOTA, pointer=POINTER, end=""):
     """One scenario holding a match, every mismatch class and a pull error."""
     f = Fixture(root)
     t = START
@@ -86,12 +88,12 @@ def every_class(root, quota_text=QUOTA):
     f.direct(t + 101, "s1", "UserPromptSubmit", quota_text)
     f.shadow(t + 200, "s1", "UserPromptSubmit", "quota", QUOTA)
     # The direct hook prints only the changed line of a two-workspace overview.
-    page = f"{ATLAS}\n{ZEPHYR}\n{POINTER}"
+    page = f"{ATLAS}\n{ZEPHYR}\n{pointer}{end}"
     f.shadow(t + 300, "s2", "UserPromptSubmit", "memory", page)
     f.direct(t + 300, "s2", "UserPromptSubmit", page)
-    changed = f"{ATLAS}9\n{ZEPHYR}\n{POINTER}"
+    changed = f"{ATLAS}9\n{ZEPHYR}\n{pointer}{end}"
     f.shadow(t + 400, "s2", "UserPromptSubmit", "memory", changed)
-    f.direct(t + 400, "s2", "UserPromptSubmit", f"{ATLAS}9\n{POINTER}")
+    f.direct(t + 400, "s2", "UserPromptSubmit", f"{ATLAS}9\n{pointer}{end}")
     # Unexplained: nothing from shadow, nothing from direct, different text.
     f.direct(t + 500, "s1", "UserPromptSubmit", "Quota update \u00b7 alone")
     f.shadow(t + 600, "s1", "UserPromptSubmit", "quota", "Quota update \u00b7 new")
@@ -151,6 +153,14 @@ class Report(unittest.TestCase):
         for private in ("Conventions", "glm", "toolu-1", "unlogged", "atlas",
                         report.digest("s1")):
             self.assertNotIn(private, out)
+
+    def test_both_pointer_lines_rebuild_the_counts_page(self):
+        for name, pointer, end in (("old", POINTER, ""), ("cli", CLI_POINTER, "\n")):
+            with self.subTest(name):
+                total = classes(every_class(f"{self.root}/{name}", pointer=pointer, end=end))
+                self.assertEqual(
+                    (total["match"], total["counts_partial_dedup"], total["different_text"]),
+                    (4, 1, 1))
 
     def test_altered_text_is_a_mismatch(self):
         total = classes(every_class(self.root, QUOTA.replace("1.0", "1.1")))

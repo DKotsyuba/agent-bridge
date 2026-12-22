@@ -45,7 +45,12 @@ PREFIXES = {
 }
 NUDGE = re.compile("Memory \u00b7 [^\n]*this grep targets ")
 COUNTS_LINE = re.compile("Memory \u00b7 ([^:\n]+):")
-POINTER = "More: memory_brief(workspace=<name>)"
+# The closing line of a multi-workspace counts page, before and since Memory
+# 0.8.59. `<name>` is literal. Digests ignore the newline that ends the page.
+POINTERS = (
+    "More: memory_brief(workspace=<name>)",
+    "More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`",
+)
 UNMEASURED = (
     "bridge-hook wall time against the legacy hook (only producer ms is logged)",
     "admission refusals on pull events (no per-event refusal record; "
@@ -281,7 +286,7 @@ class Session:
         if not lines:
             return set()
         text = "\n".join(lines.values())
-        return {digest(text), digest(f"{text}\n{POINTER}")}
+        return {digest(text), *(digest(f"{text}\n{p}") for p in POINTERS)}
 
 
 def classify(shadow, direct, session):

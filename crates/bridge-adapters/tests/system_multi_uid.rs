@@ -1,6 +1,6 @@
 //! Process-level check of the system worker's inherited-socket parent fence,
-//! plus synthetic channel regressions for the shadow-only Pull path shared with
-//! account workers.
+//! plus synthetic channel regressions for the shadow Pull path shared with
+//! account workers. `system_deliver.rs` covers deliver through real workers.
 //!
 //! The successful system-worker path requires a root parent and a UID drop, so
 //! this harness never exercises cross-UID routing or worker configuration

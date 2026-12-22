@@ -12,7 +12,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use bridge_core::dispatch::{
     AttemptFence, AttemptState, Attestation, CODEX_OWNER_RECHECK_ROUTE, Capabilities,
     DispatchCarrier, DispatchReport, DispatchTiming, EffectiveMode, Invoked, Lifecycle,
-    OWNER_NOT_IDLE, Outcome, Selection, dispatch_message, resolve_mode,
+    OWNER_AWAITING_INPUT, OWNER_FINISHED, OWNER_NOT_IDLE, Outcome, Selection, dispatch_message,
+    resolve_mode,
 };
 use bridge_core::framing::PROVENANCE_STATEMENT;
 use bridge_core::recovery::{DeliveryState, EvidenceEffect, EvidenceTier, IncidentState};
@@ -3458,17 +3459,27 @@ fn concurrent_publishers_and_dispatch_share_one_database_without_losing_events()
                 let mut storage = Storage::open(&db, Limits::new(1_000)).unwrap();
                 barrier.wait();
                 for index in 0..20 {
-                    storage
-                        .publish(
-                            &keep_all(
-                                publisher,
-                                &format!("evt-{index}"),
-                                &recipient,
-                                Mode::Message,
-                            ),
-                            1_000 + index,
-                        )
-                        .unwrap();
+                    let event = keep_all(
+                        publisher,
+                        &format!("evt-{index}"),
+                        &recipient,
+                        Mode::Message,
+                    );
+                    // SQLite does not queue writers, so on a slow disk the
+                    // dispatcher can outlast a busy timeout. `Busy` commits
+                    // nothing: retry the same identity, as a publisher does.
+                    let mut tries = 0;
+                    let receipt = loop {
+                        tries += 1;
+                        match storage.publish(&event, 1_000 + index) {
+                            Err(CoreError::Busy(_)) if tries < 20 => {}
+                            result => break result.unwrap(),
+                        }
+                    };
+                    assert!(
+                        !receipt.receipt.replayed,
+                        "a busy publish committed nothing"
+                    );
                 }
             })
         })
@@ -3502,6 +3513,8 @@ fn concurrent_publishers_and_dispatch_share_one_database_without_losing_events()
     // Drain whatever the racing dispatcher did not reach.
     let shared = Mutex::new(Storage::open(&db, Limits::new(1_000)).unwrap());
     let mut carrier = ScriptedCarrier::new(Lifecycle::Inactive, ScriptedCarrier::accepted());
+    // Reclaims a reservation the racing dispatcher could not invoke in time.
+    shared.lock().unwrap().run_maintenance(500_000).unwrap();
     while matches!(
         drive(&shared, &mut carrier, &recipient, 500_000),
         DispatchReport::Sent { .. }
@@ -4461,6 +4474,754 @@ fn urgent_short_source_tag_preserves_admission_and_legacy_custody() {
         assert_eq!(
             chosen.members[0].envelope_hash,
             receipt.envelope_hash.as_str()
+        );
+    }
+}
+
+/// A fixture owner that accepts input for a running session, on the Codex
+/// recheck route when `recheck`.
+fn owner_input(recipient: &NativeAddress, lifecycle: Lifecycle, recheck: bool) -> Attestation {
+    let proof = if recheck && lifecycle == Lifecycle::Active {
+        format!("{CODEX_OWNER_RECHECK_ROUTE}fixture-proof")
+    } else {
+        "fixture-proof".into()
+    };
+    Attestation::verified(
+        recipient.clone(),
+        recipient.native_session_id.clone(),
+        1,
+        lifecycle,
+        Capabilities {
+            inject: true,
+            message: true,
+        },
+        proof,
+    )
+    .unwrap()
+    .with_active_input(true)
+}
+
+/// An urgent keep-all message for `recipient`.
+fn urgent(id: &str, recipient: &NativeAddress) -> bridge_core::Envelope {
+    let mut envelope = keep_all("agent-run", id, recipient, Mode::Message);
+    envelope.urgent = true;
+    envelope
+}
+
+/// The owner route and PostToolUse share one reservation: whichever takes the
+/// urgent message first leaves nothing for the other.
+#[test]
+fn active_input_and_the_tool_boundary_share_one_reservation() {
+    for recheck in [false, true] {
+        for owner_first in [false, true] {
+            let mut storage = store();
+            let recipient = codex("active-race");
+            let owner = owner_input(&recipient, Lifecycle::Active, recheck);
+            let hook = attest(&recipient, Lifecycle::Active, 1);
+            storage
+                .publish(&urgent("urgent", &recipient), 1_000)
+                .unwrap();
+            let through_owner = |storage: &mut Storage, now| {
+                storage
+                    .reserve_next(&owner, EffectiveMode::Message, now, &timing())
+                    .unwrap()
+            };
+            if owner_first {
+                let record = attempt(through_owner(&mut storage, 1_001));
+                assert!(record.active_input());
+                assert_eq!(record.effective_mode, EffectiveMode::Message);
+                assert_eq!(
+                    storage.drain_inject(&hook, 1_002, &timing()).unwrap(),
+                    Selection::Idle
+                );
+                assert!(matches!(
+                    storage.mark_invoking(&record.fence, &owner, 1_003).unwrap(),
+                    Invoked::Invoking(_)
+                ));
+                assert_eq!(
+                    storage.drain_inject(&hook, 1_004, &timing()).unwrap(),
+                    Selection::Idle
+                );
+            } else {
+                let record = attempt(storage.drain_inject(&hook, 1_001, &timing()).unwrap());
+                assert!(!record.active_input());
+                assert_eq!(through_owner(&mut storage, 1_002), Selection::Idle);
+            }
+            assert!(storage.holds(10).unwrap().is_empty());
+        }
+    }
+}
+
+/// Without the opt-in an active recipient keeps the existing rule: its urgent
+/// message is never selected on the message path.
+#[test]
+fn urgent_message_without_active_input_waits_for_the_tool_boundary() {
+    let mut storage = store();
+    let recipient = codex("no-active-input");
+    storage
+        .publish(&urgent("urgent", &recipient), 1_000)
+        .unwrap();
+    let plain = owner_input(&recipient, Lifecycle::Active, false).with_active_input(false);
+    assert_eq!(
+        storage
+            .reserve_next(&plain, EffectiveMode::Message, 1_001, &timing())
+            .unwrap(),
+        Selection::Idle
+    );
+    assert_eq!(
+        attempt(storage.drain_inject(&plain, 1_002, &timing()).unwrap()).members[0].event_id,
+        "urgent"
+    );
+}
+
+/// Work that is not urgent never enters a running turn: it holds visibly
+/// while the owner is active, and a reservation made for an idle recipient is
+/// released when the recipient starts a turn first.
+#[test]
+fn active_input_never_selects_or_invokes_normal_work() {
+    let mut storage = store();
+    let recipient = codex("active-normal");
+    let active = owner_input(&recipient, Lifecycle::Active, false);
+    let idle = owner_input(&recipient, Lifecycle::Inactive, false);
+    for (id, mode) in [("message", Mode::Message), ("auto", Mode::Auto)] {
+        storage
+            .publish(&keep_all("agent-run", id, &recipient, mode), 1_000)
+            .unwrap();
+    }
+    storage
+        .publish(&urgent("urgent", &recipient), 1_001)
+        .unwrap();
+    let first = attempt(
+        storage
+            .reserve_next(&active, EffectiveMode::Message, 1_002, &timing())
+            .unwrap(),
+    );
+    assert_eq!(first.members[0].event_id, "urgent");
+    storage.mark_invoking(&first.fence, &active, 1_003).unwrap();
+    storage
+        .record_outcome(
+            &first.fence,
+            Outcome::HookSubmitted {
+                evidence: "fixture stdin frame written".into(),
+            },
+            1_004,
+        )
+        .unwrap();
+    // Well past the aged-normal priority, the normal work still holds.
+    for now in [1_005, 100_000] {
+        assert_eq!(
+            storage
+                .reserve_next(&active, EffectiveMode::Message, now, &timing())
+                .unwrap(),
+            Selection::Held(OWNER_NOT_IDLE.into())
+        );
+    }
+    assert_eq!(storage.holds(10).unwrap()[0].since_ms, 1_005);
+
+    let reserved = attempt(
+        storage
+            .reserve_next(&idle, EffectiveMode::Message, 100_001, &timing())
+            .unwrap(),
+    );
+    assert_eq!(reserved.members[0].event_id, "message");
+    assert_eq!(
+        storage
+            .mark_invoking(&reserved.fence, &active, 100_002)
+            .unwrap(),
+        Invoked::Released(OWNER_NOT_IDLE.into())
+    );
+    let again = attempt(
+        storage
+            .reserve_next(&idle, EffectiveMode::Message, 100_003, &timing())
+            .unwrap(),
+    );
+    assert_eq!(again.members[0].event_id, "message");
+    assert!(matches!(
+        storage.mark_invoking(&again.fence, &idle, 100_004).unwrap(),
+        Invoked::Invoking(_)
+    ));
+}
+
+/// Active input leaves the Codex recheck of other work alone: urgent messages
+/// skip its delay, and neither delays nor resets the timer of a waiting one.
+#[test]
+fn active_input_keeps_the_codex_recheck_for_normal_work() {
+    let mut storage = store();
+    let recipient = codex("active-recheck");
+    let owner = owner_input(&recipient, Lifecycle::Active, true);
+    storage
+        .publish(
+            &keep_all("agent-run", "normal", &recipient, Mode::Message),
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 1_000, &timing())
+            .unwrap(),
+        Selection::Held(OWNER_NOT_IDLE.into())
+    );
+    storage
+        .publish(&urgent("urgent", &recipient), 30_000)
+        .unwrap();
+    let steer = attempt(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 30_001, &timing())
+            .unwrap(),
+    );
+    assert_eq!(steer.members[0].event_id, "urgent");
+    assert!(steer.active_input());
+    storage.mark_invoking(&steer.fence, &owner, 30_002).unwrap();
+    storage
+        .record_outcome(
+            &steer.fence,
+            Outcome::NativeAccepted {
+                evidence: "fixture owner receipt".into(),
+            },
+            30_003,
+        )
+        .unwrap();
+    assert_eq!(storage.holds(10).unwrap()[0].since_ms, 1_000);
+    assert!(matches!(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 60_999, &timing())
+            .unwrap(),
+        Selection::Held(_)
+    ));
+    let recheck = attempt(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 61_000, &timing())
+            .unwrap(),
+    );
+    assert_eq!(recheck.members[0].event_id, "normal");
+    assert!(!recheck.active_input());
+    assert!(recheck.proof_ref.starts_with(CODEX_OWNER_RECHECK_ROUTE));
+    assert!(matches!(
+        storage
+            .mark_invoking(&recheck.fence, &owner, 61_001)
+            .unwrap(),
+        Invoked::Invoking(_)
+    ));
+}
+
+/// Expiry, a changed binding, the end of the running turn and a withdrawn
+/// opt-in each release an active-input reservation before invocation.
+#[test]
+fn active_input_reservation_is_fenced_before_invocation() {
+    for change in ["expired", "idle", "withdrawn", "proof", "epoch"] {
+        let mut storage = store();
+        let recipient = codex("active-fence");
+        let owner = owner_input(&recipient, Lifecycle::Active, false);
+        let mut message = urgent("urgent", &recipient);
+        message.expires_at = Some(ExpiresAt::from_unix_millis(5_000).unwrap());
+        storage.publish(&message, 1_000).unwrap();
+        let record = attempt(
+            storage
+                .reserve_next(&owner, EffectiveMode::Message, 1_001, &timing())
+                .unwrap(),
+        );
+        let (fresh, now) = match change {
+            "expired" => (owner, 5_000),
+            "idle" => (owner_input(&recipient, Lifecycle::Inactive, false), 1_002),
+            "withdrawn" => (owner.with_active_input(false), 1_002),
+            "proof" | "epoch" => (
+                Attestation::verified(
+                    recipient.clone(),
+                    recipient.native_session_id.clone(),
+                    if change == "epoch" { 2 } else { 1 },
+                    Lifecycle::Active,
+                    Capabilities {
+                        inject: true,
+                        message: true,
+                    },
+                    "another-proof",
+                )
+                .unwrap()
+                .with_active_input(true),
+                1_002,
+            ),
+            other => panic!("unknown change {other}"),
+        };
+        assert!(
+            matches!(
+                storage.mark_invoking(&record.fence, &fresh, now).unwrap(),
+                Invoked::Released(_)
+            ),
+            "{change}"
+        );
+    }
+}
+
+/// An expired urgent message is never selected for a running recipient.
+#[test]
+fn active_input_skips_expired_work() {
+    let mut storage = store();
+    let recipient = codex("active-expired");
+    let mut message = urgent("urgent", &recipient);
+    message.expires_at = Some(ExpiresAt::from_unix_millis(2_000).unwrap());
+    storage.publish(&message, 1_000).unwrap();
+    assert_eq!(
+        storage
+            .reserve_next(
+                &owner_input(&recipient, Lifecycle::Active, false),
+                EffectiveMode::Message,
+                2_000,
+                &timing()
+            )
+            .unwrap(),
+        Selection::Idle
+    );
+}
+
+/// An owner that keeps answering "awaiting input" never exhausts a managed
+/// urgent message: it stays pending with that hold, and PostToolUse may take it.
+#[test]
+fn active_input_deferrals_do_not_exhaust_a_managed_message() {
+    let mut storage = store();
+    let recipient = codex("active-managed");
+    let owner = owner_input(&recipient, Lifecycle::Active, false);
+    storage
+        .publish_managed(
+            &urgent("urgent", &recipient),
+            &bridge_core::managed::ManagedSender {
+                address: codex("sender"),
+                request_id: "fixture".into(),
+            },
+            1_000,
+        )
+        .unwrap();
+    let mut now = 1_000;
+    for _ in 0..7 {
+        now += 1_000_000;
+        let record = attempt(
+            storage
+                .reserve_next(&owner, EffectiveMode::Message, now, &timing())
+                .unwrap(),
+        );
+        storage.mark_invoking(&record.fence, &owner, now).unwrap();
+        storage
+            .record_outcome(
+                &record.fence,
+                Outcome::DeferredKnownUnsent {
+                    evidence: OWNER_AWAITING_INPUT.into(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            storage
+                .reserve_next(&owner, EffectiveMode::Message, now, &timing())
+                .unwrap(),
+            Selection::Held(OWNER_AWAITING_INPUT.into())
+        );
+    }
+    let hook = attempt(
+        storage
+            .drain_inject(&owner, now + 1_000_000, &timing())
+            .unwrap(),
+    );
+    assert_eq!(hook.members[0].event_id, "urgent");
+}
+
+/// A lost receipt leaves an active-input hand-off unknown on every route:
+/// neither the owner nor PostToolUse offers it again.
+#[test]
+fn active_input_unknown_is_never_offered_twice() {
+    let mut storage = store();
+    let recipient = codex("active-unknown");
+    let owner = owner_input(&recipient, Lifecycle::Active, false);
+    storage
+        .publish(&urgent("urgent", &recipient), 1_000)
+        .unwrap();
+    let record = attempt(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 1_001, &timing())
+            .unwrap(),
+    );
+    storage.mark_invoking(&record.fence, &owner, 1_002).unwrap();
+    storage
+        .record_outcome(
+            &record.fence,
+            Outcome::OutcomeUnknown {
+                reason: "fixture lost receipt".into(),
+            },
+            1_003,
+        )
+        .unwrap();
+    for lifecycle in [Lifecycle::Active, Lifecycle::Inactive] {
+        assert_eq!(
+            storage
+                .reserve_next(
+                    &owner_input(&recipient, lifecycle, false),
+                    EffectiveMode::Message,
+                    1_000_000,
+                    &timing()
+                )
+                .unwrap(),
+            Selection::Idle
+        );
+    }
+    assert_eq!(
+        storage.drain_inject(&owner, 1_000_001, &timing()).unwrap(),
+        Selection::Idle
+    );
+}
+
+/// Reserves, invokes and refuses one message-path attempt of `owner` at `now`.
+/// Returns its first member and whether it was active input, or `None` when
+/// nothing was due.
+fn refuse_due(
+    storage: &mut Storage,
+    owner: &Attestation,
+    evidence: &str,
+    now: u64,
+) -> Option<(String, bool)> {
+    let selection = storage
+        .reserve_next(owner, EffectiveMode::Message, now, &timing())
+        .unwrap();
+    let Selection::Attempt(record) = selection else {
+        assert!(matches!(selection, Selection::Held(_)), "{selection:?}");
+        return None;
+    };
+    assert!(matches!(
+        storage.mark_invoking(&record.fence, owner, now).unwrap(),
+        Invoked::Invoking(_)
+    ));
+    let outcome = if evidence == OWNER_FINISHED {
+        Outcome::KnownUnsent {
+            evidence: evidence.into(),
+        }
+    } else {
+        Outcome::DeferredKnownUnsent {
+            evidence: evidence.into(),
+        }
+    };
+    storage.record_outcome(&record.fence, outcome, now).unwrap();
+    Some((record.members[0].event_id.clone(), record.active_input()))
+}
+
+/// An owner that keeps refusing an urgent message during a turn is asked again
+/// with a delay that doubles from one to sixty seconds, for each refusal reason.
+/// Waiting normal work keeps its own sixty-second Codex recheck, the hold keeps
+/// its age, and PostToolUse may take the urgent message at once.
+#[test]
+fn refused_active_input_backs_off_without_delaying_other_routes() {
+    for evidence in [OWNER_FINISHED, OWNER_NOT_IDLE, OWNER_AWAITING_INPUT] {
+        let mut storage = store();
+        let recipient = codex("active-refused");
+        let owner = owner_input(&recipient, Lifecycle::Active, true);
+        // The urgent message is the older one, so age never favors the normal one.
+        storage
+            .publish(&urgent("urgent", &recipient), 1_000)
+            .unwrap();
+        storage
+            .publish(
+                &keep_all("agent-run", "normal", &recipient, Mode::Message),
+                1_001,
+            )
+            .unwrap();
+        // Steps through one hour by due time: nothing is taken a millisecond
+        // early, and the expected attempt is taken on time.
+        let (mut steer_due, mut delay, mut recheck_due) = (2_000, 1_000, 62_000);
+        let (mut steers, mut rechecks, mut refused) = (0, 0, 0);
+        loop {
+            let now = steer_due.min(recheck_due);
+            if now > 3_601_000 {
+                break;
+            }
+            if now > 2_000 {
+                assert_eq!(refuse_due(&mut storage, &owner, evidence, now - 1), None);
+            }
+            if now == steer_due {
+                assert_eq!(
+                    refuse_due(&mut storage, &owner, evidence, now),
+                    Some(("urgent".into(), true)),
+                    "{evidence} at {now}"
+                );
+                (steers, refused) = (steers + 1, now);
+                steer_due = now + delay;
+                delay = (delay * 2).min(60_000);
+            }
+            if now == recheck_due {
+                assert_eq!(
+                    refuse_due(&mut storage, &owner, evidence, now),
+                    Some(("normal".into(), false)),
+                    "{evidence} at {now}"
+                );
+                rechecks += 1;
+                recheck_due = now + 60_000;
+            }
+        }
+        assert_eq!((steers, rechecks), (65, 59), "{evidence}");
+        let hold = &storage.holds(10).unwrap()[0];
+        assert_eq!(hold.since_ms, 2_000);
+        assert_eq!(hold.reason, evidence);
+
+        let hook = attempt(storage.drain_inject(&owner, refused, &timing()).unwrap());
+        assert_eq!(hook.members[0].event_id, "urgent");
+    }
+}
+
+/// A refused urgent message with nothing else waiting keeps the age of its hold,
+/// so it becomes a visible incident, and the Codex recheck never takes it. A new
+/// endpoint epoch asks at once.
+#[test]
+fn refused_active_input_hold_ages_and_a_new_epoch_resets_the_backoff() {
+    let mut storage = store();
+    let recipient = codex("active-aging");
+    let owner = owner_input(&recipient, Lifecycle::Active, true);
+    storage
+        .publish(&urgent("urgent", &recipient), 1_000)
+        .unwrap();
+    let mut last = 0;
+    for second in 2..=1_000 {
+        if let Some((_, active)) = refuse_due(&mut storage, &owner, OWNER_FINISHED, second * 1_000)
+        {
+            assert!(active);
+            last = second * 1_000;
+        }
+    }
+    assert_eq!(storage.holds(10).unwrap()[0].since_ms, 2_000);
+    storage.run_maintenance(1_000_000).unwrap();
+    assert!(
+        storage
+            .incidents(false, 1_000_000, 10)
+            .unwrap()
+            .iter()
+            .any(|incident| incident.kind == "recipient_held")
+    );
+    let renewed = Attestation::verified(
+        recipient.clone(),
+        recipient.native_session_id.clone(),
+        2,
+        Lifecycle::Active,
+        Capabilities {
+            inject: true,
+            message: true,
+        },
+        "fixture-proof",
+    )
+    .unwrap()
+    .with_active_input(true);
+    let record = attempt(
+        storage
+            .reserve_next(&renewed, EffectiveMode::Message, last + 1, &timing())
+            .unwrap(),
+    );
+    storage
+        .mark_invoking(&record.fence, &renewed, last + 2)
+        .unwrap();
+    storage
+        .record_outcome(
+            &record.fence,
+            Outcome::NativeAccepted {
+                evidence: "fixture owner receipt".into(),
+            },
+            last + 3,
+        )
+        .unwrap();
+    assert!(storage.holds(10).unwrap().is_empty());
+}
+
+/// The durable no-wake pause holds active input visibly, at reservation and
+/// before invocation; a natural PostToolUse still takes the urgent message.
+#[test]
+fn no_wake_pause_holds_active_input_but_not_the_tool_boundary() {
+    let mut storage = store();
+    let recipient = codex("active-paused");
+    let owner = owner_input(&recipient, Lifecycle::Active, false);
+    storage
+        .publish(&urgent("urgent", &recipient), 1_000)
+        .unwrap();
+    let reserved = attempt(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 1_001, &timing())
+            .unwrap(),
+    );
+    storage
+        .set_no_wake(
+            &recipient.to_canonical_string(),
+            true,
+            Some("owner paused the session"),
+            "ops-1",
+            1_002,
+        )
+        .unwrap();
+    assert!(matches!(
+        storage.mark_invoking(&reserved.fence, &owner, 1_003).unwrap(),
+        Invoked::Released(reason) if reason.contains("no-wake")
+    ));
+    assert!(matches!(
+        storage
+            .reserve_next(&owner, EffectiveMode::Message, 10_000, &timing())
+            .unwrap(),
+        Selection::Held(reason) if reason.contains("no-wake")
+    ));
+    let hook = attempt(storage.drain_inject(&owner, 10_001, &timing()).unwrap());
+    assert_eq!(hook.members[0].event_id, "urgent");
+}
+
+/// Publishes one urgent message and leaves it after more unsent active-input
+/// attempts than any retry budget allows, with released reservations between
+/// them. Returns the running owner and the time after the last attempt.
+fn owner_stays_down(storage: &mut Storage, managed: bool) -> (NativeAddress, Attestation, u64) {
+    let recipient = codex("active-down");
+    let owner = owner_input(&recipient, Lifecycle::Active, false);
+    let message = urgent("urgent", &recipient);
+    if managed {
+        storage
+            .publish_managed(
+                &message,
+                &bridge_core::managed::ManagedSender {
+                    address: codex("sender"),
+                    request_id: "fixture".into(),
+                },
+                1_000,
+            )
+            .unwrap();
+    } else {
+        storage.publish(&message, 1_000).unwrap();
+    }
+    let mut now = 1_000;
+    let reserve = |storage: &mut Storage, now| {
+        attempt(
+            storage
+                .reserve_next(&owner, EffectiveMode::Message, now, &timing())
+                .unwrap(),
+        )
+    };
+    // The owner route itself still backs off after each of them.
+    let waits = |storage: &mut Storage, now| {
+        let selection = storage
+            .reserve_next(&owner, EffectiveMode::Message, now + 999, &timing())
+            .unwrap();
+        assert!(matches!(selection, Selection::Held(_)), "{selection:?}");
+    };
+    // More releases than a managed message's reservation budget.
+    for _ in 0..25 {
+        now += 100_000;
+        let record = reserve(storage, now);
+        storage
+            .release_attempt(&record.fence, "owner socket unavailable", now)
+            .unwrap();
+        waits(storage, now);
+    }
+    for round in 0..12 {
+        now += 100_000;
+        let record = reserve(storage, now);
+        storage.mark_invoking(&record.fence, &owner, now).unwrap();
+        let evidence = "owner socket unavailable".into();
+        let outcome = if round % 2 == 0 {
+            Outcome::KnownUnsent { evidence }
+        } else {
+            Outcome::DeferredKnownUnsent { evidence }
+        };
+        storage.record_outcome(&record.fence, outcome, now).unwrap();
+        waits(storage, now);
+    }
+    let status = storage
+        .delivery_evidence("agent-run", "urgent")
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.delivery, DeliveryState::Unhanded);
+    assert_eq!(status.attempts_made, 0);
+    (recipient, owner, now)
+}
+
+/// However often the owner route fails without sending, PostToolUse or idle
+/// delivery still takes the urgent message at once, exactly once.
+#[test]
+fn unsent_active_input_never_takes_the_message_from_other_routes() {
+    for managed in [false, true] {
+        for idle in [false, true] {
+            let mut storage = store();
+            let (recipient, owner, now) = owner_stays_down(&mut storage, managed);
+            let record = if idle {
+                let resting = attest(&recipient, Lifecycle::Inactive, 1);
+                let record = attempt(
+                    storage
+                        .reserve_next(&resting, EffectiveMode::Message, now, &timing())
+                        .unwrap(),
+                );
+                storage.mark_invoking(&record.fence, &resting, now).unwrap();
+                record
+            } else {
+                attempt(storage.drain_inject(&owner, now, &timing()).unwrap())
+            };
+            assert_eq!(record.members[0].event_id, "urgent");
+            assert!(!record.active_input());
+            storage
+                .record_outcome(
+                    &record.fence,
+                    Outcome::HookSubmitted {
+                        evidence: "fixture delivery".into(),
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(
+                storage
+                    .drain_inject(&owner, now + 100_000, &timing())
+                    .unwrap(),
+                Selection::Idle,
+                "managed {managed}, idle {idle}"
+            );
+        }
+    }
+}
+
+/// After any number of unsent attempts, an unknown one is neither refunded nor
+/// offered to any route again.
+#[test]
+fn unknown_active_input_after_unsent_ones_is_not_refunded_or_resent() {
+    for managed in [false, true] {
+        let mut storage = store();
+        let (recipient, owner, mut now) = owner_stays_down(&mut storage, managed);
+        now += 100_000;
+        let record = attempt(
+            storage
+                .reserve_next(&owner, EffectiveMode::Message, now, &timing())
+                .unwrap(),
+        );
+        storage.mark_invoking(&record.fence, &owner, now).unwrap();
+        storage
+            .record_outcome(
+                &record.fence,
+                Outcome::OutcomeUnknown {
+                    reason: "fixture lost receipt".into(),
+                },
+                now,
+            )
+            .unwrap();
+        let status = storage
+            .delivery_evidence("agent-run", "urgent")
+            .unwrap()
+            .unwrap();
+        // A managed delivery in review is archived as unconfirmed.
+        let expected = if managed {
+            DeliveryState::Disposed
+        } else {
+            DeliveryState::Review
+        };
+        assert_eq!(status.delivery, expected);
+        assert_eq!(status.attempts_made, 1);
+        now += 100_000;
+        for lifecycle in [Lifecycle::Active, Lifecycle::Inactive] {
+            assert_eq!(
+                storage
+                    .reserve_next(
+                        &owner_input(&recipient, lifecycle, false),
+                        EffectiveMode::Message,
+                        now,
+                        &timing()
+                    )
+                    .unwrap(),
+                Selection::Idle
+            );
+        }
+        assert_eq!(
+            storage.drain_inject(&owner, now, &timing()).unwrap(),
+            Selection::Idle
         );
     }
 }

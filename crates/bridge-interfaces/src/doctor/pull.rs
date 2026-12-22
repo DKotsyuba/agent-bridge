@@ -14,10 +14,17 @@ use serde_json::{Value, json};
 use bridge_adapters::native_config::{NativeConfig, PullSettings};
 use bridge_adapters::server::pull::{PullConfig, PullInspection, PullSummary};
 use bridge_client::DaemonInfo;
+use bridge_core::Harness;
+use bridge_core::framing::hook_context_bytes;
 
 use crate::config::{InterfacesConfig, read_secret};
 use crate::install::verify_tree;
 use crate::lifecycle::{Component, alive, managed_exe, read_record};
+
+/// Longest OpenCode prompt timeout that leaves room in the 35 s an owner has to
+/// answer a hand-off: the prompt waits for its context before the owner can
+/// answer, and a late answer is an unknown outcome.
+const MAX_OPENCODE_PROMPT_TIMEOUT_MS: u32 = 20_000;
 
 /// Where the Pull checks report.
 type Push<'a> = dyn FnMut(&str, &'static str, Value) + 'a;
@@ -99,7 +106,8 @@ pub(super) fn checks(path: &Path, context: &Context<'_>, push: &mut Push<'_>) {
     config_check(&inspection, uid, push);
     if let Some(summary) = &inspection.summary {
         producer_checks(summary, &inspection, push);
-        budget_check(summary, push);
+        let system = matches!(&daemon, Ok(Some(info)) if info.system == Some(true));
+        budget_check(summary, system, push);
     }
     build_check(context, &daemon, push);
     let expected = inspection.summary.as_ref().map(expected_state);
@@ -113,7 +121,7 @@ fn config_check(inspection: &PullInspection, uid: u32, push: &mut Push<'_>) {
             "pull.config",
             "fail",
             json!({"reason": reason, "checked_as_uid": uid,
-                   "note": "the daemon refuses to start with this file (pull_config_invalid)"}),
+                   "note": "refused as pull_config_invalid: a standalone daemon does not start with this file; an account of the Linux system service runs Push with Pull off"}),
         );
         return;
     }
@@ -176,8 +184,12 @@ fn producer_checks(summary: &PullSummary, inspection: &PullInspection, push: &mu
     }
 }
 
-/// `pull.budget`: whether the producers fit inside each host hook timeout.
-fn budget_check(summary: &PullSummary, push: &mut Push<'_>) {
+/// `pull.budget`: whether the producers fit inside each host hook timeout and
+/// their items inside one hook reply. The tighter time limit of a system account
+/// counts only when the daemon reported that it is one (`system`); it is always
+/// shown. It also warns when an OpenCode prompt may wait longer than
+/// [`MAX_OPENCODE_PROMPT_TIMEOUT_MS`].
+fn budget_check(summary: &PullSummary, system: bool, push: &mut Push<'_>) {
     let mut warned = false;
     let events: Vec<Value> = summary
         .events
@@ -190,24 +202,47 @@ fn budget_check(summary: &PullSummary, push: &mut Push<'_>) {
                     p.harnesses.contains(&budget.harness) && p.events.contains(&budget.event)
                 })
                 .collect();
-            let cut: Vec<&str> = planned
-                .iter()
-                .filter(|p| p.deadline_ms > budget.producer_ms)
-                .map(|p| p.name.as_str())
-                .collect();
+            let cut_by = |limit_ms| -> Vec<&str> {
+                planned
+                    .iter()
+                    .filter(|p| p.deadline_ms > limit_ms)
+                    .map(|p| p.name.as_str())
+                    .collect()
+            };
+            let cut = cut_by(budget.producer_ms);
+            let system_cut = cut_by(budget.system_producer_ms);
             // Less left for producers than Bridge keeps for itself.
             let small = !planned.is_empty() && budget.producer_ms < budget.reserved_ms;
-            warned |= small || !cut.is_empty();
+            // A blank line of 2 bytes parts two items; one item per producer at least.
+            let item_bytes = planned.iter().map(|p| p.max_bytes as usize).sum::<usize>()
+                + 2 * planned.len().saturating_sub(1);
+            let limit = Harness::parse(&budget.harness)
+                .ok()
+                .and_then(hook_context_bytes);
+            let over = limit.is_some_and(|limit| item_bytes > limit);
+            let slow_prompt = !planned.is_empty()
+                && budget.harness == Harness::OPENCODE.as_str()
+                && budget.event == "UserPromptSubmit"
+                && budget.host_timeout_ms > MAX_OPENCODE_PROMPT_TIMEOUT_MS;
+            warned |= small
+                || over
+                || slow_prompt
+                || !cut.is_empty()
+                || (system && !system_cut.is_empty());
             json!({"harness": budget.harness, "event": budget.event,
                    "host_timeout_ms": budget.host_timeout_ms, "reserved_ms": budget.reserved_ms,
-                   "producer_ms": budget.producer_ms, "deadline_cut": cut, "very_small": small})
+                   "producer_ms": budget.producer_ms,
+                   "system_producer_ms": budget.system_producer_ms, "deadline_cut": cut,
+                   "system_deadline_cut": system_cut, "very_small": small,
+                   "item_bytes": item_bytes, "context_bytes": limit, "items_over_context": over,
+                   "prompt_over_owner_exchange": slow_prompt})
         })
         .collect();
     push(
         "pull.budget",
         if warned { "warn" } else { "ok" },
-        json!({"events": events,
-               "note": "producer_ms is an upper bound: admission time is taken from it too. For deadline_cut or very_small raise the host hook timeout and host_timeout_ms together, or lower deadline_ms"}),
+        json!({"events": events, "system_account": system,
+               "note": "producer_ms is an upper bound: admission time is taken from it too. An account of the Linux system service gets system_producer_ms and system_deadline_cut instead; the status considers them only when the running daemon reports that it is one (system_account). For a cut deadline or very_small raise the host hook timeout and host_timeout_ms together, or lower deadline_ms. item_bytes is the sum of max_bytes with one separator between producers; for items_over_context lower max_bytes, or a producer that does not fit the reply is dropped whole. For prompt_over_owner_exchange keep the OpenCode UserPromptSubmit timeout and inject.timeoutMs at 20000 or less: an owner that delivers a prompt waits for it and has 35 s to answer"}),
     );
 }
 
@@ -370,4 +405,56 @@ fn daemon_info(
         .counts_report(&token)
         .map(|(_, daemon)| daemon)
         .map_err(|_| "the running daemon refused the operator counts request".into())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Budget warnings that need no installed producer.
+
+    use bridge_adapters::server::pull::{PullEventBudget, PullProducerSummary, PullSummary};
+
+    use super::budget_check;
+
+    /// An OpenCode prompt may wait for its producers inside the owner exchange
+    /// that delivers it, so a long prompt timeout warns; other harnesses and the
+    /// tool result of OpenCode do not.
+    #[test]
+    fn a_long_opencode_prompt_timeout_warns() {
+        for (harness, event, host_timeout_ms, expected) in [
+            ("opencode", "UserPromptSubmit", 20_000, "ok"),
+            ("opencode", "UserPromptSubmit", 20_001, "warn"),
+            ("opencode", "PostToolUse", 60_000, "ok"),
+            ("claude-code", "UserPromptSubmit", 60_000, "ok"),
+        ] {
+            let summary = PullSummary {
+                deliver: vec![1],
+                shadow: Vec::new(),
+                events: vec![PullEventBudget {
+                    harness: harness.into(),
+                    event,
+                    host_timeout_ms,
+                    reserved_ms: 1_500,
+                    producer_ms: host_timeout_ms - 1_500,
+                    system_producer_ms: host_timeout_ms - 1_500,
+                }],
+                producers: vec![PullProducerSummary {
+                    name: "memory".into(),
+                    harnesses: vec![harness.into()],
+                    events: vec![event],
+                    deadline_ms: 1_000,
+                    max_bytes: 1_000,
+                }],
+            };
+            let mut seen = Vec::new();
+            budget_check(&summary, false, &mut |name, status, detail| {
+                seen.push((name.to_owned(), status, detail));
+            });
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].1, expected, "{harness} {event} {host_timeout_ms}");
+            assert_eq!(
+                seen[0].2["events"][0]["prompt_over_owner_exchange"],
+                expected == "warn"
+            );
+        }
+    }
 }

@@ -863,6 +863,22 @@ fn event_state(
     ))
 }
 
+/// Whether unexpired message-path work for `recipient` waits for a hand-off.
+pub(crate) fn message_work_waiting(
+    connection: &Connection,
+    recipient: &str,
+    now_ms: u64,
+) -> Result<bool, CoreError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events
+                        WHERE state = 'pending' AND delivery = 'unhanded' AND recipient = ?1
+                          AND mode IN ('message', 'auto')
+                          AND (expires_at_ms IS NULL OR expires_at_ms > ?2))",
+        params![recipient, to_sql(now_ms)?],
+        |row| row.get(0),
+    )?)
+}
+
 impl Storage {
     /// Records or clears the visible hold for a recipient on the message
     /// path (used when attestation fails before a reservation is possible).
@@ -877,14 +893,7 @@ impl Storage {
     ) -> Result<(), CoreError> {
         let text = recipient.to_canonical_string();
         let tx = self.begin()?;
-        let waiting: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM events
-                            WHERE state = 'pending' AND delivery = 'unhanded' AND recipient = ?1
-                              AND mode IN ('message', 'auto')
-                              AND (expires_at_ms IS NULL OR expires_at_ms > ?2))",
-            params![text, to_sql(now_ms)?],
-            |row| row.get(0),
-        )?;
+        let waiting = message_work_waiting(&tx, &text, now_ms)?;
         crate::dispatch::set_hold(
             &tx,
             &text,

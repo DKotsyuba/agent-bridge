@@ -192,8 +192,8 @@ impl PullFailure {
 /// response ever projected is the narrow, reserved one of [`tool_projection`],
 /// for at most one producer per matched tool.
 ///
-/// The plan is refused whole, so nothing runs, unless: the harness is Claude
-/// Code or Codex; the plan deadline is 1..=[`MAX_PULL_DEADLINE_MS`]; it names
+/// The plan is refused whole, so nothing runs, unless: the harness is built
+/// in; the plan deadline is 1..=[`MAX_PULL_DEADLINE_MS`]; it names
 /// 1..=[`MAX_PULL_CHILDREN`] distinct producers with bounded argv (1–32
 /// entries of 1–1024 bytes, absolute `argv[0]`) and field lists; the payload's
 /// `hook_event_name` is a pull event (a tool event also needs its string
@@ -212,7 +212,7 @@ pub(crate) fn plan_jobs(
     harness: Harness,
     payload: &serde_json::Value,
 ) -> Result<Vec<PullJob>, &'static str> {
-    if !matches!(harness, Harness::CLAUDE_CODE | Harness::CODEX) {
+    if !harness.is_built_in() {
         return Err("harness has no pull");
     }
     if plan.deadline_ms == 0 || plan.deadline_ms > MAX_PULL_DEADLINE_MS {

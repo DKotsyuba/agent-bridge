@@ -24,6 +24,10 @@ use serde::{Deserialize, Serialize};
 use crate::system_ipc::{BindingFacts, Event, HookFrame, Request, Response, WireOutcome};
 use crate::system_link::{Incoming, Link};
 
+/// The real coordinator and worker for tests that cannot start as root.
+#[cfg(feature = "test-fixtures")]
+pub mod fixture;
+
 /// One root-approved native namespace served by exactly one account.
 #[derive(Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -306,6 +310,38 @@ struct Coordinator {
 }
 
 impl Coordinator {
+    /// Fresh state for one generation that has not started its workers yet.
+    fn new(
+        scopes: BTreeMap<Scope, u32>,
+        links: BTreeMap<u32, Link>,
+        stopping: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            scopes,
+            links,
+            state: Mutex::new(CoordinatorState {
+                frozen: HashSet::new(),
+                busy: HashMap::new(),
+                native_busy: HashSet::new(),
+                maintenance: HashSet::new(),
+                polling: HashSet::new(),
+                work_hints: HashSet::new(),
+                windows: BTreeMap::new(),
+                cursors: BTreeMap::new(),
+                turns: HashMap::new(),
+                tickets: HashMap::new(),
+                next_ticket: 1,
+            }),
+            changed: Condvar::new(),
+            scheduler: OnceLock::new(),
+            fatal: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            starting: AtomicBool::new(true),
+            stopping,
+            jobs: AtomicUsize::new(0),
+        }
+    }
+
     /// Closes admission after an IPC, protocol or coordinator failure.
     fn fail(&self) {
         self.fatal.store(true, Ordering::SeqCst);
@@ -1185,7 +1221,16 @@ fn drain_hook(
     Ok(idle())
 }
 
+/// Time after which a recipient gets no further consecutive attempt; the
+/// standalone dispatch pass uses its maintenance interval of the same length.
+const SLOW_RECIPIENT: Duration = Duration::from_secs(1);
+
 /// Keeps the same scheduling slot for ready overflow, with a fairness budget.
+///
+/// Only a proven hand-off lets the next attempt follow at once: during a turn
+/// for urgent work, otherwise for a multi-event route of an idle recipient.
+/// An account's recipients share one native send, so a recipient whose attempts
+/// already took [`SLOW_RECIPIENT`] yields, as in the standalone dispatch pass.
 fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: NativeAddress) {
     /// Number of immediately consecutive attempts before yielding to other recipients.
     const BURST: usize = 4;
@@ -1239,8 +1284,9 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
         )? {
             Response::Attempt {
                 attempt: Some(record),
+                ..
             } => record,
-            Response::Attempt { attempt: None } | Response::Held { .. } => return Ok(false),
+            Response::Attempt { attempt: None, .. } | Response::Held { .. } => return Ok(false),
             _ => {
                 shared.fail();
                 return Err(());
@@ -1288,7 +1334,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             )?;
             return Ok(false);
         };
-        let invoking = match shared.call(
+        let (invoking, delivery_scope) = match shared.call(
             source,
             Request::MarkInvoking {
                 fence: reserved.fence.clone(),
@@ -1299,7 +1345,8 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
         )? {
             Response::Attempt {
                 attempt: Some(record),
-            } => record,
+                delivery_scope,
+            } => (record, delivery_scope),
             Response::Released { .. } => return Ok(false),
             _ => {
                 shared.fail();
@@ -1336,6 +1383,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             shared.fail();
             return Err(());
         };
+        let active_input = invoking.active_input();
         let delivered = match shared.call(
             target_uid,
             Request::SendMessage {
@@ -1343,13 +1391,16 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
                 ticket,
                 binding: fresh,
                 attempt: invoking,
+                delivery_scope,
             },
             SEND_TIMEOUT,
         )? {
             Response::Outcome { outcome } => {
                 let accepted = matches!(
                     outcome,
-                    WireOutcome::NativeAccepted { .. } | WireOutcome::ContextObserved { .. }
+                    WireOutcome::NativeAccepted { .. }
+                        | WireOutcome::ContextObserved { .. }
+                        | WireOutcome::HookSubmitted { .. }
                 );
                 initial_outcome(shared, ticket, outcome);
                 accepted
@@ -1360,11 +1411,17 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             }
         };
         Ok(delivered
-            && first.multi_event_frames
-            && first.lifecycle == bridge_core::dispatch::Lifecycle::Inactive)
+            && (active_input
+                || (first.multi_event_frames
+                    && first.lifecycle == bridge_core::dispatch::Lifecycle::Inactive)))
     };
     let mut more = false;
-    for _ in 0..BURST {
+    let started = Instant::now();
+    for index in 0..BURST {
+        if index > 0 && started.elapsed() >= SLOW_RECIPIENT {
+            more = false;
+            break;
+        }
         match attempt() {
             Ok(true) => more = true,
             Ok(false) => {
@@ -1784,30 +1841,7 @@ fn coordinate(config: SystemConfig, scopes: BTreeMap<Scope, u32>) -> Result<(), 
         return Err(error);
     }
     drop(sender);
-    let shared = Arc::new(Coordinator {
-        scopes,
-        links,
-        state: Mutex::new(CoordinatorState {
-            frozen: HashSet::new(),
-            busy: HashMap::new(),
-            native_busy: HashSet::new(),
-            maintenance: HashSet::new(),
-            polling: HashSet::new(),
-            work_hints: HashSet::new(),
-            windows: BTreeMap::new(),
-            cursors: BTreeMap::new(),
-            turns: HashMap::new(),
-            tickets: HashMap::new(),
-            next_ticket: 1,
-        }),
-        changed: Condvar::new(),
-        scheduler: OnceLock::new(),
-        fatal: AtomicBool::new(false),
-        active: AtomicBool::new(false),
-        starting: AtomicBool::new(true),
-        stopping: Arc::clone(&stopped),
-        jobs: AtomicUsize::new(0),
-    });
+    let shared = Arc::new(Coordinator::new(scopes, links, Arc::clone(&stopped)));
     let dispatcher = {
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || dispatch_incoming(shared, receiver))
@@ -2065,6 +2099,7 @@ mod tests {
             },
             proof_ref: "proof".into(),
             multi_event_frames: false,
+            active_input: false,
             recipient_note_bytes: 0,
         }
     }
@@ -2091,6 +2126,7 @@ mod tests {
             }],
             manifest: "payload".into(),
             recipient_note: None,
+            delivery_scope: None,
             deadline_ms: current_unix_millis() + 60_000,
             lease_expires_ms: None,
             recheck_ms: None,
@@ -2102,41 +2138,22 @@ mod tests {
         })
     }
 
-    /// Creates an isolated coordinator with a fixed namespace and no OS processes.
+    /// Creates an isolated coordinator with fixed namespaces and no OS processes.
     fn coordinator(links: BTreeMap<u32, Link>) -> Arc<Coordinator> {
-        let mut scopes = BTreeMap::new();
-        scopes.insert(
-            Scope {
-                host: "host".into(),
-                harness: Harness::CLAUDE_CODE.as_str().into(),
-                namespace: "store/one".into(),
-            },
-            2000,
-        );
-        Arc::new(Coordinator {
-            scopes,
-            links,
-            state: Mutex::new(CoordinatorState {
-                frozen: HashSet::new(),
-                busy: HashMap::new(),
-                native_busy: HashSet::new(),
-                maintenance: HashSet::new(),
-                polling: HashSet::new(),
-                work_hints: HashSet::new(),
-                windows: BTreeMap::new(),
-                cursors: BTreeMap::new(),
-                turns: HashMap::new(),
-                tickets: HashMap::new(),
-                next_ticket: 1,
-            }),
-            changed: Condvar::new(),
-            scheduler: OnceLock::new(),
-            fatal: AtomicBool::new(false),
-            active: AtomicBool::new(true),
-            starting: AtomicBool::new(false),
-            stopping: Arc::new(AtomicBool::new(false)),
-            jobs: AtomicUsize::new(0),
-        })
+        let scopes = [Harness::CLAUDE_CODE, Harness::OPENCODE]
+            .map(|harness| {
+                let scope = Scope {
+                    host: "host".into(),
+                    harness: harness.as_str().into(),
+                    namespace: "store/one".into(),
+                };
+                (scope, 2000)
+            })
+            .into();
+        let coordinator = Coordinator::new(scopes, links, Arc::new(AtomicBool::new(false)));
+        coordinator.active.store(true, Ordering::SeqCst);
+        coordinator.starting.store(false, Ordering::SeqCst);
+        Arc::new(coordinator)
     }
 
     /// Supplies a real source store behind a synthetic coordinator RPC peer.
@@ -2465,9 +2482,11 @@ mod tests {
     /// Payload bytes per keep-all event: two never share one frame.
     const LARGE_PAYLOAD_BYTES: usize = 50 * 1024;
 
-    /// A multi-frame inject binding with a configured destination note budget.
+    /// A multi-frame inject binding with a configured destination note budget,
+    /// on a harness without a context limit so that large frames share a reply.
     fn keep_all_binding() -> BindingFacts {
         let mut target = binding();
+        target.address.harness = Harness::OPENCODE;
         target.lifecycle = Lifecycle::Active;
         target.capabilities.inject = true;
         target.multi_event_frames = true;
@@ -2487,6 +2506,7 @@ mod tests {
         )
         .unwrap()
         .with_multi_event_frames(binding.multi_event_frames)
+        .with_active_input(binding.active_input)
     }
 
     /// A source holding three large keep-all inject events accepted at one fixed time,
@@ -2964,9 +2984,11 @@ mod tests {
                 let response = match request {
                     Request::ReserveMessage { .. } => Response::Attempt {
                         attempt: Some(attempt(&source_binding, AttemptState::Reserved)),
+                        delivery_scope: None,
                     },
                     Request::MarkInvoking { .. } => Response::Attempt {
                         attempt: Some(attempt(&source_binding, AttemptState::Invoking)),
+                        delivery_scope: None,
                     },
                     Request::RecordOutcome { outcome, .. } => {
                         let terminal = matches!(outcome, WireOutcome::NativeAccepted { .. });
@@ -3084,6 +3106,450 @@ mod tests {
     #[test]
     fn racing_callback_close_follows_initial_outcome() {
         check_racing_callback(true);
+    }
+
+    /// Synthetic credential of the source account's one publisher.
+    const ACTIVE_TOKEN: &str = "synthetic-active-input-token-0001";
+
+    /// A running recipient whose owner takes input during a turn.
+    fn running_binding() -> BindingFacts {
+        let mut target = binding();
+        target.lifecycle = Lifecycle::Active;
+        target.capabilities.inject = true;
+        target.active_input = true;
+        target
+    }
+
+    /// A source store holding these urgent messages for the fixed recipient,
+    /// all in the delivery scope `life`.
+    fn urgent_source(events: &[&str]) -> bridge_core::Storage {
+        use bridge_core::{Metadata, ProducerAuthorizer, ProducerPolicy};
+        use bridge_protocol::{Mode, Payload, Policy};
+
+        let grant = bridge_core::GrantConfig {
+            token: ACTIVE_TOKEN.into(),
+            publisher: "source".into(),
+            recipients: vec!["*".into()],
+            kinds: vec!["done".into()],
+            modes: vec!["message".into(), "inject".into()],
+            policies: vec!["keep_all".into()],
+            admin: false,
+            managed_feedback: false,
+            diagnostics: false,
+            producer_v1: Some(ProducerPolicy {
+                direct_address: true,
+                delivery_scopes: true,
+                ..ProducerPolicy::default()
+            }),
+        };
+        let mut storage =
+            bridge_core::Storage::open_in_memory(bridge_core::Limits::new(100)).unwrap();
+        storage
+            .install_producer_authorizer(Arc::new(ProducerAuthorizer::new(&[grant]).unwrap()))
+            .unwrap();
+        storage.register_source_tag("source", "source").unwrap();
+        for event in events {
+            let params = bridge_protocol::PublishParams {
+                destination: bridge_protocol::Destination::Address {
+                    address: binding().address.to_canonical_string(),
+                },
+                event_id: (*event).into(),
+                kind: "done".into(),
+                payload: Payload::new(*event).unwrap(),
+                mode: Mode::Message,
+                urgent: true,
+                policy: Policy::KeepAll,
+                metadata: Metadata::new(),
+                expires_at_ms: None,
+                ttl_ms: None,
+                delivery_scope_key: Some("life".into()),
+            };
+            storage
+                .publish_v1(ACTIVE_TOKEN, &params, &current_unix_millis)
+                .unwrap();
+        }
+        storage
+    }
+
+    /// The hand-offs of one [`dispatch_message`] call, as `(event, scope)`.
+    type Sent = Vec<(String, Option<String>)>;
+
+    /// Runs one [`dispatch_message`] over the product decisions of a source
+    /// account that owns `storage` and a target worker that attests `bindings`
+    /// in turn (the last one repeats) and answers every send with `outcome`
+    /// after `delay`. `before_mark` runs in the source between reservation and
+    /// invocation. The coordinator must survive.
+    fn dispatch_active(
+        storage: bridge_core::Storage,
+        bindings: Vec<BindingFacts>,
+        outcome: &WireOutcome,
+        delay: Duration,
+        before_mark: impl Fn(&mut bridge_core::Storage) + Send + 'static,
+    ) -> (bridge_core::Storage, Sent) {
+        let (incoming_tx, incoming_rx) = mpsc::sync_channel(64);
+        let (source_link, mut source) = HookWorker::new(1000, incoming_tx.clone());
+        let (target_link, target) = HookWorker::new(2000, incoming_tx);
+        let shared = coordinator(BTreeMap::from([(1000, source_link), (2000, target_link)]));
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.busy.insert(binding().address, false);
+            state.native_busy.insert(2000);
+        }
+        source.storage = storage;
+        let source_thread = std::thread::spawn(move || {
+            while let Ok(Incoming::Request {
+                request_id,
+                request,
+                ..
+            }) = source.incoming.recv()
+            {
+                let storage = &mut source.storage;
+                let response = match request {
+                    Request::ReserveMessage {
+                        binding,
+                        now_ms,
+                        lease_ms,
+                        handoff_ms,
+                    } => crate::system_worker::reserve_message(
+                        storage,
+                        &binding,
+                        now_ms,
+                        &DispatchTiming {
+                            lease_ms,
+                            handoff_ms,
+                        },
+                    ),
+                    Request::MarkInvoking {
+                        fence,
+                        binding,
+                        now_ms,
+                    } => {
+                        before_mark(storage);
+                        crate::system_worker::mark_invoking(storage, &fence, &binding, now_ms)
+                    }
+                    Request::ReleaseAttempt { fence } => {
+                        crate::system_worker::release_attempt(storage, &fence)
+                    }
+                    Request::RecordOutcome {
+                        fence,
+                        outcome,
+                        now_ms,
+                    } => {
+                        storage
+                            .record_outcome(&fence, outcome.into(), now_ms)
+                            .unwrap();
+                        Response::Ok {}
+                    }
+                    _ => panic!("unexpected source operation"),
+                };
+                source.link.respond(request_id, response).unwrap();
+            }
+            source.storage
+        });
+        let reply = outcome.clone();
+        let target_thread = std::thread::spawn(move || {
+            let mut bindings = bindings.into_iter().peekable();
+            let mut sent = Sent::new();
+            while let Ok(Incoming::Request {
+                request_id,
+                request,
+                ..
+            }) = target.incoming.recv()
+            {
+                let response = match request {
+                    Request::AttestMessage { .. } => {
+                        let binding = bindings.next().unwrap();
+                        if bindings.peek().is_none() {
+                            bindings = vec![binding.clone()].into_iter().peekable();
+                        }
+                        Response::Binding { binding }
+                    }
+                    Request::SendMessage {
+                        attempt,
+                        delivery_scope,
+                        ..
+                    } => {
+                        assert!(attempt.active_input());
+                        sent.push((attempt.members[0].event_id.clone(), delivery_scope));
+                        std::thread::sleep(delay);
+                        Response::Outcome {
+                            outcome: reply.clone(),
+                        }
+                    }
+                    _ => panic!("unexpected target operation"),
+                };
+                target.link.respond(request_id, response).unwrap();
+            }
+            sent
+        });
+        let dispatcher = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || dispatch_incoming(shared, incoming_rx))
+        };
+        dispatch_message(&shared, 1000, 2000, binding().address);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !shared.state.lock().unwrap().tickets.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shared.state.lock().unwrap().tickets.is_empty());
+        assert!(!shared.fatal.load(Ordering::SeqCst));
+        shared.stopping.store(true, Ordering::SeqCst);
+        shared.fatal.store(true, Ordering::SeqCst);
+        for link in shared.links.values() {
+            link.close();
+        }
+        dispatcher.join().unwrap();
+        (source_thread.join().unwrap(), target_thread.join().unwrap())
+    }
+
+    /// The receipt of a Claude owner that wrote the input to its harness.
+    fn written() -> WireOutcome {
+        WireOutcome::HookSubmitted {
+            evidence: "stdin frame written".into(),
+        }
+    }
+
+    /// Whatever changes between reservation and invocation releases the attempt
+    /// before any hand-off, without failing the service: the turn ended, the
+    /// owner withdrew the feature, the endpoint or its proof was renewed. The
+    /// next look at the running recipient hands the message over once, named
+    /// with its delivery scope. A scope retired meanwhile is never handed over.
+    #[test]
+    fn an_active_message_is_fenced_until_its_invocation() {
+        let running = running_binding();
+        let mut ended = running.clone();
+        ended.lifecycle = Lifecycle::Inactive;
+        let mut withdrawn = running.clone();
+        withdrawn.active_input = false;
+        let mut renewed = running.clone();
+        renewed.endpoint_epoch = 2;
+        let mut reproved = running.clone();
+        reproved.proof_ref = "other-proof".into();
+        for (case, changed) in [
+            ("ended turn", ended),
+            ("withdrawn feature", withdrawn),
+            ("renewed endpoint", renewed.clone()),
+            ("changed proof", reproved),
+        ] {
+            let (storage, sent) = dispatch_active(
+                urgent_source(&["steer"]),
+                vec![running.clone(), changed],
+                &written(),
+                Duration::ZERO,
+                |_| {},
+            );
+            assert_eq!(sent, [], "{case}");
+            assert_ne!(
+                storage.attempt(1).unwrap().unwrap().state,
+                AttemptState::Invoking,
+                "{case}"
+            );
+            let (storage, sent) = dispatch_active(
+                storage,
+                vec![renewed.clone()],
+                &written(),
+                Duration::ZERO,
+                |_| {},
+            );
+            assert_eq!(
+                sent,
+                [("steer".to_owned(), Some("life".to_owned()))],
+                "{case}"
+            );
+            let (_, sent) = dispatch_active(
+                storage,
+                vec![renewed.clone()],
+                &written(),
+                Duration::ZERO,
+                |_| {},
+            );
+            assert_eq!(sent, [], "{case}");
+        }
+
+        let mut storage = urgent_source(&["steer"]);
+        for _ in 0..2 {
+            let (after, sent) = dispatch_active(
+                storage,
+                vec![running.clone()],
+                &written(),
+                Duration::ZERO,
+                |storage| {
+                    storage
+                        .retire_delivery_scope(
+                            ACTIVE_TOKEN,
+                            "retire",
+                            &bridge_protocol::RetireDeliveryScopeParams {
+                                scope_key: "life".into(),
+                                action: bridge_protocol::RetirementAction::RetireUnhanded,
+                            },
+                            &current_unix_millis,
+                        )
+                        .unwrap();
+                },
+            );
+            storage = after;
+            assert_eq!(sent, []);
+        }
+    }
+
+    /// Several urgent messages enter one turn back to back while each hand-off
+    /// is proven, by `written` as by `accepted`. An unproven one ends the pass
+    /// and is not repeated; a slow recipient yields after its first message.
+    #[test]
+    fn urgent_messages_follow_only_a_proven_and_quick_hand_off() {
+        let events = ["first", "second", "third"];
+        let accepted = WireOutcome::NativeAccepted {
+            evidence: "accepted".into(),
+        };
+        let unknown = WireOutcome::OutcomeUnknown {
+            reason: "receipt lost".into(),
+        };
+        for (case, outcome, delay, expected) in [
+            ("written", written(), Duration::ZERO, &events[..]),
+            ("accepted", accepted, Duration::ZERO, &events[..]),
+            ("unknown", unknown, Duration::ZERO, &events[..1]),
+            ("slow", written(), SLOW_RECIPIENT, &events[..1]),
+        ] {
+            let names = |sent: Sent| -> Vec<String> { sent.into_iter().map(|one| one.0).collect() };
+            let source = urgent_source(&events);
+            let bindings = || vec![running_binding()];
+            let (storage, sent) = dispatch_active(source, bindings(), &outcome, delay, |_| {});
+            assert_eq!(names(sent), expected, "{case}");
+            let (_, sent) =
+                dispatch_active(storage, bindings(), &written(), Duration::ZERO, |_| {});
+            assert_eq!(names(sent), events[expected.len()..], "{case}");
+        }
+    }
+
+    /// A refused urgent message is backed off by the source store on the owner
+    /// route alone: the coordinator asks again only when the delay has elapsed,
+    /// other messages are not held behind it, and the next PostToolUse or idle
+    /// delivery takes it at once.
+    #[test]
+    fn a_refused_urgent_message_backs_off_on_the_owner_route_only() {
+        let running = running_binding();
+        let mut ended = running.clone();
+        ended.lifecycle = Lifecycle::Inactive;
+        let timing = DispatchTiming::default();
+        let refused = WireOutcome::DeferredKnownUnsent {
+            evidence: "not_idle".into(),
+        };
+        let owner_is_asked = |storage: &mut bridge_core::Storage, now_ms: u64| {
+            match crate::system_worker::reserve_message(storage, &running, now_ms, &timing) {
+                Response::Attempt { attempt, .. } => attempt.is_some(),
+                Response::Held { .. } => false,
+                _ => panic!("reservation failed"),
+            }
+        };
+        let dispatch = |storage| {
+            dispatch_active(
+                storage,
+                vec![running.clone()],
+                &refused,
+                Duration::ZERO,
+                |_| {},
+            )
+        };
+        let names = |sent: Sent| -> Vec<String> { sent.into_iter().map(|one| one.0).collect() };
+
+        for boundary in [true, false] {
+            let before = current_unix_millis();
+            let (storage, sent) = dispatch(urgent_source(&["first", "second"]));
+            assert_eq!(names(sent), ["first"]);
+            // The refused message does not hold the next one back.
+            let (mut storage, sent) = dispatch(storage);
+            assert_eq!(names(sent), ["second"]);
+            assert!(!owner_is_asked(&mut storage, before + 999));
+            let now_ms = current_unix_millis();
+            let taken = if boundary {
+                inject_frames(crate::system_worker::drain_inject(
+                    &mut storage,
+                    &running,
+                    now_ms,
+                    &timing,
+                    true,
+                    0,
+                ))
+                .iter()
+                .flat_map(|record| record.members.iter())
+                .map(|member| member.event_id.clone())
+                .collect()
+            } else {
+                match crate::system_worker::reserve_message(&mut storage, &ended, now_ms, &timing) {
+                    Response::Attempt {
+                        attempt: Some(record),
+                        ..
+                    } => vec![record.members[0].event_id.clone()],
+                    _ => Vec::new(),
+                }
+            };
+            assert_eq!(
+                taken.first().map(String::as_str),
+                Some("first"),
+                "{boundary}"
+            );
+        }
+
+        // The delay grows with each refusal: here from 1 s to 2 s.
+        let (storage, _) = dispatch(urgent_source(&["only"]));
+        std::thread::sleep(Duration::from_millis(1_100));
+        let before = current_unix_millis();
+        let (mut storage, sent) = dispatch(storage);
+        assert_eq!(names(sent), ["only"]);
+        let after = current_unix_millis();
+        assert!(!owner_is_asked(&mut storage, before + 1_999));
+        assert!(owner_is_asked(&mut storage, after + 2_000));
+    }
+
+    /// An owner that proves it sent nothing, without marking the refusal as
+    /// temporary (unavailable, out of budget, socket down), never uses up the
+    /// urgent message: PostToolUse still takes it after more such refusals than
+    /// the automatic attempt budget holds.
+    #[test]
+    fn an_unsent_active_input_never_exhausts_the_urgent_message() {
+        let running = running_binding();
+        let timing = DispatchTiming::default();
+        let unsent = WireOutcome::KnownUnsent {
+            evidence: "native owner route did not send: owner socket unavailable".into(),
+        };
+        let (mut storage, sent) = dispatch_active(
+            urgent_source(&["only"]),
+            vec![running.clone()],
+            &unsent,
+            Duration::ZERO,
+            |_| {},
+        );
+        assert_eq!(sent.len(), 1);
+        let mut now_ms = current_unix_millis();
+        for round in 0..8 {
+            now_ms += 61_000;
+            let Response::Attempt {
+                attempt: Some(record),
+                ..
+            } = crate::system_worker::reserve_message(&mut storage, &running, now_ms, &timing)
+            else {
+                panic!("round {round}: the owner is not asked again");
+            };
+            let Response::Attempt {
+                attempt: Some(invoking),
+                ..
+            } = crate::system_worker::mark_invoking(&mut storage, &record.fence, &running, now_ms)
+            else {
+                panic!("round {round}: invocation refused");
+            };
+            storage
+                .record_outcome(&invoking.fence, unsent.clone().into(), now_ms)
+                .unwrap();
+        }
+        let records = inject_frames(crate::system_worker::drain_inject(
+            &mut storage,
+            &running,
+            now_ms,
+            &timing,
+            true,
+            0,
+        ));
+        assert_eq!(frame_events(&records), [["only"]]);
     }
 
     /// A binding update fences admission until an already-issued hook finishes.

@@ -7,7 +7,9 @@
 //! application frontend or Claude inbox) hands the frozen manifest of one
 //! attempt to that owner, which performs the single native effect (a fresh
 //! Codex turn or a replayed Claude user frame) only while the recipient is
-//! positively idle. The variable is a locator, never authority: the connected
+//! positively idle, or, for an urgent message to an owner that advertises
+//! active input, also inside a running turn. The variable is a locator, never
+//! authority: the connected
 //! kernel peer must be the exact direct parent of the attested harness
 //! incarnation, run as the registry user and run from a trusted executable (a
 //! regular file owned by that user or root, not writable by group or other and
@@ -18,7 +20,19 @@
 //! little-endian length and a strict JSON object, at most 1 MiB encoded. The
 //! request has exactly `thread_id`, `call_id`, `text`, `native_pid`,
 //! `native_start_time` and `wake_only: true`; the receipt exactly `call_id`,
-//! `state`, `protocol`, `native_id` and `reason`. One absolute 35-second
+//! `state`, `protocol`, `native_id` and `reason`.
+//!
+//! An owner that sets `BRIDGE_NATIVE_OWNER_FEATURES=active_v1` in the harness
+//! environment beside the locator accepts two additions. `wake_only: false`
+//! hands an urgent message over now, whether the session is active or idle.
+//! `source` (`producer`, `event_id`, `scope`) names the event of either kind of
+//! request; `scope` is null for an event published outside a producer scope,
+//! and a batch of several events carries no `source`. A Claude Code owner may
+//! answer active input with the state `written`: the complete stdin frame was
+//! written and no native reply exists yet. Without the feature the frame is
+//! exactly the six keys above.
+//!
+//! One absolute 35-second
 //! client budget covers connect, peer proof, write and read and is never
 //! renewed by partial I/O. Outcomes are conservative: a failure before the
 //! request write began is known-unsent; after it, only a well-formed
@@ -34,7 +48,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bridge_core::Harness;
-use bridge_core::dispatch::{OWNER_AWAITING_INPUT, OWNER_FINISHED, OWNER_NOT_IDLE, Outcome};
+use bridge_core::dispatch::{
+    AttemptRecord, Attestation, Lifecycle, OWNER_AWAITING_INPUT, OWNER_FINISHED, OWNER_NOT_IDLE,
+    Outcome,
+};
 use bridge_core::service::current_unix_millis;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -45,6 +62,14 @@ use crate::server::lock_registry;
 
 /// Environment variable of the native process that names its owner socket.
 pub const LOCATOR: &str = "BRIDGE_NATIVE_OWNER_SOCKET";
+
+/// Environment variable of the native process that lists what its owner accepts
+/// beyond the six-key request.
+pub const FEATURES: &str = "BRIDGE_NATIVE_OWNER_FEATURES";
+
+/// The [`FEATURES`] value of an owner that accepts input for a running session
+/// and event correlation.
+const ACTIVE_INPUT: &str = "active_v1";
 
 /// Absolute client budget of one delivery exchange, in seconds.
 const CLIENT_SECONDS: u64 = 35;
@@ -101,6 +126,51 @@ pub(crate) fn checked_locator(
     harness: (u32, u64),
     managed: Option<&os::attempt::KernelIncarnation>,
 ) -> Result<Option<String>, String> {
+    bracketed(harness, managed, locator)
+}
+
+/// Whether the owner of `harness` advertises active input in the harness
+/// environment. Any other value than `active_v1` is absence; an environment
+/// that cannot be read is an error, so nothing is sent on a guess.
+pub(crate) fn accepts_active_input(
+    harness: (u32, u64),
+    managed: Option<&os::attempt::KernelIncarnation>,
+) -> Result<bool, String> {
+    bracketed(harness, managed, |pid| {
+        os::process_env_checked(pid, FEATURES)
+            .map(|value| value.is_some_and(|value| value == ACTIVE_INPUT))
+            .map_err(|_| "native owner features are unreadable".into())
+    })
+}
+
+/// Attests an owner-routed recipient for the message path: an idle one as
+/// observed, and a running one only when its owner accepts active input, which
+/// lets core select urgent messages alone. Every other lifecycle is a hold.
+pub(crate) fn attest(attestation: Attestation, active_input: bool) -> Result<Attestation, String> {
+    match attestation.lifecycle() {
+        Lifecycle::Inactive => Ok(attestation),
+        Lifecycle::Active if active_input => Ok(attestation.with_active_input(true)),
+        _ => Err(OWNER_NOT_IDLE.into()),
+    }
+}
+
+/// Whether the owner may take `attempt` in the lifecycle observed at send: work
+/// reserved for an idle recipient only while it is idle, active input while it
+/// is idle or active and its owner still accepts it.
+pub(crate) fn admits(attempt: &AttemptRecord, lifecycle: Lifecycle, active_input: bool) -> bool {
+    if attempt.active_input() {
+        active_input && matches!(lifecycle, Lifecycle::Active | Lifecycle::Inactive)
+    } else {
+        lifecycle == Lifecycle::Inactive
+    }
+}
+
+/// Runs one read of the harness environment between two managed identity checks.
+fn bracketed<T>(
+    harness: (u32, u64),
+    managed: Option<&os::attempt::KernelIncarnation>,
+    read: impl FnOnce(u32) -> Result<T, String>,
+) -> Result<T, String> {
     if let Some(identity) = managed
         && (identity.pid != harness.0
             || os::attempt::kernel_incarnation(identity.pid, identity.uid)
@@ -110,7 +180,7 @@ pub(crate) fn checked_locator(
     {
         return Err("managed owner harness identity unavailable".into());
     }
-    let raw = locator(harness.0)?;
+    let value = read(harness.0)?;
     if let Some(identity) = managed
         && os::attempt::kernel_incarnation(identity.pid, identity.uid)
             .ok()
@@ -119,7 +189,7 @@ pub(crate) fn checked_locator(
     {
         return Err("managed owner harness identity changed".into());
     }
-    Ok(raw)
+    Ok(value)
 }
 
 /// Validates a present owner locator for the exact harness incarnation and
@@ -230,7 +300,8 @@ fn verify_peer(
     owner_executable_current(&owner, uid)
 }
 
-/// The closed request frame, exactly the six agreed keys.
+/// The closed request frame: exactly the six agreed keys, plus `source` for an
+/// owner that advertises active input.
 #[derive(Serialize)]
 struct Request<'a> {
     /// Attested native session identifier; never caller authority.
@@ -243,8 +314,24 @@ struct Request<'a> {
     native_pid: u32,
     /// Attested harness start time in Unix seconds.
     native_start_time: u64,
-    /// Always `true`: the owner must refuse unless the recipient is idle.
+    /// `true`: the owner must refuse unless the recipient is idle. `false`, only
+    /// for an owner that advertises active input: deliver now, active or idle.
     wake_only: bool,
+    /// Event correlation; the key is absent without the owner feature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<Source<'a>>,
+}
+
+/// The event behind a request, for the owner's own bookkeeping. Opaque
+/// correlation, never authority.
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct Source<'a> {
+    /// Publisher of the event.
+    producer: &'a str,
+    /// Event id within that publisher.
+    event_id: &'a str,
+    /// Producer scope that can retire the event, if it was published in one.
+    scope: Option<&'a str>,
 }
 
 /// The closed receipt frame; any other shape is an unknown outcome.
@@ -253,15 +340,17 @@ struct Request<'a> {
 struct Receipt {
     /// Must equal the request `call_id`.
     call_id: String,
-    /// `accepted`, `known_unsent` or `unknown`.
+    /// `accepted`, `written`, `known_unsent` or `unknown`.
     state: String,
-    /// `codex_turn`, `claude_input` or `opencode_input` when accepted, else null.
+    /// `codex_turn`, `claude_input` or `opencode_input` when accepted; optional
+    /// `claude_input` when written; else null.
     #[serde(deserialize_with = "nullable")]
     protocol: Option<String>,
-    /// Fresh native turn id or replayed user id when accepted, else null.
+    /// Native turn id or replayed user id when accepted; optional when written;
+    /// else null.
     #[serde(deserialize_with = "nullable")]
     native_id: Option<String>,
-    /// Finite refusal or uncertainty code; null when accepted.
+    /// Finite refusal or uncertainty code; null when accepted or written.
     #[serde(deserialize_with = "nullable")]
     reason: Option<String>,
 }
@@ -284,10 +373,12 @@ fn valid_id(value: &str) -> bool {
 /// [`Outcome::NativeAccepted`]; a correlated, finitely coded refusal is
 /// [`Outcome::KnownUnsent`], or [`Outcome::DeferredKnownUnsent`] only for
 /// `not_idle`, `awaiting_input` and `capacity` with the same zero-effect proof.
-/// Everything else, including bad bytes, extra,
+/// A Claude Code owner's `written` answer to active input (`wake_only` false) is
+/// [`Outcome::HookSubmitted`]: the frame left Bridge and the owner, with no
+/// native reply. Everything else, including bad bytes, extra,
 /// missing or duplicate keys, a mismatched call id or an unlisted code, is
 /// [`Outcome::OutcomeUnknown`] because the request was already written.
-fn classify(frame: &[u8], call_id: &str, harness: Harness) -> Outcome {
+fn classify(frame: &[u8], call_id: &str, harness: Harness, wake_only: bool) -> Outcome {
     let unknown = |why: &str| Outcome::OutcomeUnknown {
         reason: format!("native owner receipt unusable after the request was written: {why}"),
     };
@@ -308,6 +399,18 @@ fn classify(frame: &[u8], call_id: &str, harness: Harness) -> Outcome {
             Outcome::NativeAccepted {
                 evidence: format!(
                     "native owner {got} accepted {call_id} as native id {id} (native acceptance, not context or processing)"
+                ),
+            }
+        }
+        ("written", got, id, None)
+            if !wake_only
+                && harness == Harness::CLAUDE_CODE
+                && got.is_none_or(|got| got == protocol)
+                && id.is_none_or(valid_id) =>
+        {
+            Outcome::HookSubmitted {
+                evidence: format!(
+                    "native owner reported the {protocol} stdin frame written for {call_id} (no native reply yet; not acceptance, context or processing)"
                 ),
             }
         }
@@ -375,6 +478,41 @@ pub(crate) struct Handoff<'a> {
     pub deadline_ms: u64,
     /// Dispatch reservation time for latency measurement.
     pub dispatch_ms: Option<crate::timing::Dispatch>,
+    /// Whether the owner must refuse unless the recipient is idle.
+    pub wake_only: bool,
+    /// Event correlation, only for an owner that advertises active input.
+    pub source: Option<Source<'a>>,
+}
+
+impl<'a> Handoff<'a> {
+    /// The hand-off of one invoking attempt. `text` is its recipient text, and
+    /// `active_input` tells whether the owner advertises [`FEATURES`]; the
+    /// caller has checked [`admits`].
+    pub(crate) fn new(
+        attempt: &'a AttemptRecord,
+        thread_id: &'a str,
+        call_id: &'a str,
+        text: &'a str,
+        active_input: bool,
+    ) -> Self {
+        let source = match attempt.members.as_slice() {
+            [member] if active_input => Some(Source {
+                producer: &member.publisher,
+                event_id: &member.event_id,
+                scope: attempt.delivery_scope.as_deref(),
+            }),
+            _ => None,
+        };
+        Handoff {
+            thread_id,
+            call_id,
+            text,
+            deadline_ms: attempt.deadline_ms,
+            dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
+            wake_only: !attempt.active_input(),
+            source,
+        }
+    }
 }
 
 /// Hands one frozen manifest to the validated native owner and returns the
@@ -417,7 +555,9 @@ pub(crate) fn deliver_fenced(
         call_id,
         text,
         deadline_ms: handoff_deadline_ms,
-        dispatch_ms,
+        wake_only,
+        source,
+        ..
     } = *handoff;
     let unsent = |why: &str| Outcome::KnownUnsent {
         evidence: format!("native owner route did not send: {why}"),
@@ -450,7 +590,8 @@ pub(crate) fn deliver_fenced(
         text,
         native_pid: harness.0,
         native_start_time: harness.1,
-        wake_only: true,
+        wake_only,
+        source,
     }) {
         Ok(body) if body.len() <= MAX_FRAME_BYTES => body,
         _ => {
@@ -462,15 +603,7 @@ pub(crate) fn deliver_fenced(
     if let Err(evidence) = confirm_binding() {
         return Outcome::DeferredKnownUnsent { evidence };
     }
-    exchange(
-        &mut stream,
-        &body,
-        call_id,
-        kind,
-        deadline,
-        handoff_deadline_ms,
-        dispatch_ms,
-    )
+    exchange(&mut stream, &body, kind, deadline, handoff)
 }
 
 /// Whether the core attempt, whose absolute hand-off deadline is
@@ -482,7 +615,7 @@ fn budget_holds(handoff_deadline_ms: u64) -> bool {
 
 /// Writes one length-prefixed request `body` and reads one receipt frame, all
 /// under the one absolute `deadline`. Immediately before the first byte the
-/// attempt's remaining budget is proven again against `handoff_deadline_ms`
+/// attempt's remaining budget is proven again against `handoff.deadline_ms`
 /// ([`budget_holds`]); failing it is known-unsent with nothing written. The
 /// first request byte makes every later failure (short write, timeout, EOF,
 /// oversized or incomplete receipt) an unknown outcome. A complete frame is
@@ -490,18 +623,16 @@ fn budget_holds(handoff_deadline_ms: u64) -> bool {
 fn exchange(
     stream: &mut UnixStream,
     body: &[u8],
-    call_id: &str,
     kind: Harness,
     deadline: Instant,
-    handoff_deadline_ms: u64,
-    dispatch_ms: Option<crate::timing::Dispatch>,
+    handoff: &Handoff<'_>,
 ) -> Outcome {
     let possible = |why: &str| Outcome::OutcomeUnknown {
         reason: format!("native owner request may have been written: {why}; never resent"),
     };
     let mut frame = (body.len() as u32).to_le_bytes().to_vec();
     frame.extend_from_slice(body);
-    if !budget_holds(handoff_deadline_ms) {
+    if !budget_holds(handoff.deadline_ms) {
         return Outcome::KnownUnsent {
             evidence: "native owner route did not send: less than 35 seconds of hand-off budget remained at the write".into(),
         };
@@ -514,7 +645,7 @@ fn exchange(
     } else {
         "claude_owner"
     };
-    let written = crate::timing::write(route, dispatch_ms);
+    let written = crate::timing::write(route, handoff.dispatch_ms);
     let outcome = (|| {
         let mut head = [0; 4];
         if read_exact(stream, &mut head, deadline).is_err() {
@@ -528,7 +659,7 @@ fn exchange(
         if read_exact(stream, &mut receipt, deadline).is_err() {
             return possible("receipt incomplete");
         }
-        classify(&receipt, call_id, kind)
+        classify(&receipt, handoff.call_id, kind, handoff.wake_only)
     })();
     written.receipt(&outcome);
     outcome
@@ -675,6 +806,70 @@ mod tests {
         serde_json::to_vec(&value).unwrap()
     }
 
+    /// A wake-only hand-off for call `c` with the given attempt deadline.
+    fn handoff(deadline_ms: u64) -> Handoff<'static> {
+        Handoff {
+            thread_id: "t",
+            call_id: "c",
+            text: "text",
+            deadline_ms,
+            dispatch_ms: None,
+            wake_only: true,
+            source: None,
+        }
+    }
+
+    /// `written` is evidence only as a Claude Code owner's answer to active
+    /// input; on a wake request, for another harness or with foreign fields the
+    /// written request stays unknown.
+    #[test]
+    fn written_is_claude_active_input_evidence_only() {
+        let written = |protocol: Option<&str>, id: Option<&str>, reason: Option<&str>| {
+            frame(
+                json!({"call_id":"c","state":"written","protocol":protocol,"native_id":id,"reason":reason}),
+            )
+        };
+        for (protocol, id) in [
+            (None, None),
+            (Some("claude_input"), None),
+            (Some("claude_input"), Some("uuid")),
+        ] {
+            let outcome = classify(
+                &written(protocol, id, None),
+                "c",
+                Harness::CLAUDE_CODE,
+                false,
+            );
+            assert!(
+                matches!(&outcome, Outcome::HookSubmitted { evidence }
+                    if evidence.contains("stdin frame written") && !evidence.contains("accepted")),
+                "{outcome:?}"
+            );
+        }
+        let plain = written(Some("claude_input"), None, None);
+        for (bytes, harness, wake_only) in [
+            (plain.clone(), Harness::CLAUDE_CODE, true),
+            (plain, Harness::CODEX, false),
+            (written(None, None, None), Harness::OPENCODE, false),
+            (
+                written(Some("codex_turn"), None, None),
+                Harness::CLAUDE_CODE,
+                false,
+            ),
+            (written(None, Some(""), None), Harness::CLAUDE_CODE, false),
+            (
+                written(None, None, Some("not_idle")),
+                Harness::CLAUDE_CODE,
+                false,
+            ),
+        ] {
+            assert!(matches!(
+                classify(&bytes, "c", harness, wake_only),
+                Outcome::OutcomeUnknown { .. }
+            ));
+        }
+    }
+
     /// The four agreed receipt shapes map to acceptance, refusal and unknown
     /// exactly, and acceptance needs the harness's own protocol.
     #[test]
@@ -685,11 +880,11 @@ mod tests {
             )
         };
         assert!(matches!(
-            classify(&accepted("codex_turn"), "c", Harness::CODEX),
+            classify(&accepted("codex_turn"), "c", Harness::CODEX, true),
             Outcome::NativeAccepted { .. }
         ));
         assert!(matches!(
-            classify(&accepted("claude_input"), "c", Harness::CLAUDE_CODE),
+            classify(&accepted("claude_input"), "c", Harness::CLAUDE_CODE, true),
             Outcome::NativeAccepted { .. }
         ));
         for (bytes, harness) in [
@@ -698,7 +893,7 @@ mod tests {
             (accepted("other"), Harness::CODEX),
         ] {
             assert!(matches!(
-                classify(&bytes, "c", harness),
+                classify(&bytes, "c", harness, true),
                 Outcome::OutcomeUnknown { .. }
             ));
         }
@@ -706,7 +901,7 @@ mod tests {
             let bytes = frame(
                 json!({"call_id":"c","state":"known_unsent","protocol":null,"native_id":null,"reason":code}),
             );
-            let outcome = classify(&bytes, "c", Harness::CODEX);
+            let outcome = classify(&bytes, "c", Harness::CODEX, true);
             if matches!(code, "not_idle" | "awaiting_input" | "capacity") {
                 assert!(matches!(outcome, Outcome::DeferredKnownUnsent { .. }));
             } else {
@@ -718,7 +913,7 @@ mod tests {
                 json!({"call_id":"c","state":"unknown","protocol":null,"native_id":null,"reason":code}),
             );
             assert!(matches!(
-                classify(&bytes, "c", Harness::CODEX),
+                classify(&bytes, "c", Harness::CODEX, true),
                 Outcome::OutcomeUnknown { .. }
             ));
         }
@@ -750,7 +945,7 @@ mod tests {
         for value in bad {
             assert!(
                 matches!(
-                    classify(&frame(value.clone()), "c", Harness::CODEX),
+                    classify(&frame(value.clone()), "c", Harness::CODEX, true),
                     Outcome::OutcomeUnknown { .. }
                 ),
                 "{value}"
@@ -765,7 +960,7 @@ mod tests {
             &[0xff, 0xfe],
         ] {
             assert!(matches!(
-                classify(bytes, "c", Harness::CODEX),
+                classify(bytes, "c", Harness::CODEX, true),
                 Outcome::OutcomeUnknown { .. }
             ));
         }
@@ -803,11 +998,9 @@ mod tests {
             let outcome = exchange(
                 &mut client,
                 b"{}",
-                "c",
                 Harness::CODEX,
                 Instant::now() + Duration::from_secs(2),
-                u64::MAX,
-                None,
+                &handoff(u64::MAX),
             );
             server.join().unwrap();
             assert_eq!(
@@ -833,11 +1026,9 @@ mod tests {
         let outcome = exchange(
             &mut client,
             b"{}",
-            "c",
             Harness::CODEX,
             started + Duration::from_millis(100),
-            u64::MAX,
-            None,
+            &handoff(u64::MAX),
         );
         assert!(matches!(outcome, Outcome::OutcomeUnknown { .. }));
         assert!(started.elapsed() < Duration::from_millis(350));
@@ -855,7 +1046,7 @@ mod tests {
         assert!(budget_holds(now + 36_000));
         assert!(!budget_holds(now + 34_000));
         assert!(!budget_holds(0));
-        for (handoff, sent) in [(now + 34_000, false), (now + 60_000, true)] {
+        for (deadline_ms, sent) in [(now + 34_000, false), (now + 60_000, true)] {
             let (mut client, mut peer) = UnixStream::pair().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let server = std::thread::spawn(move || {
@@ -866,11 +1057,9 @@ mod tests {
             let outcome = exchange(
                 &mut client,
                 b"{}",
-                "c",
                 Harness::CODEX,
                 Instant::now() + Duration::from_millis(300),
-                handoff,
-                None,
+                &handoff(deadline_ms),
             );
             drop(client);
             let seen = server.join().unwrap();

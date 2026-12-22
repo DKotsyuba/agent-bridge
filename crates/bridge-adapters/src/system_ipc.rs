@@ -56,6 +56,9 @@ pub(crate) struct BindingFacts {
     /// Whether this specific native output supports multiple keep-all members.
     #[serde(default)]
     pub multi_event_frames: bool,
+    /// Whether the target's proven native owner accepts input during a turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_input: bool,
     /// UTF-8 bytes reserved for the destination's configured note, including its newline.
     #[serde(default)]
     pub recipient_note_bytes: usize,
@@ -154,6 +157,9 @@ pub(crate) enum Request {
         ticket: u64,
         binding: BindingFacts,
         attempt: Box<AttemptRecord>,
+        /// The attempt's delivery scope, which its record does not serialize.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_scope: Option<String>,
     },
 }
 
@@ -193,7 +199,12 @@ pub(crate) enum Response {
     /// A binding observation, still requiring coordinator validation.
     Binding { binding: BindingFacts },
     /// A selected or read attempt, absent if no work or no such attempt.
-    Attempt { attempt: Option<Box<AttemptRecord>> },
+    Attempt {
+        attempt: Option<Box<AttemptRecord>>,
+        /// Delivery scope of an invoking attempt, for its native owner only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_scope: Option<String>,
+    },
     /// Source froze these attempts together without handing them off.
     InjectFrames { records: Vec<AttemptRecord> },
     /// The source proved the requested binding was superseded before any reservation.
@@ -460,11 +471,9 @@ mod tests {
     use std::net::Shutdown;
     use std::thread;
 
-    /// A zero reservation keeps both drain requests on the earlier wire; a
-    /// nonzero one round-trips, and an earlier frame decodes as zero.
-    #[test]
-    fn drain_reservation_is_omitted_when_zero() {
-        let binding = BindingFacts {
+    /// One valid binding of a running session.
+    fn binding() -> BindingFacts {
+        BindingFacts {
             address: NativeAddress::new(
                 "host",
                 bridge_core::Harness::CLAUDE_CODE,
@@ -481,8 +490,50 @@ mod tests {
             },
             proof_ref: "proof".into(),
             multi_event_frames: true,
+            active_input: false,
             recipient_note_bytes: 0,
-        };
+        }
+    }
+
+    /// Active input travels only when its owner offers it and a delivery scope
+    /// only when the event has one; otherwise the wire has no new field. A peer
+    /// that does not know a field refuses the whole frame.
+    #[test]
+    fn active_input_and_delivery_scope_are_omitted_when_absent() {
+        let mut facts = binding();
+        let plain = serde_json::to_value(&facts).unwrap();
+        assert!(plain.get("active_input").is_none());
+        let decoded: BindingFacts = serde_json::from_value(plain.clone()).unwrap();
+        assert!(!decoded.active_input);
+        facts.active_input = true;
+        let value = serde_json::to_value(&facts).unwrap();
+        assert_eq!(value["active_input"], true);
+        let decoded: BindingFacts = serde_json::from_value(value).unwrap();
+        assert!(decoded.active_input);
+        let mut unknown = plain;
+        unknown["later_field"] = true.into();
+        assert!(serde_json::from_value::<BindingFacts>(unknown).is_err());
+
+        for scope in [None, Some("life-1".to_owned())] {
+            let reply = Response::Attempt {
+                attempt: None,
+                delivery_scope: scope.clone(),
+            };
+            let value = serde_json::to_value(reply).unwrap();
+            assert_eq!(value.get("delivery_scope").is_some(), scope.is_some());
+            let Response::Attempt { delivery_scope, .. } = serde_json::from_value(value).unwrap()
+            else {
+                panic!("attempt reply")
+            };
+            assert_eq!(delivery_scope, scope);
+        }
+    }
+
+    /// A zero reservation keeps both drain requests on the earlier wire; a
+    /// nonzero one round-trips, and an earlier frame decodes as zero.
+    #[test]
+    fn drain_reservation_is_omitted_when_zero() {
+        let binding = binding();
         let requests = |reserved_wire_bytes| {
             [
                 Request::HookDrain {

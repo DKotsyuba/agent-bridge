@@ -4,7 +4,55 @@ All notable changes to Agent Bridge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions describe the
 source, and the crates are not published to crates.io.
 
-## Unreleased
+## [0.12.0] - 2026-12-22
+
+### Added
+
+- The Linux system service delivers Pull items: an account's `[pull]` accepts
+  `deliver_generations` beside `shadow_generations`, with the semantics of the
+  standalone daemon and cookies in that account's own database. Until now a
+  deliver generation stopped the whole service. Accounts without `[pull]` and
+  hooks of earlier releases are unchanged, and no wire or schema changed.
+- The operator `counts` response of a system account reports its build and Pull
+  state, so `bridge doctor` checks them. `pull.budget` shows
+  `system_producer_ms`, the producer time left in the system service, and
+  `system_deadline_cut`, the producers that exceed it. The latter warns when the
+  running daemon reports the new optional `system` fact.
+- An urgent message can reach a running Codex, Claude Code, OpenCode or
+  profile-only session through its native owner, without waiting for a tool
+  boundary. The owner opts in with `BRIDGE_NATIVE_OWNER_FEATURES=active_v1` and
+  then receives `wake_only: false` for urgent messages and a `source` object
+  naming the event. A Claude Code owner may answer `written`, recorded in the
+  `hook_emitted` tier. In the Linux system service the worker of the recipient's
+  account contacts the owner. Without the variable requests and delivery are
+  unchanged.
+- Context delivery into OpenCode 2.3.0 and 2.6.6, for root and child sessions: with
+  `inject = true` in the harness policy and the plugin's new `inject` option, Push
+  and Pull context is added to completed tool results and prompts. The plugin
+  confirms what it applied; only then is a frame submitted or a Pull cookie stored.
+  Pull accepts `[harness.opencode]` with `UserPromptSubmit` and `PostToolUse`.
+  Session start, resume and compaction stay unsupported: OpenCode has no writable
+  point there.
+- The OpenCode plugin supports OpenCode 2.3.0 and 2.6.6, protected MCP included.
+
+### Changed
+
+- One hook reply to Claude Code or Codex carries at most 10,000 bytes of Pull
+  items, Push frames and framing together. Above that both hosts replace the
+  text with a preview and a file path. Items that do not fit are dropped whole
+  (`dropped_budget`), and a Push backlog continues in the next hooks. A single
+  event above the limit is delivered alone and logged as `hook_reply_oversized`.
+  `bridge doctor` warns in `pull.budget` when the enabled producers of one
+  harness event can exceed the limit together.
+- A recipient whose native hand-off takes a second or longer gets one attempt
+  per dispatch pass instead of up to four, so its backlog delays other
+  recipients less.
+
+### Fixed
+
+- The producer v1 `storage_busy` error, which commits nothing, now carries the
+  retry hint `same_identity` instead of `never`, so a producer that follows the
+  hint no longer drops a request that Bridge did not accept.
 
 ## [0.11.0] - 2026-12-22
 
@@ -63,7 +111,7 @@ source, and the crates are not published to crates.io.
   `bridge-protocol` supplies the DTOs, strict codec and std-only helpers,
   re-exported by `bridge-sdk`. See the
   [Pull v1 contract](crates/bridge-protocol/docs/pull-v1.md) and
-  [configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
+  [configuration](docs/configuration.md#opt-in-pull).
 - Linux system-service Pull shadow mode: an account worker loads its optional
   `[pull]` configuration after dropping to the account UID with the same trust
   checks; it accepts only `shadow_generations` and refuses any
@@ -171,7 +219,7 @@ source, and the crates are not published to crates.io.
   cookies, while any partial or ambiguous write stays unknown; in-memory cookie
   limits are LRU 1024 addresses, 64 oldest-evicted cookies per address, and
   4096 remembered tool calls. See
-  [Pull configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
+  [Pull configuration](docs/configuration.md#opt-in-pull).
 
 ## [0.10.3] - 2026-12-06
 

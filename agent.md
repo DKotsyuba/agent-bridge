@@ -14,11 +14,11 @@ an exact native address, Bridge keeps them in SQLite custody and delivers them
 through native hooks, queues, live App Server, or direct-parent owners, and
 every uncertain outcome is retained for an audited operator decision.
 
-Current `main` source carries Cargo version `0.11.0`, producer API v1 (wire
+Current `main` source carries Cargo version `0.12.0`, producer API v1 (wire
 revision 4, core/native revision 3), and storage schema 11
-(`crates/bridge-core/src/schema.rs`). Published `v0.11.0` release archives
+(`crates/bridge-core/src/schema.rs`). Published `v0.12.0` release archives
 differ from `main`; do not imply unreleased changes on `main` are present in
-published `v0.11.0`. macOS Apple silicon is the supported release platform;
+published `v0.12.0`. macOS Apple silicon is the supported release platform;
 Linux x86_64/ARM64 are source and local-bundle candidates with separate native
 qualification requirements.
 
@@ -36,7 +36,7 @@ subsequent custody and native effects. See
 | v1 wire contract | `crates/bridge-protocol` | `serde`, `serde_json`, `sha2` only; fixtures in `tests/wire-v1.json` |
 | Producer SDK | `crates/bridge-sdk` | Synchronous Unix-socket client (`bridge-protocol`, `serde`, `serde_json`, `socket2`, `tokio`); no core or native dependency |
 | Native adapters | `crates/bridge-adapters/src` | `registry`, `server`, `codex`, `codex_live`, `claude`, `desktop`, `owner`, `owner_only`, `system`, `bridge-hook`, `bridge-fixture` |
-| OpenCode lifecycle plugin | `crates/bridge-adapters/plugins/opencode` | Pinned lifecycle plugin and protected MCP transport (ABI 2); `message`-only via native owner; no context injection |
+| OpenCode lifecycle plugin | `crates/bridge-adapters/plugins/opencode` | Pinned lifecycle plugin and protected MCP transport (ABI 2); messages via native owner, context into tool results and prompts via `bridge-hook` |
 | Root MCP, operator CLI, install | `crates/bridge-interfaces/src` | `mcp`, `root`, `operator`, `observe`, `notify`, `telegram`, `install`, `lifecycle`, `doctor` |
 | Packaging, repo checks, scripts | `xtask`, `install.sh`, `scripts/release-sdk.py` | `cargo xtask package`, `qualify`, `check-public`, `check-daemons`; standalone SDK archive builder |
 | Boundary contracts | `crates/*/docs` | [wire v1](crates/bridge-protocol/docs/wire-v1.md), [core v1](crates/bridge-core/docs/producer-core-v1.md), [native ingress v1](crates/bridge-adapters/docs/producer-native-v1.md), [attempt binding v1](crates/bridge-adapters/docs/attempt-binding-v1.md) |

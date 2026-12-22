@@ -10,10 +10,21 @@ use std::{borrow::Cow, fmt::Write};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{CoreError, Envelope};
+use crate::{CoreError, Envelope, Harness};
 
 /// Maximum rendered size of one framed manifest, in bytes of UTF-8.
 pub const MAX_FRAMED_BYTES: usize = 96 * 1024;
+
+/// Most bytes of context one hook reply hands `harness` whole, or `None` when
+/// Bridge knows no such limit.
+///
+/// Claude Code (2.1.332 to 2.1.354) keeps one hook's `additionalContext` up to
+/// 10,000 UTF-16 units and Codex (0.179.0, default setting) up to 10,000 UTF-8
+/// bytes. Above that the model gets a preview and the path of a spill file.
+/// Text never takes fewer UTF-8 bytes than UTF-16 units, so bytes suit both.
+pub fn hook_context_bytes(harness: Harness) -> Option<usize> {
+    (harness == Harness::CLAUDE_CODE || harness == Harness::CODEX).then_some(10_000)
+}
 
 /// Largest configured note line, including its trailing newline.
 pub const MAX_RECIPIENT_NOTE_BYTES: usize = 513;

@@ -2489,12 +2489,6 @@ impl Registry {
                 profile.executables.len()
             ));
         }
-        if policies
-            .iter()
-            .any(|policy| policy.harness == Harness::OPENCODE && policy.inject)
-        {
-            return Err("OpenCode hook context injection is not qualified".into());
-        }
         Ok((policies, notes))
     }
 
@@ -4226,7 +4220,7 @@ impl Registry {
                     proof_ref(kind.as_str()),
                 )
                 .map_err(|error| CorrelationError::NotEvidence(error.to_string()))?
-                .with_multi_event_frames(matches!(harness, Harness::CODEX | Harness::CLAUDE_CODE)),
+                .with_multi_event_frames(harness.is_built_in()),
             )
         } else {
             None
@@ -4964,10 +4958,12 @@ fn is_positive_idle_event(
 /// awaits its subagent); `AskUserQuestion`, permission requests and
 /// permission notifications await input; the owner's own `Stop`, idle-prompt
 /// notification and non-`compact` `SessionStart` are idle; the owner's
-/// `SessionEnd`, and an OpenCode child's own `SessionEnd`, is unknown. Every other event (`SubagentStop`, a Claude
-/// child's `Stop`, `SessionStart`, `SessionEnd` or idle notification, other
-/// notification types, a `compact` restart) keeps `current`, which for a new or renewed
-/// binding is unknown: only the owner's own events may establish idle.
+/// `SessionEnd`, an OpenCode child's own `SessionEnd` and an OpenCode
+/// `SessionStart` other than `compact` are unknown. Every other event
+/// (`SubagentStop`, a Claude child's `Stop`, `SessionStart`, `SessionEnd` or idle
+/// notification, other notification types, a `compact` restart) keeps `current`,
+/// which for a new or renewed binding is unknown: only the owner's own events may
+/// establish idle.
 fn next_lifecycle(
     current: Lifecycle,
     kind: HookKind,
@@ -4980,7 +4976,11 @@ fn next_lifecycle(
     match kind {
         HookKind::OpenCodeActivity => Lifecycle::Active,
         HookKind::OpenCodeUnknown => Lifecycle::Unknown,
-        HookKind::SessionStart if harness == Harness::OPENCODE => Lifecycle::Unknown,
+        HookKind::SessionStart
+            if harness == Harness::OPENCODE && payload.source.as_deref() != Some("compact") =>
+        {
+            Lifecycle::Unknown
+        }
         HookKind::SessionStart if starts_own_session(kind, role, policy, payload) => {
             Lifecycle::Inactive
         }

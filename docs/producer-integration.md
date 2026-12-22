@@ -102,7 +102,7 @@ supplied by a model cannot substitute for that join. Direct MCP calls are suppor
 the host paths the adapter reports as supported; a nested inner call, an outer wrapper
 and host observations are not.
 
-Managed OpenCode 2.0.28 uses the first-party component ABI 2 (`native-context`). Its
+Managed OpenCode (2.0.28, 2.2.5, 2.3.0 and 2.6.6) uses the first-party component ABI 2 (`native-context`). Its
 original permission-checked MCP executor supplies actual ToolContext through a
 private parent-authenticated control channel. The bootstrap execs the original
 backend in place, preserving its direct native parent; a separate worker moves
@@ -147,7 +147,9 @@ Include urgency in the intention you persist and replay. Omitted and false
 have the same canonical bytes as older requests.
 
 Urgent work takes a qualified PostToolUse hook while the recipient is
-active. An idle recipient uses the normal native queue, as does a binding
+active. A recipient whose native owner accepts
+[active input](linux-native-owner.md#active-input) can get it from that owner
+during the turn instead, whichever comes first. An idle recipient uses the normal native queue, as does a binding
 that lacks injection. The event's v1 `delivery.note` begins with `urgent`
 or `urgent_fallback` (optionally followed by `: ` and an attempt note).
 Use the existing delivery disposition and evidence tiers to determine
@@ -222,6 +224,8 @@ in-flight operation cannot still commit.
   *unknown*. A later retry-only refusal cannot erase that uncertainty, and the SDK keeps
   the original reconciliation key. One absolute deadline covers connect, write, read and
   at most one identical reconnect; partial traffic never renews it.
+- A `storage_busy` error committed nothing and carries `same_identity`. Keep the
+  intention and repeat the exact request after a delay. The SDK does not retry it.
 - Exact committed registration recovery is historical, spends no proof twice, and
   restores the route association after a restart, never a fresh invocation. A new request
   for an existing operation requires fresh same-origin evidence; closed and expired routes
@@ -259,8 +263,8 @@ a production outbox. Build it with
 Pin **both** `bridge-protocol` and `bridge-sdk` versions with exact commits or
 release archive checksums and build the consumer offline against those artifacts
 and locked third-party dependencies (current `main` differs from published
-`v0.11.0` release archives; do not assume unreleased `main` additions exist in
-`v0.11.0`). The
+`v0.12.0` release archives; do not assume unreleased `main` additions exist in
+`v0.12.0`). The
 source manifests inherit workspace metadata, so a standalone package must materialize its
 own manifests and a versioned protocol dependency. API v1, the legacy envelope schema and
 the database schema are distinct versions; unsupported versions refuse before mutation.

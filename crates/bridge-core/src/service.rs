@@ -325,6 +325,9 @@ pub struct DaemonInfo {
     /// string so that a later state does not break an older client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull: Option<String>,
+    /// `true` for an account worker of the Linux system service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<bool>,
 }
 
 /// A bearer token that never appears in `Debug` output.
@@ -2156,6 +2159,11 @@ fn maintenance_pass(state: &ServiceState) {
 /// (each bounded, in carrier order) rather than only the last one. Nothing is
 /// attempted for that recipient and nothing is guessed about what a refusal
 /// means.
+///
+/// One thread serves every recipient, so a hand-off waiting for a native reply
+/// delays the others. A recipient whose attempts already took one
+/// [`MAINTENANCE_INTERVAL`] gets no further attempt in this pass; its remaining
+/// work waits for the next one.
 fn dispatch_pass(state: &ServiceState) {
     let mut carriers = state
         .carriers
@@ -2219,7 +2227,11 @@ fn dispatch_pass(state: &ServiceState) {
         };
         let can_drain_backlog = attestation.multi_event_frames();
         let mut selected = Some(attestation);
+        let started = Instant::now();
         for index in 0..ATTEMPTS_PER_RECIPIENT {
+            if index > 0 && started.elapsed() >= MAINTENANCE_INTERVAL {
+                break;
+            }
             match crate::dispatch::dispatch_message_selected(
                 &state.storage,
                 carrier.as_mut(),

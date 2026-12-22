@@ -63,7 +63,7 @@
 //! - `bridge-fixture publish <core> <token-file> <recipient> <mode> <event>
 //!   <payload>` and `bridge-fixture status <core> <token-file> <event>`:
 //!   one publisher request to the core socket (synthetic probe grant),
-//!   printing the response. `bridge-fixture pause <core> <admin-token-file>
+//!   printing the response; mode `urgent` is an urgent message. `bridge-fixture pause <core> <admin-token-file>
 //!   <recipient> on|off` sets or clears the no-wake policy (synthetic
 //!   operator grant). Every `*-token-file` is an owned 0600 file; tokens
 //!   never appear in argv.
@@ -549,7 +549,7 @@ fn receipt_only(directory: &str) {
 
 /// Renders the scripted receipt bytes for `mode` answering `request`, or
 /// `None` when the owner must stay silent. Modes: `codex_accept`,
-/// `claude_accept`, `opencode_accept`, `zlab_accept` (a profile-only harness),
+/// `claude_accept`, `claude_written`, `opencode_accept`, `zlab_accept` (a profile-only harness),
 /// `known_unsent:<reason>`, `unknown:<reason>`, `wrong_call`,
 /// `extra_key`, `dup_key`, `garbage`, `silent` and `stall`.
 fn owner_receipt(mode: &str, request: &Value) -> Option<Vec<u8>> {
@@ -559,6 +559,9 @@ fn owner_receipt(mode: &str, request: &Value) -> Option<Vec<u8>> {
     let value = match mode.split_once(':').unwrap_or((mode, "")) {
         ("codex_accept", _) => accept("codex_turn"),
         ("claude_accept", _) => accept("claude_input"),
+        ("claude_written", _) => {
+            json!({"call_id":call,"state":"written","protocol":"claude_input","native_id":null,"reason":null})
+        }
         ("opencode_accept", _) => accept("opencode_input"),
         ("zlab_accept", _) => accept("zlab_input"),
         ("known_unsent", reason) => refuse("known_unsent", reason),
@@ -588,7 +591,7 @@ fn owner_receipt(mode: &str, request: &Value) -> Option<Vec<u8>> {
 }
 
 /// Serves the scripted owner socket: one request per connection, recorded
-/// strictly (the six agreed keys only) and answered per the current mode.
+/// as received and answered per the current mode.
 /// A connection that closes before any byte is a liveness probe.
 fn owner_serve(listener: UnixListener, state: Arc<Mutex<OwnerState>>) {
     for stream in listener.incoming() {
@@ -1410,7 +1413,8 @@ fn core_call<T: serde::Serialize>(core: &str, request: &T) -> Value {
     serde_json::from_str(&response).unwrap_or(json!({"error": "no core response"}))
 }
 
-/// Publishes one keep_all event with a synthetic publisher grant token.
+/// Publishes one keep_all event with a synthetic publisher grant token; the
+/// mode `urgent` stands for an urgent message.
 fn publish(
     core: &str,
     token: &str,
@@ -1419,29 +1423,35 @@ fn publish(
     event_id: &str,
     payload: &str,
 ) -> Value {
+    let urgent = mode == "urgent";
     let (Ok(recipient), Ok(mode)) = (
         bridge_core::NativeAddress::parse(recipient),
-        bridge_core::Mode::parse(mode),
+        bridge_core::Mode::parse(if urgent { "message" } else { mode }),
     ) else {
         return json!({"error": "invalid recipient or mode"});
     };
-    core_call(
-        core,
-        &bridge_core::Request::Publish {
-            token: bridge_core::service::Token::new(token),
-            event: Box::new(bridge_core::PublishBody {
-                urgent: false,
-                event_id: event_id.into(),
-                recipient,
-                kind: "bridge.probe".into(),
-                mode,
-                policy: bridge_core::Policy::KeepAll,
-                payload: payload.into(),
-                metadata: bridge_core::Metadata::new(),
-                expires_at: None,
-            }),
-        },
-    )
+    let token = bridge_core::service::Token::new(token);
+    let event = Box::new(bridge_core::PublishBody {
+        urgent,
+        event_id: event_id.into(),
+        recipient,
+        kind: "bridge.probe".into(),
+        mode,
+        policy: bridge_core::Policy::KeepAll,
+        payload: payload.into(),
+        metadata: bridge_core::Metadata::new(),
+        expires_at: None,
+    });
+    let request = if urgent {
+        bridge_core::Request::PublishUrgent {
+            token,
+            event,
+            sender: None,
+        }
+    } else {
+        bridge_core::Request::Publish { token, event }
+    };
+    core_call(core, &request)
 }
 
 /// Sets (`on`) or clears the durable no-wake policy of a recipient with a

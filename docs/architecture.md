@@ -57,8 +57,9 @@ producer ──► bridge-core service (SQLite custody, dispatch, recovery)
   client.
 - `bridge-adapters` and `bridge-interfaces`: native carriers and hooks, and the
   restricted root MCP, operator CLI and packaging.
-  OpenCode uses its lifecycle plugin and a message-only direct-parent owner route;
-  it never drains injected context. Codex and Claude retain their hook paths.
+  OpenCode uses its lifecycle plugin: messages take the direct-parent owner route,
+  and context goes through the plugin, which writes the hook's reply into a tool
+  result or prompt and confirms it. Codex and Claude retain their hook paths.
   Its managed MCP transport preserves the original permission-checked executor and
   persistent backend, adding actual ToolContext metadata over a private channel
   authenticated to the exact native parent process. The backend is execed in
@@ -196,6 +197,22 @@ Rules enforced by core:
   under the existing delay, expiry, coalescing and retirement fences. Immutable
   attempt history is retained; no lost, malformed or uncorrelated receipt can
   obtain this deferral.
+- `Attestation::with_active_input` marks a running recipient whose proven owner
+  accepts input during a turn. The message path then selects only urgent
+  messages for it; other work holds until the recipient is idle (or, for Codex,
+  until the owner recheck). The owner route and `PostToolUse` use the same
+  reservation, so one of them takes the message. The reservation is released
+  before invocation if the recipient, its epoch, its binding or its opt-in
+  changed, or a member expired; a retired delivery scope is refused.
+- An active-input attempt that is provably unsent, for any reason, is refunded: it
+  uses no retry, send or managed epoch budget, so it never ends the event. It
+  delays only the owner route for a running recipient: 1 second, doubling to at
+  most 60 seconds, counted from the event's unsent and released active-input
+  attempts under the current endpoint epoch. `PostToolUse` and idle delivery may
+  take the message at once. An unknown outcome is never refunded or sent again,
+  and expiry still ends the event. An owner refusal updates the reason of an existing owner
+  hold but not its timer, so the owner recheck of other work stays on schedule,
+  and that recheck leaves urgent messages to active input.
 - Held and written-without-receipt hand-offs are non-terminal with recheck deadlines
   and overdue incidents.
 - Only an audited operator decision (`authorize_manual_retry` on the *same* event with
@@ -337,6 +354,9 @@ signal exits immediately). The maintenance loop survives panics, a carrier whose
 attestation panics holds only its own recipient, and each dispatch pass takes a
 rotating window of recipients so idle or blocked recipients with unchanging work cannot
 pin the window (no exact coverage bound is promised while the workload keeps changing).
+One thread hands work to all recipients, so an owner that is slow to reply delays the
+others by up to its 35-second exchange budget. A recipient whose attempts have already
+taken a second gets no further attempt in the same pass.
 
 Logging is JSON lines on stderr without tokens, payloads or config text.
 

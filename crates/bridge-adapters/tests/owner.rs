@@ -20,15 +20,58 @@ use bridge_adapters::claude::{ClaudeLaterCarrier, ClaudeTiming};
 use bridge_adapters::codex::CodexQueueCarrier;
 use bridge_adapters::server::Custody;
 use bridge_core::dispatch::{
-    AttemptState, DispatchCarrier, DispatchReport, DispatchTiming, EffectiveMode, Outcome,
-    Selection, dispatch_message,
+    ACTIVE_INPUT_ROUTE, AttemptRecord, AttemptState, DispatchCarrier, DispatchReport,
+    DispatchTiming, EffectiveMode, Outcome, Selection, dispatch_message,
 };
-use bridge_core::{Harness, Mode, NativeAddress};
+use bridge_core::{
+    Envelope, EventId, Harness, Kind, Metadata, Mode, NativeAddress, Payload, Policy, PublisherId,
+};
 use common::*;
 use serde_json::{Value, json};
 
 /// The session identifier every rig addresses.
 const SESSION: &str = "owned-1";
+
+/// The real carrier of `harness` over the stores of `lab`; `opt_in` tells whether
+/// it honors active input.
+fn carrier(lab: &Lab, harness: Harness, opt_in: bool) -> Box<dyn DispatchCarrier> {
+    match harness {
+        Harness::CODEX => {
+            let carrier = CodexQueueCarrier::new(
+                Arc::clone(&lab.registry),
+                "/usr/bin/sandbox-exec".into(),
+                Duration::from_secs(10),
+            );
+            Box::new(if opt_in {
+                carrier.with_active_input()
+            } else {
+                carrier
+            })
+        }
+        Harness::CLAUDE_CODE => {
+            let carrier = ClaudeLaterCarrier::new(
+                Arc::clone(&lab.registry),
+                Arc::clone(&lab.storage) as Arc<dyn Custody>,
+                ClaudeTiming::default(),
+            )
+            .unwrap();
+            Box::new(if opt_in {
+                carrier.with_active_input()
+            } else {
+                carrier
+            })
+        }
+        _ => {
+            let carrier =
+                bridge_adapters::owner_only::OwnerOnlyCarrier::new(Arc::clone(&lab.registry));
+            Box::new(if opt_in {
+                carrier.with_active_input()
+            } else {
+                carrier
+            })
+        }
+    }
+}
 
 /// One scripted owner, its direct-child harness, the carrier under test and
 /// the legacy queue/inbox observers that must stay untouched.
@@ -60,6 +103,23 @@ impl Rig {
     /// of the fixture) while its harness child still runs the shared fixture, so
     /// only the owner executable can be made unsafe or changed.
     fn with_owner_exe(tag: &str, harness: Harness, owner_exe: Option<&Path>) -> Rig {
+        Rig::build(tag, harness, owner_exe, None, true)
+    }
+
+    /// Like [`Rig::new`] with the owner advertising `features`; `opt_in` tells
+    /// whether the carrier honors active input, as the standalone daemon does.
+    fn with_features(tag: &str, harness: Harness, features: Option<&str>, opt_in: bool) -> Rig {
+        Rig::build(tag, harness, None, features, opt_in)
+    }
+
+    /// Builds the rig described by the constructors above.
+    fn build(
+        tag: &str,
+        harness: Harness,
+        owner_exe: Option<&Path>,
+        features: Option<&str>,
+        opt_in: bool,
+    ) -> Rig {
         let lab = Lab::new(tag);
         let store = match harness {
             Harness::CODEX => lab.codex_store.clone(),
@@ -68,9 +128,12 @@ impl Rig {
             _ => lab.generic_store.clone(),
         };
         let directory = lab.dir.0.join("ow");
-        let mut native = match owner_exe {
-            Some(exe) => Harnessed::start_owned_from(exe, harness, &store, &directory),
-            None => Harnessed::start_owned(harness, &store, &directory),
+        let mut native = match (owner_exe, features) {
+            (Some(exe), _) => Harnessed::start_owned_from(exe, harness, &store, &directory),
+            (None, Some(features)) => {
+                Harnessed::start_owned_with_features(harness, &store, &directory, features)
+            }
+            (None, None) => Harnessed::start_owned(harness, &store, &directory),
         };
         let address = match harness {
             Harness::CODEX => lab.codex_address(SESSION),
@@ -78,31 +141,17 @@ impl Rig {
             Harness::OPENCODE => lab.opencode_address(SESSION),
             _ => lab.generic_address(SESSION),
         };
-        let carrier: Box<dyn DispatchCarrier> = match harness {
+        match harness {
             Harness::CODEX => {
                 std::fs::write(lab.codex_store.join("behavior"), "accept").unwrap();
                 std::fs::write(lab.codex_store.join("probe_port"), "9").unwrap();
-                Box::new(CodexQueueCarrier::new(
-                    Arc::clone(&lab.registry),
-                    "/usr/bin/sandbox-exec".into(),
-                    Duration::from_secs(10),
-                ))
             }
             Harness::CLAUDE_CODE => {
                 native.cmd(json!({"cmd": "inbox", "session_id": SESSION, "behavior": "delivered"}));
-                Box::new(
-                    ClaudeLaterCarrier::new(
-                        Arc::clone(&lab.registry),
-                        Arc::clone(&lab.storage) as Arc<dyn Custody>,
-                        ClaudeTiming::default(),
-                    )
-                    .unwrap(),
-                )
             }
-            _ => Box::new(bridge_adapters::owner_only::OwnerOnlyCarrier::new(
-                Arc::clone(&lab.registry),
-            )),
-        };
+            _ => {}
+        }
+        let carrier = carrier(&lab, harness, opt_in);
         let mut rig = Rig {
             socket: directory.join("o.sock"),
             lab,
@@ -157,6 +206,18 @@ impl Rig {
     /// Publishes `payload` and drives one message-path dispatch.
     fn send(&mut self, event: &str, mode: Mode, payload: &str) -> DispatchReport {
         self.lab.publish(event, &self.address, mode, payload);
+        self.dispatch()
+    }
+
+    /// Publishes one urgent message and drives one message-path dispatch.
+    fn send_urgent(&mut self, event: &str) -> DispatchReport {
+        self.lab
+            .publish_class(event, &self.address, Mode::Message, "steer marker", true);
+        self.dispatch()
+    }
+
+    /// Drives one message-path dispatch.
+    fn dispatch(&mut self) -> DispatchReport {
         dispatch_message(
             &self.lab.storage,
             self.carrier.as_mut(),
@@ -187,6 +248,27 @@ impl Rig {
 /// This is synthetic IPC/process evidence, not a real model wake receipt.
 #[test]
 fn daemon_without_codex_helper_preserves_verified_owner_delivery() {
+    check_daemon_owner_delivery(Harness::CODEX, None);
+}
+
+/// The standalone daemon honors an owner of each built-in harness that
+/// advertises active input: its request names the event.
+#[test]
+fn daemon_honors_the_active_input_feature() {
+    for harness in [Harness::CODEX, Harness::CLAUDE_CODE, Harness::OPENCODE] {
+        check_daemon_owner_delivery(harness, Some("active_v1"));
+    }
+}
+
+/// Publishes one message through a real daemon to an idle owned recipient of
+/// `harness` whose owner advertises `features`, and checks the one request it
+/// receives.
+fn check_daemon_owner_delivery(harness: Harness, features: Option<&str>) {
+    let (name, receipt) = match harness {
+        Harness::CODEX => ("Codex", "codex_accept"),
+        Harness::CLAUDE_CODE => ("ClaudeCode", "claude_accept"),
+        _ => ("OpenCode", "opencode_accept"),
+    };
     let dir = TempDir::new("ownh");
     let store = dir.0.join("xs");
     std::fs::DirBuilder::new()
@@ -203,7 +285,7 @@ fn daemon_without_codex_helper_preserves_verified_owner_delivery() {
     std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let absent = dir.0.join("absent-confinement");
     assert!(!absent.exists());
-    let address = NativeAddress::new(HOST, Harness::CODEX, "codex-lab", SESSION).unwrap();
+    let address = NativeAddress::new(HOST, harness, "daemon-lab", SESSION).unwrap();
     let config = format!(
         r#"database = "{db}"
 socket = "{core}"
@@ -221,8 +303,8 @@ channel = "{channel}"
 host_id = "{HOST}"
 sandbox = "{absent}"
 [[adapters.harnesses]]
-harness = "Codex"
-namespace = "codex-lab"
+harness = "{name}"
+namespace = "daemon-lab"
 inject = false
 message = true
 executable_markers = ["bridge-fixture"]
@@ -238,11 +320,15 @@ executable_markers = ["bridge-fixture"]
     // Reaped on every exit path, including a failed assertion.
     let _daemon = spawn_native_daemon(&config_path, std::process::Stdio::null());
     assert!(eventually(5_000, || channel.exists() && core.exists()));
-    let mut native = Harnessed::start_owned(Harness::CODEX, &store, &dir.0.join("ow"));
-    native.cmd(json!({"cmd":"owner_script","mode":"codex_accept"}));
+    let owner = dir.0.join("ow");
+    let mut native = match features {
+        Some(features) => Harnessed::start_owned_with_features(harness, &store, &owner, features),
+        None => Harnessed::start_owned(harness, &store, &owner),
+    };
+    native.cmd(json!({"cmd":"owner_script","mode":receipt}));
     for event in ["SessionStart", "Stop"] {
         assert_eq!(
-            native.hook(&channel, Harness::CODEX, hook(event, SESSION))["status"],
+            native.hook(&channel, harness, hook(event, SESSION))["status"],
             0
         );
     }
@@ -260,6 +346,13 @@ executable_markers = ["bridge-fixture"]
         ["frames"]
         .as_array()
         .is_some_and(|frames| frames.len() == 1)));
+    let request = native.cmd(json!({"cmd":"owner_log"}))["frames"][0].clone();
+    assert_eq!(request["wake_only"], true);
+    let source = request.get("source").cloned();
+    assert_eq!(
+        source,
+        features.map(|_| json!({"producer":"probe-pub","event_id":"without-helper","scope":null}))
+    );
     assert!(
         !store.join("queue.jsonl").exists(),
         "owner delivery never invokes a helper"
@@ -1366,4 +1459,340 @@ fn dispatch_at(rig: &mut Rig, at: u64) -> DispatchReport {
         &DispatchTiming::default(),
     )
     .unwrap()
+}
+
+/// Every supported harness.
+const OWNED: [Harness; 4] = [
+    Harness::CODEX,
+    Harness::CLAUDE_CODE,
+    Harness::OPENCODE,
+    GENERIC,
+];
+
+/// The sorted keys of one recorded request frame.
+fn keys(frame: &Value) -> Vec<&str> {
+    let mut keys: Vec<_> = frame
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// An owner that advertises active input takes an urgent message during a
+/// running turn, once, with its event named. Other work waits for idle and is
+/// then sent as a wake-only request that also names its event. A Claude owner's
+/// `written` receipt is stored as hook-tier evidence with a truthful text.
+#[test]
+fn active_input_hands_over_only_urgent_work_during_a_turn() {
+    for harness in OWNED {
+        let mut rig = Rig::with_features("oact", harness, Some("active_v1"), true);
+        rig.hook("UserPromptSubmit");
+        let (receipt, state) = match harness {
+            Harness::CLAUDE_CODE => ("claude_written", AttemptState::HookSubmitted),
+            _ => (rig.accept(), AttemptState::NativeAccepted),
+        };
+        rig.script(receipt);
+        let held = rig.send("normal", Mode::Message, "normal marker");
+        assert!(matches!(held, DispatchReport::Held(_)), "{held:?}");
+        assert_eq!(rig.frames(), 0);
+
+        let report = rig.send_urgent("steer");
+        assert_eq!(report, DispatchReport::Sent { state, events: 1 });
+        let steer = rig.lab.attempt("steer").unwrap();
+        if harness == Harness::CLAUDE_CODE {
+            let note = steer.note.as_deref().unwrap();
+            assert!(note.starts_with("hook_emitted: "), "{note}");
+            assert!(note.contains("stdin frame written"), "{note}");
+        }
+        let again = rig.dispatch();
+        assert!(matches!(again, DispatchReport::Held(_)), "{again:?}");
+        assert!(rig.state("normal").is_none());
+
+        rig.hook("Stop");
+        rig.script(rig.accept());
+        let idle = rig.dispatch();
+        assert_eq!(
+            idle,
+            DispatchReport::Sent {
+                state: AttemptState::NativeAccepted,
+                events: 1
+            }
+        );
+        let log = rig.log();
+        let frames = log["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 2, "{harness:?}");
+        for (frame, wake_only, event) in
+            [(&frames[0], false, "steer"), (&frames[1], true, "normal")]
+        {
+            assert_eq!(
+                keys(frame),
+                [
+                    "call_id",
+                    "native_pid",
+                    "native_start_time",
+                    "source",
+                    "text",
+                    "thread_id",
+                    "wake_only"
+                ]
+            );
+            assert_eq!(frame["wake_only"], wake_only);
+            assert_eq!(
+                frame["source"],
+                json!({"producer": PUBLISHER, "event_id": event, "scope": null})
+            );
+            assert_eq!(
+                frame["text"],
+                rig.lab.attempt(event).unwrap().manifest.as_str()
+            );
+        }
+        assert_eq!(rig.legacy(), 0);
+        rig.native.stop();
+    }
+}
+
+/// Without the exact feature, or with a carrier that did not opt in, a running
+/// recipient gets nothing and an idle one gets the plain six-key request.
+#[test]
+fn without_negotiated_active_input_nothing_changes() {
+    for (features, opt_in) in [
+        (None, true),
+        (Some("active_v2"), true),
+        (Some("active_v1"), false),
+    ] {
+        for harness in OWNED {
+            let mut rig = Rig::with_features("onof", harness, features, opt_in);
+            rig.script(rig.accept());
+            rig.hook("UserPromptSubmit");
+            let busy = rig.send_urgent("steer");
+            assert!(!matches!(busy, DispatchReport::Sent { .. }), "{busy:?}");
+            assert_eq!(rig.frames(), 0);
+            assert!(rig.state("steer").is_none());
+            rig.hook("Stop");
+            assert!(matches!(rig.dispatch(), DispatchReport::Sent { .. }));
+            let log = rig.log();
+            let frame = &log["frames"][0];
+            assert_eq!(
+                keys(frame),
+                [
+                    "call_id",
+                    "native_pid",
+                    "native_start_time",
+                    "text",
+                    "thread_id",
+                    "wake_only"
+                ]
+            );
+            assert_eq!(frame["wake_only"], true);
+            rig.native.stop();
+        }
+    }
+}
+
+/// A lost receipt after the active request was written is unknown and never
+/// written again, by the owner route or by PostToolUse, active or idle.
+#[test]
+fn lost_active_receipt_is_unknown_and_never_written_again() {
+    for harness in OWNED {
+        let mut rig = Rig::with_features("olos", harness, Some("active_v1"), true);
+        rig.hook("UserPromptSubmit");
+        rig.script("silent");
+        assert_eq!(
+            rig.send_urgent("steer"),
+            DispatchReport::Sent {
+                state: AttemptState::OutcomeUnknown,
+                events: 1
+            }
+        );
+        rig.script(rig.accept());
+        rig.hook("PostToolUse");
+        assert_eq!(rig.dispatch(), DispatchReport::Idle);
+        rig.hook("Stop");
+        assert_eq!(rig.dispatch(), DispatchReport::Idle);
+        assert_eq!(rig.frames(), 1);
+        assert_eq!(rig.legacy(), 0);
+        assert_eq!(rig.state("steer"), Some(AttemptState::OutcomeUnknown));
+        rig.native.stop();
+    }
+}
+
+/// Reserves the next message-path attempt of `rig` as the dispatcher would.
+fn reserve(rig: &mut Rig) -> AttemptRecord {
+    let attestation = rig.carrier.attest(&rig.address).unwrap();
+    let selection = rig
+        .lab
+        .storage
+        .lock()
+        .unwrap()
+        .reserve_next(
+            &attestation,
+            EffectiveMode::Message,
+            now(),
+            &DispatchTiming::default(),
+        )
+        .unwrap();
+    match selection {
+        Selection::Attempt(record) => *record,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Every carrier repeats the lifecycle, opt-in and binding checks at send time:
+/// work reserved for an idle recipient never enters a turn that started since,
+/// and an active-input attempt is refused once its owner no longer accepts it or
+/// its frozen binding differs. Nothing is written until the exact attempt is sent.
+#[test]
+fn send_repeats_the_active_input_fences_before_any_write() {
+    for harness in OWNED {
+        let mut rig = Rig::with_features("ofnc", harness, Some("active_v1"), true);
+        rig.script(rig.accept());
+        rig.lab
+            .publish("normal", &rig.address, Mode::Message, "normal marker");
+        let idle = reserve(&mut rig);
+        assert!(!idle.active_input());
+        rig.hook("UserPromptSubmit");
+        rig.lab
+            .publish_class("steer", &rig.address, Mode::Message, "steer marker", true);
+        // The first reservation still owns its event, so only the steer is due.
+        let steer = reserve(&mut rig);
+        assert!(steer.active_input());
+        let mut refused = vec![("idle work", idle)];
+        if harness == Harness::CODEX {
+            let mut other = steer.clone();
+            other.proof_ref.push_str("-changed");
+            refused.push(("binding", other));
+        }
+        for (label, attempt) in refused {
+            let outcome = rig.carrier.send(&attempt);
+            assert!(
+                matches!(outcome, Outcome::DeferredKnownUnsent { .. }),
+                "{harness:?} {label}: {outcome:?}"
+            );
+        }
+        // The same live route seen by a carrier that does not honor active input.
+        let honoring = std::mem::replace(&mut rig.carrier, carrier(&rig.lab, harness, false));
+        let outcome = rig.carrier.send(&steer);
+        assert!(
+            matches!(outcome, Outcome::DeferredKnownUnsent { .. }),
+            "{harness:?} withdrawn: {outcome:?}"
+        );
+        rig.carrier = honoring;
+        assert_eq!((rig.frames(), rig.legacy()), (0, 0), "{harness:?}");
+
+        let outcome = rig.carrier.send(&steer);
+        assert!(
+            matches!(outcome, Outcome::NativeAccepted { .. }),
+            "{harness:?}: {outcome:?}"
+        );
+        assert_eq!(rig.frames(), 1);
+        rig.native.stop();
+    }
+}
+
+/// An active-input attempt whose owner locator is gone at send time is deferred:
+/// it never falls back to the Claude inbox, which would accept it.
+#[test]
+fn active_input_without_an_owner_never_uses_the_claude_inbox() {
+    let lab = Lab::new("oinb");
+    let mut native = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    native.cmd(json!({"cmd": "inbox", "session_id": SESSION, "behavior": "delivered"}));
+    for event in ["SessionStart", "Stop"] {
+        native.hook(&lab.socket, Harness::CLAUDE_CODE, hook(event, SESSION));
+    }
+    let address = lab.claude_address(SESSION);
+    let mut carrier = carrier(&lab, Harness::CLAUDE_CODE, true);
+    let attestation = carrier.attest(&address).unwrap();
+    lab.publish_class("steer", &address, Mode::Message, "steer marker", true);
+    let selection = lab
+        .storage
+        .lock()
+        .unwrap()
+        .reserve_next(
+            &attestation,
+            EffectiveMode::Message,
+            now(),
+            &DispatchTiming::default(),
+        )
+        .unwrap();
+    let Selection::Attempt(inbox) = selection else {
+        panic!("{selection:?}");
+    };
+    let mut steer = inbox.clone();
+    steer.proof_ref = format!("{ACTIVE_INPUT_ROUTE}{}", inbox.proof_ref);
+    let outcome = carrier.send(&steer);
+    assert!(
+        matches!(&outcome, Outcome::DeferredKnownUnsent { evidence }
+            if evidence == "the native owner route changed before handoff"),
+        "{outcome:?}"
+    );
+    let frames = |native: &mut Harnessed| {
+        native.cmd(json!({"cmd": "frames"}))["frames"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    assert_eq!(frames(&mut native), 0);
+    // The untagged attempt shows that the inbox itself was ready to accept.
+    carrier.send(&inbox);
+    assert_eq!(frames(&mut native), 1);
+    native.stop();
+}
+
+/// Several events in one request have no single source, so the request carries
+/// none, even for an owner that accepts it.
+#[test]
+fn a_batch_carries_no_source() {
+    for harness in [Harness::CODEX, Harness::CLAUDE_CODE] {
+        let mut rig = Rig::with_features("obat", harness, Some("active_v1"), true);
+        rig.script(rig.accept());
+        for event in ["first", "second"] {
+            let envelope = Envelope::new(
+                PublisherId::new(PUBLISHER).unwrap(),
+                EventId::new(event).unwrap(),
+                rig.address.clone(),
+                Kind::new("worker.completed").unwrap(),
+                Mode::Message,
+                Policy::Batch {
+                    group: "lab-group".into(),
+                },
+                Payload::new("batch marker").unwrap(),
+                Metadata::new(),
+                None,
+            )
+            .unwrap();
+            let mut storage = rig.lab.storage.lock().unwrap();
+            storage.publish(&envelope, now()).unwrap();
+        }
+        assert_eq!(
+            rig.dispatch(),
+            DispatchReport::Sent {
+                state: AttemptState::NativeAccepted,
+                events: 2
+            }
+        );
+        let log = rig.log();
+        assert!(!keys(&log["frames"][0]).contains(&"source"), "{harness:?}");
+        rig.native.stop();
+    }
+}
+
+/// A real PostToolUse hook that takes the urgent message first leaves nothing
+/// for the owner.
+#[test]
+fn tool_boundary_may_take_the_urgent_message_before_the_owner() {
+    for harness in [Harness::CODEX, Harness::CLAUDE_CODE] {
+        let mut rig = Rig::with_features("otbf", harness, Some("active_v1"), true);
+        rig.script(rig.accept());
+        rig.hook("UserPromptSubmit");
+        rig.lab
+            .publish_class("steer", &rig.address, Mode::Message, "steer marker", true);
+        rig.hook("PostToolUse");
+        let attempt = rig.lab.attempt("steer").unwrap();
+        assert_eq!(attempt.effective_mode, EffectiveMode::Inject);
+        assert_eq!(rig.dispatch(), DispatchReport::Idle);
+        assert_eq!(rig.frames(), 0);
+        rig.native.stop();
+    }
 }

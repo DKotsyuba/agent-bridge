@@ -302,6 +302,9 @@ pub struct ClaudeLaterCarrier {
     hub: Arc<Hub>,
     /// Timing.
     timing: ClaudeTiming,
+    /// Whether an owner that advertises active input may take urgent messages
+    /// for a running recipient. Off unless [`Self::with_active_input`] is used.
+    active_input: bool,
 }
 
 /// Reads an owned, regular, bounded JSON object (never through a symlink).
@@ -1392,7 +1395,15 @@ impl ClaudeLaterCarrier {
             registry,
             hub,
             timing,
+            active_input: false,
         })
+    }
+
+    /// Honors owners that advertise active input ([`crate::owner::FEATURES`]).
+    /// Without this call every request keeps the plain wake-only form.
+    pub fn with_active_input(mut self) -> Self {
+        self.active_input = true;
+        self
     }
 
     /// Validates the native owner route of a recipient whose own environment
@@ -1401,10 +1412,11 @@ impl ClaudeLaterCarrier {
     /// owner is proven the exact owner-relay direct parent, and
     /// a final locked equality check closes the selection. It needs no inbox
     /// descriptor. Every failure is a hold; there is no fallback to the inbox.
+    /// The last value tells whether that owner accepts active input.
     fn owner_route(
         &self,
         recipient: &NativeAddress,
-    ) -> Result<(Attestation, RecipientBinding, PathBuf), String> {
+    ) -> Result<(Attestation, RecipientBinding, PathBuf, bool), String> {
         crate::registry::refresh_stale(&self.registry);
         let candidate = { lock_registry(&self.registry).message_candidate(recipient)? };
         let (attestation, binding) = candidate.validate()?;
@@ -1417,13 +1429,19 @@ impl ClaudeLaterCarrier {
             binding.peer_incarnation.as_ref(),
         )?
         .ok_or("native owner locator is no longer present")?;
+        let active_input = self.active_input
+            && crate::owner::accepts_active_input(
+                binding.harness,
+                binding.peer_incarnation.as_ref(),
+            )?;
         lock_registry(&self.registry).message_current(&candidate)?;
-        Ok((attestation, binding, socket))
+        Ok((attestation, binding, socket, active_input))
     }
 
     /// One native owner hand-off of the frozen manifest for an owner-routed
     /// recipient. The unchanged epoch and a positive idle lifecycle are
-    /// required, whatever the requested mode. A proven epoch/idle change is
+    /// required, whatever the requested mode; an active-input attempt is also
+    /// handed to an active recipient. A proven epoch/idle change is
     /// deferred without consuming transport retries, as is loss of owner proof. No inbox frame, callback
     /// socket or second route is ever used after this route is selected.
     fn send_owner(
@@ -1432,7 +1450,7 @@ impl ClaudeLaterCarrier {
         address: &NativeAddress,
         source_uid: Option<u32>,
     ) -> Outcome {
-        let (attestation, binding, socket) = match self.owner_route(address) {
+        let (attestation, binding, socket, active_input) = match self.owner_route(address) {
             Ok(found) => found,
             Err(reason) => {
                 return Outcome::DeferredKnownUnsent {
@@ -1441,7 +1459,7 @@ impl ClaudeLaterCarrier {
             }
         };
         if binding.epoch != attempt.fence.endpoint_epoch
-            || attestation.lifecycle() != bridge_core::dispatch::Lifecycle::Inactive
+            || !crate::owner::admits(attempt, attestation.lifecycle(), active_input)
         {
             return Outcome::DeferredKnownUnsent {
                 evidence: "recipient epoch or idle lifecycle changed before owner hand-off".into(),
@@ -1453,13 +1471,13 @@ impl ClaudeLaterCarrier {
             binding.harness,
             binding.peer_incarnation.as_ref(),
             Harness::CLAUDE_CODE,
-            &crate::owner::Handoff {
-                thread_id: &address.native_session_id,
-                call_id: &owner_call_id(attempt, source_uid),
-                text: &attempt.recipient_text(),
-                deadline_ms: attempt.deadline_ms,
-                dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
-            },
+            &crate::owner::Handoff::new(
+                attempt,
+                &address.native_session_id,
+                &owner_call_id(attempt, source_uid),
+                &attempt.recipient_text(),
+                active_input,
+            ),
         )
     }
 
@@ -1597,6 +1615,9 @@ impl ClaudeLaterCarrier {
             Err(reason) => return defer(format!("recipient not attested: {reason}")),
         };
         match crate::owner::checked_locator(binding.harness, binding.peer_incarnation.as_ref()) {
+            Ok(None) if attempt.active_input() => {
+                return defer("the native owner route changed before handoff".into());
+            }
             Ok(None) => {}
             Ok(Some(_)) if attempt.proof_ref.starts_with(CLAUDE_INBOX_ROUTE) => {
                 return defer("the Claude inbox route changed before handoff".into());
@@ -1929,7 +1950,9 @@ impl DispatchCarrier for ClaudeLaterCarrier {
     /// trusted executable, and
     /// any unprovable, unreadable or malformed locator is an attestation error
     /// (a hold) with no fallback to the inbox route. Only a positively idle
-    /// lifecycle may then be woken; an absent locator keeps the behavior above.
+    /// lifecycle may then be woken, and an owner that accepts active input also
+    /// takes urgent messages for an active one; an absent locator keeps the
+    /// behavior above.
     fn attest(&mut self, recipient: &NativeAddress) -> Result<Attestation, String> {
         if recipient.harness != Harness::CLAUDE_CODE {
             return Err("not a Claude recipient".into());
@@ -1950,11 +1973,8 @@ impl DispatchCarrier for ClaudeLaterCarrier {
         if crate::owner::checked_locator(binding.harness, binding.peer_incarnation.as_ref())?
             .is_some()
         {
-            let attestation = self.owner_route(recipient)?.0;
-            if attestation.lifecycle() != bridge_core::dispatch::Lifecycle::Inactive {
-                return Err("native owner recipient is not positively idle".into());
-            }
-            return Ok(attestation);
+            let (attestation, _, _, active_input) = self.owner_route(recipient)?;
+            return crate::owner::attest(attestation, active_input);
         }
         if !candidate.discovered() {
             self.hub.sync_message(&self.registry, recipient, &binding)?;
@@ -1996,7 +2016,8 @@ impl DispatchCarrier for ClaudeLaterCarrier {
     /// For an owner-routed recipient (its environment names a native owner
     /// socket) the frozen manifest instead goes through the native owner
     /// ([`crate::owner`]) and none of the above applies: the unchanged epoch and
-    /// a positive idle lifecycle are required, whatever the requested mode, and
+    /// a positive idle lifecycle (or an active one for active input) are
+    /// required, whatever the requested mode, and
     /// every failure before the request is written (including an unreadable
     /// environment or a bad locator) is known-unsent. After the write only a
     /// correlated, exactly shaped receipt is anything but an unknown outcome,

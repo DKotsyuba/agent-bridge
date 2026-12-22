@@ -19,6 +19,8 @@ mod native;
 mod native_mcp;
 #[path = "../observations.rs"]
 mod observations;
+#[path = "../opencode_inject.rs"]
+mod opencode_inject;
 #[path = "../owner.rs"]
 mod owner;
 #[path = "../producer.rs"]
@@ -29,5 +31,9 @@ mod producer_ingress;
 mod pull_joint;
 #[path = "../qualify_codex.rs"]
 mod qualify_codex;
+#[path = "../system_deliver.rs"]
+mod system_deliver;
 #[path = "../system_multi_uid.rs"]
 mod system_multi_uid;
+#[path = "../system_owner.rs"]
+mod system_owner;

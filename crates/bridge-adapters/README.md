@@ -23,7 +23,7 @@ touched by anything here, and nothing in this crate installs a hook for you.
 | `server` / `client` | the private adapter channel and its clients (`RegistryAttestor`) |
 | `codex` | `message` through a protected live Linux App Server, application frontend, native owner or confined CLI queue helper |
 | `claude` | `message` via the authenticated native peer send with `priority = "later"` |
-| `owner_only` / `plugins/opencode` | message-only `<harness>_input` via the exact native owner, for OpenCode and every profile-only harness; OpenCode plugin lifecycle observations, no OpenCode inject/context path |
+| `owner_only` / `plugins/opencode` | message-only `<harness>_input` via the exact native owner, for OpenCode and every profile-only harness; OpenCode plugin lifecycle observations and [context delivery](../../docs/configuration.md#opencode-context) into tool results and prompts |
 
 ## Trust model
 
@@ -326,7 +326,7 @@ message = true
 [[adapters.harnesses]]
 harness = "OpenCode"
 namespace = "opencode-main"
-inject = false                              # no OpenCode context injection
+inject = false                              # true: also set the plugin's inject option
 message = true                              # owner + lifecycle plugin required
 # executable_markers = ["opencode"]         # optional; default is the product name
 
@@ -346,8 +346,10 @@ sha256 = "<64 hex>"
 **Native owner route (`owner` module).** When the attested harness's own environment
 names `BRIDGE_NATIVE_OWNER_SOCKET`, the carriers select that route before the Codex
 helper, the application frontend and the Claude inbox, and never fall back after
-selecting it. The route needs a positively idle recipient (a Claude recipient needs no
-inbox descriptor), a canonical private socket, a connected peer that is the exact direct
+selecting it. The route needs a positively idle recipient, or for an urgent message
+an owner that advertises [active input](../../docs/linux-native-owner.md#active-input)
+to a carrier built `with_active_input` (a Claude recipient needs no inbox descriptor).
+It also needs a canonical private socket, a connected peer that is the exact direct
 parent (PID, start, user) of the harness running a trusted executable (a regular file owned
 by that user or root, not writable by group or other, unchanged since the owner started; no
 path or digest is configured and a legacy `owner_relays` entry is ignored). An
@@ -357,7 +359,8 @@ untrusted or unavailable one, or an unreadable environment, holds. One six-key r
 and one five-key receipt cross the socket under one absolute 35-second budget, which the
 core attempt must still cover before connecting and immediately before the first byte.
 Only a correlated accepted receipt of the harness's own protocol is native acceptance
-(not context or processing); a known-unsent receipt needs a finite reason; everything
+(not context or processing); a Claude `written` receipt for active input is hook-tier
+evidence of the stdin frame only; a known-unsent receipt needs a finite reason; everything
 after the write is an unknown outcome that is retained and never resent. The route is
 tested with a scripted stand-in owner and bounded real supervisor canaries; see
 the exact candidate scopes in the [qualification matrix](../../docs/qualification.md).
@@ -375,12 +378,12 @@ authorized step; nothing here installs anything. Appending `--pull-gen <G>`
 opts that hook into Pull with the hook-set generation `G`; without it the hook
 behaves as before. See [the Pull hook exchange](docs/producer-native-v1.md#opt-in-pull-hook-exchange).
 
-For managed OpenCode 2.0.28 or 2.2.5, use the first-party lifecycle plugin instead of
+For managed OpenCode 2.0.28, 2.2.5, 2.3.0 or 2.6.6, use the first-party lifecycle plugin instead of
 installing Codex/Claude hook settings. The installed entrypoint is
 `<home>/current/plugins/opencode/index.js`; its supervisor must consume the exact
 canonical release path and SHA-256 from activation's `plugin_binding`, with
 absolute `channel` and `hookCommand` options and its native owner socket. The
-plugin observes prompt, tool and execution events without rewriting prompts.
+plugin observes prompt, tool and execution events without rewriting prompt text.
 OpenCode 2.2.5 configuration uses `plugins` entries with a `package` directory and
 `options`; a configured JavaScript file is ignored by its native loader. Select
 the directory containing the verified immutable plugin entrypoint, not a mutable
@@ -388,8 +391,9 @@ the directory containing the verified immutable plugin entrypoint, not a mutable
 agent-catalog operation has initialized the same server/location; an empty earlier
 inventory is not evidence that setup succeeded. The 2.2.5 plugin setup and protected
 executor API are checked separately from model invocation and message wake.
-OpenCode delivery is message-only through that owner; standalone root MCP,
-child wake and context injection are unqualified. See the [configuration
+OpenCode messages arrive only through that owner; standalone root MCP and child
+wake are unqualified. Context delivery (OpenCode 2.3.0 and 2.6.6) is described in
+[OpenCode context](../../docs/configuration.md#opencode-context). See also the [configuration
 reference](../../docs/configuration.md#native-owner-route).
 
 ## Tests
@@ -402,6 +406,8 @@ BRIDGE_QUALIFY_CODEX_EXE=<codex> cargo +1.98.1 test --offline -p bridge-adapters
 `tests/native.rs` runs the real channel, the real `bridge-hook` and core
 custody with `bridge-fixture` processes as harnesses, Claude inboxes and a
 Codex App Server (inside the real confinement, with a positive control).
+`tests/opencode_inject.rs` runs Bridge's OpenCode plugin in a stand-in host
+process with the real hook, daemon and Pull producers.
 `tests/qualify_codex.rs` is the gated real-Codex queue-only qualification.
 
 ## Manual native qualification probes

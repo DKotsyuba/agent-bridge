@@ -19,7 +19,7 @@ or a different configuration is unqualified until its probes are run again.
 
 | | |
 |---|---|
-| Source | `main` (Cargo version `0.11.0`, distinct from published `v0.11.0` release archives), producer API v1 (wire contract revision 4, core and native contracts revision 3), storage schema 11 |
+| Source | `main` (Cargo version `0.12.0`, distinct from published `v0.12.0` release archives), producer API v1 (wire contract revision 4, core and native contracts revision 3), storage schema 11 |
 | Platforms | macOS Apple silicon (`aarch64-apple-darwin`, supported release target); Linux x86_64 and ARM64 (source and local-bundle candidates) |
 | Toolchain | Rust 1.98.1 |
 
@@ -28,7 +28,7 @@ and source revisions (`0.2.0` through `0.5.1` candidates). Native host
 qualification has **not** been re-run for later features (`bounded_delivery`,
 urgent `PostToolUse` delivery, multi-event `keep_all` batching, managed
 attempt-binding / owner v2, storage schemas 7–11, or current `main`), and those
-earlier observations do not qualify published `v0.11.0` or `main`.
+earlier observations do not qualify published `v0.12.0` or `main`.
 
 ## Platform
 
@@ -112,6 +112,23 @@ The v0.3 bundle now carries exactly `plugins/opencode/index.js` and
 reports the exact resolved plugin entrypoint path and SHA-256 as `plugin_binding`;
 supervisors must use that binding. Package lifecycle checks are separate evidence
 and do not promote this installed plugin to native qualification.
+
+### OpenCode context delivery
+
+Observed on 2026-12-22 on Linux x86_64 with the real OpenCode 2.3.0 and 2.6.6
+executables, a debug build of this source, Bridge's plugin, a protected MCP server
+and Agent LSP with a scripted language server. The model was a local stub; no
+account or provider was used. On both versions:
+
+- the diagnostics of two parallel edits, and of an edit in a child session, were in
+  the tool results of the model's next request, each once and with its own call;
+- the daemon logged no `pull_unconfirmed`;
+- calls to the MCP server, which both versions make from code mode, carried the
+  native session and call id through the protected transport.
+
+Reading the plugin interface of both versions and a run with a probe plugin found
+no writable point at session start, resume or after a compaction. Not covered: a real model, Push context
+in a real OpenCode process (the stand-in host test covers it), and macOS.
 
 ### ZCode connected by a profile only
 
@@ -249,6 +266,18 @@ The grep nudge scenarios cover Claude Code and Codex, roots and children. The Co
 payloads are synthetic: the shell tool name `Bash` and a string `tool_input.command`
 have not been observed on a real Codex build.
 
+### OpenCode with the real Agent LSP
+
+`tests/opencode_inject.rs` contains one more ignored test. It needs a debug build
+of an Agent LSP checkout and covers both settings of its delivery switch, both
+plugin orders, parallel edits, a child session, a stopped Bridge and a producer
+that misses its deadline:
+
+```sh
+BRIDGE_JOINT_LSP_ROOT=/ABS/agent-lsp BRIDGE_TEST_NODE=/ABS/node \
+  cargo +1.98.1 test --offline -p bridge-adapters --test it -- --ignored opencode_joint
+```
+
 ## Pull shadow comparison report
 
 While Pull runs in shadow beside the direct context hooks,
@@ -287,7 +316,7 @@ can show as `different_text`. The report does not measure `bridge-hook` wall tim
 against the legacy hook, admission refusals, duplicate side effects or the real
 host gates.
 
-## Linux two-account system shadow lab
+## Linux two-account system Pull lab
 
 Run this opt-in acceptance fixture in a fresh, disposable Linux VM with its
 network disconnected and no host directories mounted. The guest needs systemd
@@ -329,8 +358,13 @@ requires systemd to report a successful positive shutdown and checks that
 the coordinator, both workers, and both relays from its ready snapshot have
 exited. The script permits traversal of the lab root while keeping each
 account's state private. It uses distinct account-local
-generations, rejects foreign channel access and generation offers, checks
-validated shadow replies and ordinary Push output, and requires the worker's
-explicit deliver-configuration refusal on the second startup. Logs stay in the
-lab root. Discard the VM after collecting the result. The harness is the
+generations, rejects foreign channel access and generation offers, and checks
+validated shadow replies and ordinary Push output. A second startup switches one
+account to deliver while the other stays on shadow: the first gets its item once,
+ahead of Push, and its cookie appears only in its own database. A third
+startup gives the other account an unusable Pull file: that account keeps Push,
+and the first one is offered its stored cookie as another context. A fourth
+startup turns on messages: an urgent message of the second account enters a running
+turn of the first one once, through a scripted native owner that the second account
+cannot open. Logs stay in the lab root. Discard the VM after collecting the result. The harness is the
 repository's synthetic Claude stand-in.

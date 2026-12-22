@@ -12,6 +12,11 @@
 //! its generation, checks any plan the daemon answers against its own event,
 //! runs the planned producers with [`pull`] and reports the results on the same
 //! connection before the ordinary reply. Without the offer nothing changes.
+//!
+//! OpenCode has no hook process contract of its own: Bridge's plugin starts the
+//! command and applies its reply inside the session. Printing there proves
+//! nothing, so [`ChannelClient::run_opencode_hook`] confirms a context reply
+//! only after the plugin answers [`APPLIED`].
 
 pub mod pull;
 
@@ -46,7 +51,7 @@ const MAX_RUN_HOOK_INPUT_BYTES: usize = 1024 * 1024;
 /// Read ceiling before the event is known. The client checks eligibility for
 /// the larger budget after decoding and before contacting the daemon.
 pub fn hook_input_read_limit(harness: Harness, generation: Option<u64>) -> usize {
-    if pull_generation(harness, generation).is_some() {
+    if generation.is_some() && matches!(harness, Harness::CLAUDE_CODE | Harness::CODEX) {
         MAX_RUN_HOOK_INPUT_BYTES
     } else {
         MAX_HOOK_INPUT_BYTES
@@ -55,8 +60,17 @@ pub fn hook_input_read_limit(harness: Harness, generation: Option<u64>) -> usize
 
 /// Keeps the opt-in generation only for harnesses that support Pull.
 fn pull_generation(harness: Harness, generation: Option<u64>) -> Option<u64> {
-    generation.filter(|_| matches!(harness, Harness::CLAUDE_CODE | Harness::CODEX))
+    generation.filter(|_| {
+        matches!(
+            harness,
+            Harness::CLAUDE_CODE | Harness::CODEX | Harness::OPENCODE
+        )
+    })
 }
+
+/// The line with which Bridge's OpenCode plugin confirms, on the hook's stdin,
+/// that it put the printed context into the session.
+pub const APPLIED: &str = "applied\n";
 
 /// Largest response line accepted from the channel.
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
@@ -297,11 +311,27 @@ impl ChannelClient {
     /// unknown outcome). The payload must be a JSON object of at most
     /// [`MAX_HOOK_INPUT_BYTES`].
     pub fn run_hook(&self, harness: Harness, input: &[u8], out: &mut dyn Write) -> HookRun {
-        self.hook(harness, input, out, None)
+        self.hook(harness, input, out, None, None)
+    }
+
+    /// One OpenCode hook event started by Bridge's own plugin, with a pull
+    /// offer when `generation` is set. A context reply is printed and flushed
+    /// like any other, but confirmed only when the next line of `applied` is
+    /// exactly [`APPLIED`]. Any other line or end of input (a plugin that
+    /// ignores replies, a crash, a reply past its deadline) reports
+    /// [`HookRun::Failed`] and leaves the outcome unknown.
+    pub fn run_opencode_hook(
+        &self,
+        input: &[u8],
+        out: &mut dyn Write,
+        applied: &mut dyn BufRead,
+        generation: Option<u64>,
+    ) -> HookRun {
+        self.hook(Harness::OPENCODE, input, out, generation, Some(applied))
     }
 
     /// [`Self::run_hook`] that also offers opt-in Pull with the hook-set
-    /// `generation`. Only Claude Code and Codex offer it; any other harness
+    /// `generation`. Only built-in harnesses offer it; any other harness
     /// runs exactly as [`Self::run_hook`]. A daemon without pull, or one that
     /// plans nothing for this event, answers as without the offer. When it
     /// answers with a plan, the plan's producers run as this user before the
@@ -317,17 +347,19 @@ impl ChannelClient {
         out: &mut dyn Write,
         generation: u64,
     ) -> HookRun {
-        self.hook(harness, input, out, Some(generation))
+        self.hook(harness, input, out, Some(generation), None)
     }
 
     /// One hook event, with a pull offer when `generation` is set and the
-    /// harness has pull. Expanded events are checked before any exchange.
+    /// harness has pull. Expanded events are checked before any exchange. An
+    /// OpenCode context reply needs `applied` to be confirmed.
     fn hook(
         &self,
         harness: Harness,
         input: &[u8],
         out: &mut dyn Write,
         generation: Option<u64>,
+        applied: Option<&mut dyn BufRead>,
     ) -> HookRun {
         if input.len() > hook_input_read_limit(harness, generation) {
             return HookRun::Failed("hook payload too large".into());
@@ -377,6 +409,9 @@ impl ChannelClient {
                 {
                     return HookRun::Failed("stdout write or flush failed".into());
                 }
+                if harness == Harness::OPENCODE && !applied.is_some_and(is_applied) {
+                    return HookRun::Failed("the plugin did not confirm the context".into());
+                }
                 let mut line = match serde_json::to_vec(&ChannelRequest::Flushed { digest }) {
                     Ok(line) => line,
                     Err(error) => return HookRun::Failed(error.to_string()),
@@ -420,6 +455,16 @@ impl ChannelClient {
             ChannelResponse::Caller { .. } => HookRun::Failed("unexpected channel response".into()),
         }
     }
+}
+
+/// Whether the next line of `input` is exactly [`APPLIED`].
+fn is_applied(input: &mut dyn BufRead) -> bool {
+    let mut line = Vec::new();
+    input
+        .take(APPLIED.len() as u64)
+        .read_until(b'\n', &mut line)
+        .is_ok()
+        && line == APPLIED.as_bytes()
 }
 
 /// Native hook fields the registry reads, copied to the channel with their
@@ -614,7 +659,7 @@ mod tests {
             "tool_use_id": "call-1",
         });
         let run = |harness, generation, input: &[u8]| {
-            client.hook(harness, input, &mut std::io::sink(), generation)
+            client.hook(harness, input, &mut std::io::sink(), generation, None)
         };
         let run_codex = |input: &[u8]| run(Harness::CODEX, Some(1), input);
         let too_large = HookRun::Failed("hook payload too large".into());
@@ -909,18 +954,54 @@ mod tests {
         }
     }
 
-    /// A harness without pull never offers it, even when asked to.
+    /// A profile-only harness never offers pull, even when asked to.
     #[test]
-    fn opencode_never_offers_pull() {
+    fn a_profile_only_harness_never_offers_pull() {
         let dir = scratch();
         let served = daemon(&dir, vec![Some(r#"{"result":"ok"}"#.into())]);
         let mut out = Vec::new();
-        let run = client(&dir).run_hook_with_pull(Harness::OPENCODE, &payload(), &mut out, 7);
+        let harness = Harness::parse("other-harness").unwrap();
+        let run = client(&dir).run_hook_with_pull(harness, &payload(), &mut out, 7);
         let lines = served.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(run, HookRun::Admitted);
         let hook: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
         assert!(hook.get("pull").is_none());
+    }
+
+    /// OpenCode offers its generation, always receives the printed context, and
+    /// confirms it only for the plugin's exact `applied` line.
+    #[test]
+    fn opencode_confirms_only_applied_context() {
+        let stdout = "{}";
+        let digest = sha256_hex(stdout.as_bytes());
+        let inject = serde_json::json!({"result": "inject", "stdout": stdout, "digest": digest});
+        for (answer, confirmed) in [
+            (Some("applied\n"), true),
+            (Some("applied"), false),
+            (Some("applied \n"), false),
+            (Some("late\n"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            let dir = scratch();
+            let served = daemon(&dir, vec![Some(inject.to_string())]);
+            let mut out = Vec::new();
+            let run = match answer {
+                Some(answer) => {
+                    let mut answer = answer.as_bytes();
+                    client(&dir).run_opencode_hook(&payload(), &mut out, &mut answer, Some(7))
+                }
+                None => client(&dir).run_hook_with_pull(Harness::OPENCODE, &payload(), &mut out, 7),
+            };
+            let lines = served.join().unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(run == HookRun::Injected, confirmed, "{answer:?}");
+            assert_eq!(out, b"{}\n");
+            let hook: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+            assert_eq!(hook["pull"], serde_json::json!({"v": 1, "gen": 7}));
+            assert_eq!(lines.len(), if confirmed { 2 } else { 1 });
+        }
     }
 
     /// A plan the hook did not ask for, or one that does not match its event,

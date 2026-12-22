@@ -54,25 +54,50 @@ Each account's own daemon configuration may optionally include `[pull]` with
 `config = "/ABS/path/pull.toml"`. The account worker, running as the account
 user after UID drop, loads and validates that file itself with the same
 trusted-path, size, ownership, and executable checks as standalone Pull. Without
-`[pull]`, system behavior is unchanged. In system mode only
-`shadow_generations` may be configured; any `deliver_generations` entry
-refuses startup, and there is no system-mode deliver path. Any other refused file,
+`[pull]`, system behavior is unchanged. Both `deliver_generations` and
+`shadow_generations` may be configured, each account on its own. A refused file,
 including one whose producer executable is no longer trusted, is logged as
 `pull_config_invalid` and leaves Pull off for that account, so Push keeps running
 for every account. The Linux `--system`
 service continues to refuse `[[producer_ingress]]`.
 
-System shadow plans run only on an active account worker connected to the
+System plans run only on an active account worker connected to the
 coordinator at its current generation, and only for an authenticated, eligible
 hook on that account's channel whose offered `--pull-gen <G>` matches a
-configured shadow generation. They reuse the existing Pull hook wire and
-coordinator IPC. Shadow plans validate replies with bounded in-memory context
-generation and deduplication state, add no Pull items to the hook reply, and
-write no Pull cookies; shadow requests omit `last_delivered`, and mode histories
-and counters are independent and forgotten on restart. Ordinary hook admission
-and normal Push on the same reply can still write their usual state and remain
-subject to existing deadlines. No system-mode deliver or automatic rollout is
-added; configuring `[pull]` neither installs nor activates hooks.
+configured generation. They reuse the existing Pull hook wire and coordinator
+IPC, and otherwise follow the [Pull semantics](#opt-in-pull) of
+the standalone daemon:
+
+- Deliver cookies and the run counter live in the account's own database. The
+  coordinator and the other accounts never see items or cookies.
+- Items precede Push frames in one hook reply, also when a Push comes from
+  another account. If the worker loses its coordinator link, is fenced for
+  shutdown, or the session is bound again before the reply is assembled, the hook
+  gets nothing and no cookie changes; the producers are asked again later. After
+  the reply was written without a confirmation, items are asked for again while
+  the Push it carried stays `outcome_unknown` and is not resent.
+- Shadow plans write no Pull cookies and send no `last_delivered`.
+- `PostToolUse` and `UserPromptSubmit` hooks of a root session may also drain
+  Push through the coordinator, so their plans of either mode keep a further
+  3250 ms of the host timeout besides the usual 1500 ms: a host timeout of
+  8000 ms leaves producers at most 3250 ms, and one below 4850 ms yields no plan,
+  only Push. `bridge doctor` shows this as `system_producer_ms`, lists the
+  producers it cuts in `system_deadline_cut`, and warns about them when the
+  running daemon reports that it serves a system account. A deliver reply
+  that became too late for the coordinator still carries its items and leaves
+  Push queued (`drain_deferred`).
+- Producers of one event run side by side, so the longest `deadline_ms` sets the
+  host timeout: with producers of 2500, 5000 and 3000 ms on `UserPromptSubmit`, a
+  system account needs at least 5000 + 1500 + 3250 = 9750 ms. Use 10 s at the
+  minimum and 11 s as the recommended value, since admission takes time too.
+  Raise the host's native hook timeout and `host_timeout_ms` together: Bridge
+  does not read the native one, and if it is the shorter, the host ends the
+  hook before the reply.
+
+For a staged rollout, configure a deliver and a shadow generation together and
+move each host hook to the deliver one with its `--pull-gen`; moving it back
+undoes the switch without a restart. Configuring `[pull]` neither installs nor
+activates hooks.
 
 ## Daemon configuration
 
@@ -283,7 +308,7 @@ message = true                          # the message carrier is supported
 [[adapters.harnesses]]
 harness = "OpenCode"
 namespace = "opencode-main"
-inject = false                          # no OpenCode context injection
+inject = false                          # true: see "OpenCode context"
 message = true                          # requires native owner + lifecycle plugin
 
 [[adapters.harnesses]]                  # a harness Bridge ships no code for (a profile)
@@ -455,7 +480,10 @@ AUTO's non-atomic idle check and conservative uncertain-outcome handling.
 A supervisor that launched and owns a live Codex, Claude Code or OpenCode process may publish a
 private socket for it and name the socket in that process's own environment as
 `BRIDGE_NATIVE_OWNER_SOCKET`. Bridge then wakes the recipient through that owner, only
-while the recipient is positively idle, instead of through a legacy route. The variable
+while the recipient is positively idle, instead of through a legacy route. An owner that
+also sets `BRIDGE_NATIVE_OWNER_FEATURES=active_v1` there receives urgent messages during a
+running turn as well, from the standalone daemon and the Linux system service alike.
+The locator variable
 is only a locator: Bridge connects only if the socket is a canonical absolute path
 owned by the daemon's user with mode `0600` in a private `0700` directory, and the
 connected process is the exact direct parent (PID, start time and user) of the
@@ -466,8 +494,8 @@ running executable; off Linux the earlier start-second comparison). No owner pat
 `owner_relays` entry from an earlier release is ignored and authorizes nothing.
 
 - Codex and Claude without an owner keep their legacy routes. OpenCode has no
-  legacy carrier: it requires the owner and first-party lifecycle plugin, and is
-  message-only (`opencode_input`), with no injection or context path. Configure
+  legacy carrier: messages (`opencode_input`) require the owner and the first-party
+  lifecycle plugin; context goes through that [plugin](#opencode-context). Configure
   the supervisor with the install activation's exact resolved `plugin_binding`
   path and SHA-256, not a source-tree file or the moving `current` symlink.
 - A Codex binding that still shows active after a missed idle hook gets a
@@ -483,7 +511,9 @@ running executable; off Linux the earlier start-second comparison). No owner pat
 - One request (`thread_id`, `call_id`, `text`, `native_pid`, `native_start_time`,
   `wake_only`) and one receipt (`call_id`, `state`, `protocol`, `native_id`, `reason`)
   are exchanged per attempt, framed by a four-byte little-endian length, at most 1 MiB
-  encoded and 98304 bytes of manifest text.
+  encoded and 98304 bytes of manifest text. With `active_v1` the request may also carry
+  `source`, and `wake_only: false` for an urgent message; see the
+  [wire contract](linux-native-owner.md#active-input).
 - The exchange has one absolute 35-second budget. Nothing is sent unless the core
   attempt still has at least 35 seconds left, checked before connecting and again
   immediately before the first byte. After the request is written only a correlated,
@@ -615,7 +645,7 @@ See the [helper contract](../crates/bridge-interfaces/README.md#diagnostics-obse
 - Probe variables (`BRIDGE_BIN_DIR`, `BRIDGE_Q4_PAID`, `CODEX_EXE`, `CLAUDE_EXE`)
   belong to the manual [qualification probes](../crates/bridge-adapters/README.md).
 
-## Opt-in Pull (standalone daemon)
+## Opt-in Pull
 
 Pull lets a hook ask local producer commands for context at a native hook event; Bridge delivers their items ahead of push frames in the same hook reply. It only adds bounded context text to that existing reply; it is not a tool interface and offers no tool parity. It is off unless the daemon configuration names a pull configuration:
 
@@ -624,9 +654,9 @@ Pull lets a hook ask local producer commands for context at a native hook event;
 config = "/absolute/canonical/path/pull.toml"
 ```
 
-- The standalone daemon reads `[pull]` for deliver and shadow plans. Linux `--system` account workers also accept an optional shadow-only `[pull]` after UID drop as described under [Linux system service](#linux-system-service); they refuse any deliver generation and keep `[[producer_ingress]]` refused.
-- The file (at most 256 KiB), every enabled producer's `argv[0]` (a regular executable, and the hook additionally refuses setuid or setgid files before starting it) and every ancestor directory of both must be owned by the daemon user or root and must not be group- or world-writable. Paths must be absolute and canonical (no symbolic links). An invalid or untrusted file stops the daemon before anything is served (`pull_config_invalid`).
-- A hook keeps its current behavior unless its command is `bridge-hook <channel> <harness> --pull-gen <G>` with a decimal `u64` generation `G` listed in `deliver_generations` or `shadow_generations` (system mode accepts only shadow generations). Only Claude Code and Codex offer Pull; a missing or malformed `--pull-gen` value offers nothing (with a stderr notice). Configuring `[pull]` or adding `--pull-gen <G>` neither installs nor activates hooks in working applications; installation remains an explicit separate operator step. See the [Pull v1 contract](../crates/bridge-protocol/docs/pull-v1.md).
+- The standalone daemon reads `[pull]` for deliver and shadow plans. Linux `--system` account workers read it too, after UID drop and for their own account, as described under [Linux system service](#linux-system-service); they keep `[[producer_ingress]]` refused.
+- The file (at most 256 KiB), every enabled producer's `argv[0]` (a regular executable, and the hook additionally refuses setuid or setgid files before starting it) and every ancestor directory of both must be owned by the daemon user or root and must not be group- or world-writable. Paths must be absolute and canonical (no symbolic links). An invalid or untrusted file stops the standalone daemon before anything is served (`pull_config_invalid`); a system account logs the same and runs with Pull off.
+- A hook keeps its current behavior unless its command is `bridge-hook <channel> <harness> --pull-gen <G>` with a decimal `u64` generation `G` listed in `deliver_generations` or `shadow_generations`. Claude Code, Codex and OpenCode offer Pull (OpenCode through the [plugin option](#opencode-context)); a missing or malformed `--pull-gen` value offers nothing (with a stderr notice). Configuring `[pull]` or adding `--pull-gen <G>` neither installs nor activates hooks in working applications; installation remains an explicit separate operator step. See the [Pull v1 contract](../crates/bridge-protocol/docs/pull-v1.md).
 
 ```toml
 version = 1
@@ -651,9 +681,9 @@ argv.claude-code = ["/usr/local/bin/example-producer", "pull"]
 | Key | Contract |
 |---|---|
 | `version` | Exactly 1. Unknown keys are refused in every table. |
-| `deliver_generations`, `shadow_generations` | Distinct, disjoint sets of at most 16 hook-set generations. Deliver plans deliver items (standalone only); shadow plans only validate and log replies, deliver no Pull items and write no Pull cookies, while retaining bounded in-memory context generation and deduplication state. |
-| `budget_bytes` | Total item text of one event, 1–24576 (default 24576). Push frames keep the rest of the bounded hook reply. |
-| `[harness.<name>]` | `claude-code` or `codex`; OpenCode has no Pull. `events` lists pull events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`); `host_timeout_ms` gives each listed event's native hook timeout, 1600–600000. The host timeout starts before the daemon accepts the connection: the event ceiling is that timeout minus 1500 ms and at most 60000 ms, and a plan gets only what remains after admission and planning (less than 100 ms of the event ceiling left yields no plan). |
+| `deliver_generations`, `shadow_generations` | Distinct, disjoint sets of at most 16 hook-set generations. Deliver plans deliver items; shadow plans only validate and log replies, deliver no Pull items and write no Pull cookies, while retaining bounded in-memory context generation and deduplication state. |
+| `budget_bytes` | Total item text of one event, 1–24576 (default 24576). One reply also stays within the [hook context limit](#hook-context-limit), which is lower for Claude Code and Codex: 10,000 bytes for items, Push and separators together. |
+| `[harness.<name>]` | `claude-code`, `codex` or `opencode` (only `UserPromptSubmit` and `PostToolUse`). `events` lists pull events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`); `host_timeout_ms` gives each listed event's native hook timeout, 1600–600000. The host timeout starts before the daemon accepts the connection: the event ceiling is that timeout minus 1500 ms and at most 60000 ms (for a [system account](#linux-system-service), a root `UserPromptSubmit` or `PostToolUse` keeps a further 3250 ms), and a plan gets only what remains after admission and planning (less than 100 ms of the event ceiling left yields no plan). |
 | `[[producer]]` | `name` (`[a-z][a-z0-9-]{0,63}`, unique); `order` (delivery order, ties by name); `events`; `roles` (default `["root"]`; `"child"` is an explicit opt-in); `fields`; `deadline_ms` (1–60000); `max_bytes` (1–`budget_bytes`); `enabled` (default `true`); `argv.<harness>` (1–32 entries of at most 1024 bytes, run directly by the hook as the hook's own user, never through a shell); `tools.<harness>` (required for tool events, refused otherwise: exact native tool names or `"*"`). |
 
 For each harness and event at most five enabled producers may be configured, and their `max_bytes` may sum to at most `budget_bytes`. At most 16 producers are allowed in total, and at most 64 plans may wait at once per mode (beyond that, hooks are served without Pull for that mode).
@@ -664,15 +694,128 @@ Semantics:
 
 - A plan exists only for an admitted hook whose binding grants inject; a `PreToolUse` that receives a Bridge hook token gets none. A payload carrying a non-null `agent_id` or `agent_transcript_path` (either alone, whatever its value) is a child context: it never reaches a root-only producer, and if admission named its actor root it gets no plan at all. Tool events need a native `tool_use_id` and are planned at most once per call per mode while remembered; other events have at most one waiting plan per actor and event per mode. Identical repeated prompts are never treated as duplicates.
 - Items follow producer order, then push frames follow. A producer's items are delivered whole or not at all.
-- Deliver and shadow keep separate bounded in-memory histories: each mode has its own 64 waiting-plan, 1024-address and 4096 remembered-call caps and counters, so a tool call can be planned once per mode, counters can differ between modes, and restart forgets both histories and counters. Deliver cookies are stored in the daemon's database (table `pull_cookies`, schema unchanged) keyed by address, actor and producer: at most 64 per address and 4096 in total, cleared ones included. An address over its bound evicts the oldest child-actor rows before any root row; beyond the overall bound the oldest rows go first. Nothing removes the cookies of an ended session: they stay until a bound evicts them. Context generations are kept in memory for at most 1024 addresses (the least-recently-used one is evicted when exceeded, so its cookies report `same_context: false`). Each start of a daemon with a deliver generation durably opens a new run, so after a restart every stored cookie reports `same_context: false` until a new commit. A start that cannot record the run still serves Push, but with all Pull (deliver and shadow) off until the next restart, and logs `pull_store_unavailable` with code `run`; an invalid Pull configuration still refuses to start. Shadow and system-service modes write neither the table nor the run counter. A cookie that cannot be read plans as absent and one that cannot be written stays unchanged (logged as `pull_store_unavailable`); a reply carrying Pull items without a matching `flushed` is logged as `pull_unconfirmed`. A producer's cookie is the only producer text stored; producers must not put prompt, path or tool content into it. `same_context` is true only while the stored cookie's binding epoch and context generation are current; a root `SessionStart` of any source starts a new generation in each mode. An `ok` reply's cookie is stored only after the hook confirms the flush of the reply that carried all its items, with the reply's digest checked on the authenticated channel, and only while the binding epoch, context generation and stored cookie version still match what the plan read; `Flushed` is only hook submission and never establishes host context observation or processing. An `empty` reply's cookie is stored at once at assembly while those values are unchanged; it remains even if the later reply fails or is unconfirmed. A producer failure or shadow plan stores no cookie for that producer, and an unconfirmed `ok` reply stores no `ok` cookie. Shadow requests omit `last_delivered` and shadow validation writes no cookies, though it keeps its bounded in-memory context generation and deduplication state; ordinary hook admission and Push can still write their usual state. Eviction forgets a cookie and a restart only withdraws `same_context`, so producers deliver again. Downgrading to an earlier schema 11 binary leaves the table unused.
+- Deliver and shadow keep separate bounded in-memory histories: each mode has its own 64 waiting-plan, 1024-address and 4096 remembered-call caps and counters, so a tool call can be planned once per mode, counters can differ between modes, and restart forgets both histories and counters. Deliver cookies are stored in the daemon's database (table `pull_cookies`, schema unchanged) keyed by address, actor and producer: at most 64 per address and 4096 in total, cleared ones included. An address over its bound evicts the oldest child-actor rows before any root row; beyond the overall bound the oldest rows go first. Nothing removes the cookies of an ended session: they stay until a bound evicts them. Context generations are kept in memory for at most 1024 addresses (the least-recently-used one is evicted when exceeded, so its cookies report `same_context: false`). Each start of a daemon with a deliver generation durably opens a new run, so after a restart every stored cookie reports `same_context: false` until a new commit. A start that cannot record the run still serves Push, but with all Pull (deliver and shadow) off until the next restart, and logs `pull_store_unavailable` with code `run`; an invalid Pull configuration still refuses to start, or turns Pull off for that one account of the system service. A system account keeps the table and the run counter in its own database. A daemon without a deliver generation writes neither. A cookie that cannot be read plans as absent and one that cannot be written stays unchanged (logged as `pull_store_unavailable`); a reply carrying Pull items without a matching `flushed` is logged as `pull_unconfirmed`. A producer's cookie is the only producer text stored; producers must not put prompt, path or tool content into it. `same_context` is true only while the stored cookie's binding epoch and context generation are current; a root `SessionStart` of any source starts a new generation in each mode. An `ok` reply's cookie is stored only after the hook confirms the flush of the reply that carried all its items, with the reply's digest checked on the authenticated channel, and only while the binding epoch, context generation and stored cookie version still match what the plan read; `Flushed` is only hook submission and never establishes host context observation or processing. An `empty` reply's cookie is stored at once at assembly while those values are unchanged; it remains even if the later reply fails or is unconfirmed. A producer failure or shadow plan stores no cookie for that producer, and an unconfirmed `ok` reply stores no `ok` cookie. Shadow requests omit `last_delivered` and shadow validation writes no cookies, though it keeps its bounded in-memory context generation and deduplication state; ordinary hook admission and Push can still write their usual state. Eviction forgets a cookie and a restart only withdraws `same_context`, so producers deliver again. Downgrading to an earlier schema 11 binary leaves the table unused.
 - Each producer gets one request line and end of input, must write exactly one LF-terminated reply line (no trailing bytes) and exit 0 within its deadline, and has stderr discarded. `serve_stdio` enforces the deadline by exiting with status `124` when it passes.
 - On a retry after a typed busy refusal, a hook adds optional `spent_ms` to its Pull offer: milliseconds on its own monotonic clock from the start of its first attempt to just before the new connection (saturating), retried only while one client operation timeout still permits the backoff. The daemon counts the plan from this connection's accept time plus `spent_ms`, subtracting that sum once from the event ceiling so it can only shrink the plan. An absent value is zero; a malformed or non-`u64` value invalidates the offer, so the hook is served without Pull. The first offer omits `spent_ms`, and older hooks are unchanged.
 - A daemon that does not understand `spent_ms` treats the retry offer as invalid and serves that hook without Pull. Plain hooks—earlier clients sending the full native payload and current reduced-payload hooks alike, including non-Pull fallbacks—repeat their request byte for byte with no `spent_ms`, so earlier refused-attempt time is not subtracted for them; their other behavior is unchanged.
 - A producer's request budget is its configured `deadline_ms` capped by what remains of the event ceiling after admission and planning; the daemon plans nothing with less than 100 ms left. On the hook, the plan's run deadline is counted from where unreported time begins—the first attempt's start, or the end of a retried offer's reported `spent_ms`—not from receipt of the plan. This clamps the runs for time spent connecting and waiting in the kernel listen queue before accept, which the daemon cannot see, without charging `spent_ms` twice; it also conservatively charges the daemon's own accept-to-plan time a second time (usually a few milliseconds, up to the busy grace while connections wait for a slot). At start each producer child's request `deadline_ms` is cut to the whole milliseconds left; the hook runs any plan with at least one whole millisecond left (even a configured plan shorter than the daemon's 100 ms floor), and only when no whole millisecond remains does no child start and every one report timed out at once with zero elapsed, so no cookie is written and the ordinary reply (including queued push frames) still follows. `pull_complete` is due `min(sent + plan deadline, adjusted budget end) + 250 ms`, where `sent` is when the daemon writes the plan and the adjusted budget end is this connection's accept time plus the event ceiling minus `spent_ms` (saturating at the accept time). A completion that arrives later is stale: the daemon may still read it within a further 1000 ms grace period, but it delivers nothing, writes no cookie and gets an ordinary empty `ok` reply. Before any reply is sent, a missing, malformed or foreign completion, or a hook that has already closed its connection, is abandoned the same way. Late or abandoned plans reserve no push frame, so queued push frames wait for a later hook; producer failures never hold back push frames.
 - A reserved push frame whose handoff deadline (`deadline_ms`, the attempt handoff TTL) has already passed when the reply is assembled is deferred as known_unsent with the local reason that the deadline elapsed before reply; the rest of the reply proceeds. Core records known_unsent and applies its ordinary settlement: the owned event generally returns to `unhanded` delivery with the retry delay, subject to existing newer-snapshot, retirement, refund and attempt-budget rules. Event custody expiry is separate: an event past `expires_at_ms` is not made eligible again; maintenance marks provably unsent expired events `expired` and moves possible-effect ones to review, so expiry never permits redelivery.
 - If the hook disconnects after push frames were reserved but before any reply byte is written, every remaining reserved frame is deferred as known_unsent with the local disconnect reason and nothing is written; the reply's `ok` pull cookies are not committed. The final reply is rendered before the last disconnect and `reply_by` checks, then written with counted progress: a write that accepts zero bytes before failing is the same no-progress case—no `inject` payload reaches the peer, remaining reserved frames are deferred known_unsent with the local no-byte reason, and `ok` pull cookies are not committed. Once any reply byte is accepted, a failed, partial or ambiguous write, or a missing or mismatched flush confirmation, is an unknown outcome: frames stay retained and are never resent automatically.
-- Distinct from individual frame deadlines and event expiry, a Pull plan's reply must start by `reply_by` (`budget_end + 250 ms`). After the completion's epoch read, the daemon checks `reply_by` and abandons the plan before reserving push frames if it has passed; this is before assembly, so no pull cookie is committed. After push reservation it checks again before sending any delivery bytes. If that post-reservation check fails, reserved push frames are deferred known_unsent, `ok` pull cookies are not committed, and an `empty` cookie already committed at assembly remains. In both cases no `inject` payload is sent; only an empty `ok` control reply is attempted, so this is distinct from the ambiguous-write outcome above.
-- After replying `inject`, while waiting for `Flushed`, the daemon consumes at most two byte-identical repeats of the accepted `pull_complete` line including its trailing LF on the same connection. Repeats produce no output, no second drain, no cookie change and no confirmation-deadline reset; all share the original absolute confirmation deadline. A third repeat, a foreign or conflicting completion, a mismatched `Flushed`, EOF or timeout leaves submitted frames unconfirmed (`OutcomeUnknown`) and commits no delivered-item cookie; an `empty` update already committed at assembly remains. There is no confirmation slot after `ok`, and a `pull_complete` on a fresh connection with no plan is refused. Wire shapes are unchanged; this is not retry advice or a durable replay path. System mode remains shadow-only.
+- Distinct from individual frame deadlines and event expiry, a Pull plan's reply must start by `reply_by` (`budget_end + 250 ms`, plus 3250 ms for a system plan that may drain Push through the coordinator). After the completion's epoch read, the daemon checks `reply_by` and abandons the plan before reserving push frames if it has passed; this is before assembly, so no pull cookie is committed. After push reservation it checks again before sending any delivery bytes. If that post-reservation check fails, reserved push frames are deferred known_unsent, `ok` pull cookies are not committed, and an `empty` cookie already committed at assembly remains. In both cases no `inject` payload is sent; only an empty `ok` control reply is attempted, so this is distinct from the ambiguous-write outcome above.
+- After replying `inject`, while waiting for `Flushed`, the daemon consumes at most two byte-identical repeats of the accepted `pull_complete` line including its trailing LF on the same connection. Repeats produce no output, no second drain, no cookie change and no confirmation-deadline reset; all share the original absolute confirmation deadline. A third repeat, a foreign or conflicting completion, a mismatched `Flushed`, EOF or timeout leaves submitted frames unconfirmed (`OutcomeUnknown`) and commits no delivered-item cookie; an `empty` update already committed at assembly remains. There is no confirmation slot after `ok`, and a `pull_complete` on a fresh connection with no plan is refused. Wire shapes are unchanged; this is not retry advice or a durable replay path.
+
+### Hook context limit
+
+Claude Code and Codex hand the model only a limited `additionalContext` from one
+hook command. They store longer text in a file and show its beginning and path
+instead, so the agent may never read the rest. Measured with the real CLIs
+against a local stand-in API, for all four Pull events:
+
+| Harness | Whole up to | Unit |
+|---|---|---|
+| Claude Code 2.1.332, 2.1.345, 2.1.354 | 10,000 | UTF-16 units (1 per Latin or Cyrillic letter, 2 per emoji) |
+| Codex 0.179.0 | 10,000 | UTF-8 bytes: the default `additionalContextLimit` of 2,500 tokens, 4 bytes each |
+
+The limit holds for each hook command on its own, so other hooks of the same
+event do not use it up. Bridge sends everything from one hook command, so it keeps
+each reply of these harnesses within 10,000 UTF-8 bytes, which fits both units.
+Other harnesses keep only the general reply bound.
+
+- Items come first, in producer order. A producer whose items do not fit whole
+  is dropped with code `dropped_budget`, and its cookie stays unchanged. Keep the
+  `max_bytes` of the producers of one event, plus 2 bytes per separator, within
+  10,000 to rule this out. `bridge doctor` warns (`pull.budget`) when producers
+  with one item each can exceed it; every further item needs 2 more bytes.
+- Push frames, with the recipient note, take what is left. A backlog is split
+  into frames of that size, and events that do not fit stay queued for the next
+  hook. When items alone leave no room for the next event, Bridge logs
+  `push_deferred` with code `beside_items`.
+- One event that is above the limit by itself is still delivered, but only in a
+  reply without anything else. The host then shows its beginning and the path of
+  the full text, and Bridge logs `hook_reply_oversized` with the size. While a
+  reply carries items, such an event waits and is logged as `push_deferred` with
+  code `larger_than_hook_reply`.
+- **Known limit:** items go first at every context point, and nothing bounds how
+  long an event can wait behind them. If producers fill the reply at every point,
+  an event that does not fit beside them is never sent through a hook; an event
+  above 10,000 bytes is never sent while any item is present. Bridge does not
+  drop an item to let it through, because a producer need not offer a dropped
+  item again (a session-start brief or a result for one tool call may have no
+  later event). Repeated `push_deferred` lines show this case; lower the
+  `max_bytes` of the producers of that event to make room. Messages taken by an
+  idle or running-turn owner route do not use the hook reply.
+
+A Codex hook whose own `additionalContextLimit` is set below 2,500 cuts replies
+that Bridge considers whole. Leave it unset for the Bridge hook.
+
+### OpenCode context
+
+Bridge's plugin can add Push and Pull context to completed tool results and to
+prompts of OpenCode 2.3.0 and 2.6.6, for root and child sessions. Three settings
+belong together:
+
+```toml
+# daemon configuration
+[[adapters.harnesses]]
+harness = "OpenCode"
+namespace = "opencode-main"
+inject = true
+message = true
+```
+
+```toml
+# pull configuration
+deliver_generations = [2]
+
+[harness.opencode]
+events = ["PostToolUse"]
+host_timeout_ms = { PostToolUse = 15000 }
+
+[[producer]]
+name = "agent-lsp"
+order = 50
+events = ["PostToolUse"]
+roles = ["root", "child"]
+tools.opencode = ["*"]
+fields = ["session_id", "tool_name", "tool_use_id"]
+deadline_ms = 11500
+max_bytes = 8192
+argv.opencode = ["/ABS/bin/agent-lsp", "hook", "bridge-pull"]
+```
+
+```json
+"options": {
+  "channel": "/ABS/state/native/c.sock",
+  "hookCommand": "/ABS/bridge/bin/bridge-hook",
+  "inject": { "timeoutMs": 15000, "pullGeneration": 2 }
+}
+```
+
+- `inject.timeoutMs` (1600–600000) is the native hook timeout: the plugin holds the
+  tool result or prompt at most that long, then kills the hook and changes nothing.
+  Set `host_timeout_ms` to the same value.
+- Keep the `UserPromptSubmit` budget well below 35 seconds, at 20000 ms or less.
+  A message that a native owner delivers becomes a prompt, and the owner can
+  answer only after that prompt's context point. Bridge gives the owner 35 seconds
+  for the whole exchange; a later answer leaves a delivered message as
+  `outcome_unknown`. `bridge doctor` warns (`pull.budget`,
+  `prompt_over_owner_exchange`) from the Pull file's `host_timeout_ms`; it cannot
+  read the plugin's `inject.timeoutMs`.
+- Upgrade in this order: first install the `bridge-hook` that `hookCommand` names,
+  then add `inject`. An older hook waits for the end of its input, which the plugin
+  keeps open for the confirmation, so every completed tool call and prompt would
+  wait for the full `timeoutMs`. To go back, remove `inject` first.
+- An interrupted or failed execution takes no more context: the plugin kills the
+  hooks of its pending tool results and changes nothing. A message whose reply had
+  not left Bridge stays queued; otherwise its outcome is unknown and it is not
+  sent again.
+- `inject.pullGeneration` is the hook-set generation; without it only Push context
+  is delivered. Without `inject` the plugin only observes, as before.
+- The plugin refuses `inject` on any other OpenCode version and with invalid values.
+- The OpenCode process needs an absolute `OPENCODE_DB`; without it Bridge does not
+  know the session's store and delivers nothing.
+- Session start, resume and compaction have no writable point in OpenCode and are
+  not supported. See [OpenCode context hooks](../crates/bridge-adapters/docs/producer-native-v1.md#opencode-context-hooks).
 
 ### Pull result log lines
 
@@ -681,7 +824,7 @@ The daemon writes one `pull_result` line per planned producer with `producer`,
 fields, so that shadow results can be compared with the context the direct hooks
 injected (see [the shadow report](qualification.md#pull-shadow-comparison-report)):
 
-- `session_digest`: the native root session (Claude Code) or thread (Codex) id;
+- `session_digest`: the native root session (Claude Code), thread (Codex) or own session (OpenCode) id;
 - `tool_use_digest`: the call id of a `PreToolUse` or `PostToolUse` event, else `none`;
 - `item_digests`: one digest per reply item text without its trailing
   whitespace, comma-separated in item order, or `none` without items.
@@ -776,15 +919,15 @@ socket) and `--daemon-config`.
 
 | Check | Meaning and action |
 | --- | --- |
-| `pull.config` | `not_configured`: no `[pull]`, Pull is off. `fail`: the daemon's own loader refuses the file (`reason` quotes no value), so the daemon would not start; fix the file. `warn`: valid, but no generation, event or producer can produce a plan. |
+| `pull.config` | `not_configured`: no `[pull]`, Pull is off. `fail`: the daemon's own loader refuses the file (`reason` quotes no value), so a standalone daemon would not start and a system account would run with Pull off; fix the file. `warn`: valid, but no generation, event or producer can produce a plan. |
 | `pull.producer.<name>` | Events, deadline, byte limit, cookie use and, per harness, whether the command passes the daemon's and the hook's trust rules. `fail`: install it at a canonical path, owned by the daemon user or root, not group- or world-writable and not setuid or setgid. |
-| `pull.budget` | Per harness event: the host timeout, the 1500 ms Bridge reserves and the rest for producers. `warn` when a `deadline_ms` exceeds that rest (the run is cut short) or the rest is smaller than the reserve. Raise the host hook timeout together with `host_timeout_ms`, or lower `deadline_ms`. |
+| `pull.budget` | Per harness event: the host timeout, the 1500 ms Bridge reserves and the rest for producers (`producer_ms`; `system_producer_ms` for an account of the Linux system service). `deadline_cut` and `system_deadline_cut` list the producers whose `deadline_ms` exceeds each rest, so their run is cut short. `warn` for a `deadline_cut`, for a `system_deadline_cut` when the running daemon reports a system account (`system_account`), or when `producer_ms` is smaller than the reserve. Raise the host hook timeout together with `host_timeout_ms`, or lower `deadline_ms`. Also per harness event: the producers' `max_bytes` with one separator between them (`item_bytes`) and the [hook context limit](#hook-context-limit) (`context_bytes`, `null` without one). `warn` when the items exceed it (`items_over_context`): lower `max_bytes`. `warn` too when an OpenCode `UserPromptSubmit` timeout is above 20000 ms (`prompt_over_owner_exchange`): see [OpenCode context](#opencode-context). |
 | `pull.build` | `fail`: `bridge-hook` of the active release and the running daemon are different builds, an unsupported pair; restart the daemon from the active release. `not_verified`: one of them cannot be read, or both are unlabelled `dev` builds. |
 | `pull.state` | What the running daemon reports: `off`, `shadow`, `deliver` or `store_unavailable`. `store_unavailable` is `fail`: repair the store and restart. A state that differs from the file is `warn`: restart the daemon. An older or unreachable daemon is `not_verified`. |
 
 Doctor does not read the host hook configuration, so neither `--pull-gen` nor
 the real host timeouts are checked, and no `ok` establishes live host behavior.
-The checks describe a standalone daemon; a system account accepts only shadow
-generations, which doctor does not check.
+For an account of the Linux system service, pass that account's own
+configurations; its worker answers `pull.state`.
 
 ## Environment

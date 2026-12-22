@@ -231,6 +231,7 @@ fn info(build: &str, state: &str) -> Option<DaemonInfo> {
     Some(DaemonInfo {
         build: Some(build.into()),
         pull: Some(state.into()),
+        system: None,
     })
 }
 
@@ -343,6 +344,9 @@ fn an_invalid_pull_file_fails_with_the_loaders_reason() {
         bridge_adapters::server::pull::PullConfig::load(&lab.root.join("etc/pull.toml"), uid)
             .unwrap_err();
     assert_eq!(config.detail["reason"], reason);
+    // A system account keeps running with Pull off.
+    let note = config.detail["note"].as_str().unwrap();
+    assert!(note.contains("Pull off"), "{note}");
     assert_eq!(doctor::exit_code(&checks), 2);
     assert!(!serde_json::to_string(&checks).unwrap().contains(SECRET));
 }
@@ -404,12 +408,71 @@ fn a_deadline_that_does_not_fit_the_host_timeout_warns() {
     assert_eq!(event["reserved_ms"], 1_500);
     assert_eq!(event["deadline_cut"], json!(["memory"]));
     assert_eq!(event["very_small"], true);
+    assert_eq!(event["system_producer_ms"], 0);
+    assert_eq!(event["system_deadline_cut"], json!(["memory"]));
     // A deadline that fits still warns for the small remainder only.
     lab.pull(2_000, 400, &lab.producer());
     let checks = lab.doctor();
     let event = &check(&checks, "pull.budget").detail["events"][0];
     assert_eq!(event["deadline_cut"], json!([]));
     assert_eq!(check(&checks, "pull.budget").status, "warn");
+}
+
+/// Producers whose items and separator together exceed one hook reply warn for
+/// the harness with that limit only, one byte above it.
+#[test]
+fn producers_above_the_hook_context_limit_warn() {
+    let lab = Lab::new(info(HOOK_BUILD, "deliver"));
+    let path = lab.root.join("etc/pull.toml");
+    for (second, status, over) in [(5_902, "ok", false), (5_903, "warn", true)] {
+        lab.pull(10_000, 2_000, &lab.producer());
+        let base = std::fs::read_to_string(&path).unwrap();
+        let program = lab.producer();
+        let program = program.display();
+        let command =
+            format!("argv.claude-code = [\"{program}\"]\nargv.opencode = [\"{program}\"]\n");
+        let text = format!(
+            "{base}argv.opencode = [\"{program}\"]\n\
+             [harness.opencode]\nevents = [\"UserPromptSubmit\"]\n\
+             host_timeout_ms = {{ UserPromptSubmit = 10000 }}\n\
+             [[producer]]\nname = \"nudge\"\norder = 2\nevents = [\"UserPromptSubmit\"]\n\
+             fields = [\"session_id\"]\ndeadline_ms = 2000\nmax_bytes = {second}\n{command}"
+        );
+        write(&path, &text, 0o600);
+        let checks = lab.doctor();
+        let budget = check(&checks, "pull.budget");
+        assert_eq!(budget.status, status, "{checks:?}");
+        let events = budget.detail["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        for event in events {
+            let limited = event["harness"] == "claude-code";
+            assert_eq!(event["item_bytes"], 4_096 + 2 + second);
+            assert_eq!(
+                event["context_bytes"],
+                if limited { json!(10_000) } else { json!(null) }
+            );
+            assert_eq!(event["items_over_context"], limited && over);
+        }
+    }
+}
+
+/// A deadline that only a system account cannot keep is always listed, and
+/// warns only when the running daemon reports that it serves such an account.
+#[test]
+fn a_deadline_cut_only_in_the_system_service_warns_for_its_accounts() {
+    for (system, status) in [(None, "ok"), (Some(true), "warn")] {
+        let daemon = info(HOOK_BUILD, "deliver").map(|info| DaemonInfo { system, ..info });
+        let lab = Lab::new(daemon);
+        lab.pull(9_000, 5_000, &lab.producer());
+        let checks = lab.doctor();
+        let budget = check(&checks, "pull.budget");
+        assert_eq!(budget.status, status);
+        assert_eq!(budget.detail["system_account"], system.is_some());
+        let event = &budget.detail["events"][0];
+        assert_eq!(event["system_producer_ms"], 4_250);
+        assert_eq!(event["deadline_cut"], json!([]));
+        assert_eq!(event["system_deadline_cut"], json!(["memory"]));
+    }
 }
 
 /// A daemon of another build fails; one that reports nothing is unknown.

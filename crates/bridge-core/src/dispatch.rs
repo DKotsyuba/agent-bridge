@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::framing::{
     MAX_FRAMED_BYTES, MAX_RECIPIENT_NOTE_BYTES, RecipientNote, compact_member_bytes,
-    frame_with_senders, framed_batch_bytes,
+    frame_with_senders, framed_batch_bytes, hook_context_bytes,
 };
 use crate::recovery::{bound_text, open_incident_in, record_evidence_row, resolve_hold_incidents};
 use crate::storage::{
@@ -89,6 +89,11 @@ const LIVE_RESUME_ROUTE: &str = "codex-live-resume:";
 /// Protected Codex MESSAGE route whose exact native owner decides wake-only
 /// eligibility at handoff. This tag does not attest an idle lifecycle.
 pub const CODEX_OWNER_RECHECK_ROUTE: &str = "codex-owner-recheck:";
+
+/// Tag core puts on the frozen proof of an urgent message reserved for a
+/// running recipient ([`Attestation::with_active_input`]). It carries no
+/// identity or authorization authority.
+pub const ACTIVE_INPUT_ROUTE: &str = "owner-active-input:";
 
 /// Matches an event (alias `e`) still owned by the current Codex owner recheck.
 pub(crate) const OWNER_RECHECK_IN_FLIGHT: &str =
@@ -312,6 +317,8 @@ pub struct Attestation {
     pub(crate) proof_ref: String,
     /// The selected carrier can render multiple keep-all members in one handoff.
     multi_event_frames: bool,
+    /// The proven native owner also accepts input for a running session.
+    active_input: bool,
 }
 
 impl Attestation {
@@ -358,6 +365,7 @@ impl Attestation {
             capabilities,
             proof_ref,
             multi_event_frames: false,
+            active_input: false,
         })
     }
 
@@ -367,6 +375,37 @@ impl Attestation {
     pub fn with_multi_event_frames(mut self, enabled: bool) -> Self {
         self.multi_event_frames = enabled;
         self
+    }
+
+    /// Lets an active recipient take urgent messages on the message path.
+    ///
+    /// Only a protected adapter can opt in, after proving a live native owner
+    /// that accepts input for a running session. Other message work keeps
+    /// waiting for an idle recipient. Without an active lifecycle this changes
+    /// nothing.
+    pub fn with_active_input(mut self, enabled: bool) -> Self {
+        self.active_input = enabled;
+        self
+    }
+
+    /// Whether the adapter opted this route into active input.
+    pub fn active_input(&self) -> bool {
+        self.active_input
+    }
+
+    /// Whether this is a running recipient whose owner accepts input now.
+    pub(crate) fn takes_active_input(&self) -> bool {
+        self.active_input && self.lifecycle == Lifecycle::Active
+    }
+
+    /// The urgent-only view of a running recipient, under its own route tag.
+    ///
+    /// It replaces a Codex recheck tag, so the recheck timer and its wake-only
+    /// rule never apply to this route.
+    fn active_input_route(&self) -> Self {
+        let mut route = self.clone();
+        route.proof_ref = format!("{ACTIVE_INPUT_ROUTE}{}", binding_proof(&self.proof_ref));
+        route
     }
 
     /// Whether the protected adapter opted this route into keep-all framing.
@@ -403,6 +442,14 @@ impl Attestation {
     pub fn proof_ref(&self) -> &str {
         &self.proof_ref
     }
+}
+
+/// Strips the owner route tag, leaving the adapter's own binding reference.
+fn binding_proof(proof_ref: &str) -> &str {
+    [ACTIVE_INPUT_ROUTE, CODEX_OWNER_RECHECK_ROUTE]
+        .into_iter()
+        .find_map(|route| proof_ref.strip_prefix(route))
+        .unwrap_or(proof_ref)
 }
 
 /// The capability that owns one attempt's transitions.
@@ -460,6 +507,10 @@ pub struct AttemptRecord {
     /// Presentation line attached by the delivering daemon, outside the durable fence.
     #[serde(skip)]
     pub recipient_note: Option<RecipientNote>,
+    /// Producer scope that can retire the first member, if it was published in
+    /// one. Kept in memory for the owner route and never serialized.
+    #[serde(skip)]
+    pub delivery_scope: Option<String>,
     /// Absolute deadline after which a silent `invoking` attempt becomes
     /// an unknown outcome (Unix epoch milliseconds).
     pub deadline_ms: u64,
@@ -482,6 +533,18 @@ pub struct AttemptRecord {
 }
 
 impl AttemptRecord {
+    /// Whether this urgent message was reserved for a running recipient.
+    pub fn active_input(&self) -> bool {
+        self.proof_ref.starts_with(ACTIVE_INPUT_ROUTE)
+    }
+
+    /// Whether `proof_ref` names the binding this attempt was reserved under,
+    /// ignoring the owner route tag of an active-input reservation.
+    pub fn same_binding(&self, proof_ref: &str) -> bool {
+        self.proof_ref == proof_ref
+            || (self.active_input() && binding_proof(&self.proof_ref) == binding_proof(proof_ref))
+    }
+
     /// Returns recipient text, omitting the note if the frame has no room for it.
     pub fn recipient_text(&self) -> std::borrow::Cow<'_, str> {
         self.recipient_note
@@ -739,13 +802,44 @@ const RESUME_HISTORY_GATE: &str = " AND NOT EXISTS (
     WHERE am.publisher_id=e.publisher_id AND am.event_id=e.event_id
       AND a.note LIKE 'resume_accepted_no_message:%')";
 
+/// Urgent messages whose active-input backoff has elapsed.
+///
+/// An active-input attempt that ends unsent or is released is refunded, so the
+/// event's own retry count and time cannot slow it down, and that time would also
+/// delay the other routes. The delay is derived from those attempts under the
+/// current endpoint epoch instead: it doubles from [`RETRY_BASE_MS`] up to
+/// [`OWNER_RECHECK_MS`] and applies to this route only.
+fn active_input_ready() -> String {
+    format!(
+        "e.mode = 'message' AND e.urgent = 1 AND ?2 >= COALESCE((
+             SELECT MAX(a.updated_ms)
+                    + MIN({OWNER_RECHECK_MS}, {RETRY_BASE_MS} << MIN(COUNT(*) - 1, 6))
+             FROM attempt_members am
+             JOIN attempts a ON a.attempt_seq = am.attempt_seq
+             JOIN bindings b ON b.recipient = a.recipient AND b.endpoint_epoch = a.endpoint_epoch
+             WHERE am.publisher_id = e.publisher_id AND am.event_id = e.event_id
+               AND a.state IN ('known_unsent','closed')
+               AND a.proof_ref GLOB '{ACTIVE_INPUT_ROUTE}*'), 0)"
+    )
+}
+
 /// Selects normal modes and admits urgent work only on its qualified path.
-fn path_modes(mode: EffectiveMode, attestation: &Attestation, tool_boundary: bool) -> &'static str {
+///
+/// The predicate may use `?2`, the current time. The Codex recheck of an owner
+/// that accepts active input leaves urgent messages to that route, so a refused
+/// one is not also sent as a recheck.
+fn path_modes(mode: EffectiveMode, attestation: &Attestation, tool_boundary: bool) -> String {
     match mode {
         EffectiveMode::Inject if tool_boundary => "(e.urgent = 1 OR e.mode IN ('inject','auto'))",
         EffectiveMode::Inject => "e.mode IN ('inject','auto')",
         EffectiveMode::Message if attestation.lifecycle == Lifecycle::Inactive => {
             "e.mode IN ('message','auto')"
+        }
+        EffectiveMode::Message if attestation.proof_ref.starts_with(ACTIVE_INPUT_ROUTE) => {
+            return active_input_ready();
+        }
+        EffectiveMode::Message if attestation.takes_active_input() => {
+            "e.mode IN ('message','auto') AND e.urgent = 0"
         }
         EffectiveMode::Message if owner_recheck(attestation) => "e.mode IN ('message','auto')",
         EffectiveMode::Message if attestation.capabilities.inject => {
@@ -753,6 +847,7 @@ fn path_modes(mode: EffectiveMode, attestation: &Attestation, tool_boundary: boo
         }
         EffectiveMode::Message => "e.mode = 'message'",
     }
+    .into()
 }
 
 /// Recognizes a conditional handoff on a verified live Codex owner route.
@@ -963,14 +1058,10 @@ pub(crate) fn set_hold(
     Ok(())
 }
 
-/// Opens or checks a durable owner hold before attempting a wake-only handoff.
-/// The caller advances the timestamp only when actually reserving a recheck.
-fn owner_recheck_hold(
-    tx: &Connection,
-    recipient: &str,
-    now_ms: u64,
-) -> Result<(String, bool), CoreError> {
-    let existing: Option<(String, i64)> = tx
+/// Reads the owner hold of a recipient: its reason and the time of its last
+/// recheck. Holds with any other reason are not owner holds.
+fn owner_hold(tx: &Connection, recipient: &str) -> Result<Option<(String, u64)>, CoreError> {
+    let row: Option<(String, i64)> = tx
         .query_row(
             "SELECT reason, updated_ms FROM recipient_holds WHERE recipient=?1
              AND reason IN (?2,?3,?4)",
@@ -983,11 +1074,38 @@ fn owner_recheck_hold(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some((reason, last)) = existing {
-        return Ok((
-            reason,
-            now_ms.saturating_sub(from_sql(last)?) >= OWNER_RECHECK_MS,
-        ));
+    row.map(|(reason, last)| Ok((reason, from_sql(last)?)))
+        .transpose()
+}
+
+/// Shows the reason an owner refused active input. The timer of an existing
+/// owner hold belongs to the recheck of other work, so it is not restarted.
+fn refuse_active_input(
+    tx: &Connection,
+    recipient: &str,
+    reason: &str,
+    now_ms: u64,
+) -> Result<(), CoreError> {
+    let existing = owner_hold(tx, recipient)?;
+    set_hold(tx, recipient, Some(reason), now_ms)?;
+    if let Some((_, last)) = existing {
+        tx.execute(
+            "UPDATE recipient_holds SET updated_ms = ?1 WHERE recipient = ?2",
+            params![to_sql(last)?, recipient],
+        )?;
+    }
+    Ok(())
+}
+
+/// Opens or checks a durable owner hold before attempting a wake-only handoff.
+/// The caller advances the timestamp only when actually reserving a recheck.
+fn owner_recheck_hold(
+    tx: &Connection,
+    recipient: &str,
+    now_ms: u64,
+) -> Result<(String, bool), CoreError> {
+    if let Some((reason, last)) = owner_hold(tx, recipient)? {
+        return Ok((reason, now_ms.saturating_sub(last) >= OWNER_RECHECK_MS));
     }
     set_hold(tx, recipient, Some(OWNER_NOT_IDLE), now_ms)?;
     Ok((OWNER_NOT_IDLE.into(), false))
@@ -1190,15 +1308,20 @@ pub(crate) fn load_attempt(
     };
     let mut members_statement = connection.prepare(
         "SELECT member.publisher_id, member.event_id, member.envelope_hash,
-                CASE WHEN member.ordinal = 0 THEN event.accepted_at_ms END
+                CASE WHEN member.ordinal = 0 THEN event.accepted_at_ms END,
+                CASE WHEN member.ordinal = 0 THEN NULLIF(event.delivery_scope_key, '') END
          FROM attempt_members member LEFT JOIN events event USING (publisher_id, event_id)
          WHERE member.attempt_seq = ?1 ORDER BY member.ordinal",
     )?;
     let mut head_accepted_at = None;
+    let mut delivery_scope = None;
     let members: Vec<MemberRef> = members_statement
         .query_map(params![to_sql(attempt_seq)?], |row| {
             if let Some(accepted) = row.get::<_, Option<i64>>(3)? {
                 head_accepted_at = Some(accepted);
+            }
+            if let Some(scope) = row.get(4)? {
+                delivery_scope = Some(scope);
             }
             Ok(MemberRef {
                 publisher: row.get(0)?,
@@ -1225,6 +1348,7 @@ pub(crate) fn load_attempt(
         members,
         manifest,
         recipient_note: None,
+        delivery_scope,
         deadline_ms: from_sql(deadline)?,
         lease_expires_ms: lease.map(from_sql).transpose()?,
         recheck_ms: recheck.map(from_sql).transpose()?,
@@ -1304,6 +1428,8 @@ pub(crate) fn release_reservation(
 
 /// Finds a managed original's exhausted no-message or released-reservation
 /// budget for an epoch. Existing history is read without modification.
+/// Active-input attempts never count: an urgent message stays available to the
+/// other routes however often that one fails.
 fn managed_epoch_exhausted(
     tx: &Connection,
     publisher: &str,
@@ -1327,6 +1453,7 @@ fn managed_epoch_exhausted(
                            AND e.event_id=am.event_id AND e.attempt_seq=am.attempt_seq
                            AND e.tier='known_unsent')))
                    AND m.feedback_sender IS NOT NULL AND m.outcome='active'
+                   AND a.proof_ref NOT GLOB ?10
                    AND NOT (a.state='known_unsent' AND a.proof_ref GLOB ?6
                      AND COALESCE(a.note, '') IN (?7,?8,?9))
                  ORDER BY am.attempt_seq DESC LIMIT 1 OFFSET ?5",
@@ -1336,6 +1463,7 @@ fn managed_epoch_exhausted(
                     format!("known_unsent: deferred; {OWNER_NOT_IDLE}"),
                     format!("known_unsent: deferred; {OWNER_AWAITING_INPUT}"),
                     format!("known_unsent: deferred; {OWNER_FINISHED}"),
+                    format!("{ACTIVE_INPUT_ROUTE}*"),
                 ],
                 |row| row.get(0),
             )
@@ -1347,15 +1475,16 @@ fn managed_epoch_exhausted(
     Ok(None)
 }
 
-/// Clears a path's hold unless a hook leaves message work waiting, including
-/// candidates in retry backoff and work owned by a current owner recheck.
+/// Clears a path's hold unless a hook or active input (`keep_message_work`)
+/// leaves message work waiting, including candidates in retry backoff and work
+/// owned by a current owner recheck.
 fn clear_path_hold(
     tx: &Connection,
     recipient: &str,
-    mode: EffectiveMode,
+    keep_message_work: bool,
     now_ms: u64,
 ) -> Result<(), CoreError> {
-    if mode == EffectiveMode::Inject {
+    if keep_message_work {
         let waiting: bool = tx.query_row(
             &format!(
                 "SELECT EXISTS (SELECT 1 FROM events e
@@ -1382,6 +1511,8 @@ fn clear_path_hold(
 /// Shared by [`Storage::reserve_next`] and [`Storage::drain_inject`]; see
 /// the former for the full rules. Reconciles obsolete snapshots before
 /// looking for eligible work, including old rows returned by a reservation.
+/// A frame takes no second event that would bring it, with its note, above
+/// `frame_limit` bytes.
 fn reserve_in(
     tx: &Connection,
     attestation: &Attestation,
@@ -1389,7 +1520,7 @@ fn reserve_in(
     now_ms: u64,
     timing: &DispatchTiming,
     tool_boundary: bool,
-    (note_bytes, split): (usize, &mut bool),
+    (note_bytes, frame_limit, split): (usize, usize, &mut bool),
 ) -> Result<Selection, CoreError> {
     if note_bytes > MAX_RECIPIENT_NOTE_BYTES {
         return Err(CoreError::InvalidEnvelope(
@@ -1407,6 +1538,9 @@ fn reserve_in(
         } else {
             ""
         };
+    let active_input =
+        mode == EffectiveMode::Message && attestation.proof_ref.starts_with(ACTIVE_INPUT_ROUTE);
+    let keep_message_work = mode == EffectiveMode::Inject || active_input;
     let hold = gate(tx, attestation, mode)?;
     if let Some(reason) = hold {
         let waiting: bool = tx.query_row(
@@ -1423,7 +1557,7 @@ fn reserve_in(
             set_hold(tx, &recipient, Some(&reason), now_ms)?;
             return Ok(Selection::Held(reason));
         }
-        clear_path_hold(tx, &recipient, mode, now_ms)?;
+        clear_path_hold(tx, &recipient, keep_message_work, now_ms)?;
         return Ok(Selection::Idle);
     }
 
@@ -1459,7 +1593,7 @@ fn reserve_in(
             .optional()?;
         let Some((publisher, event, policy_class, scope, lineage_key, urgent)) = head else {
             if !conditional_owner {
-                clear_path_hold(tx, &recipient, mode, now_ms)?;
+                clear_path_hold(tx, &recipient, keep_message_work, now_ms)?;
             }
             return Ok(Selection::Idle);
         };
@@ -1646,7 +1780,7 @@ fn reserve_in(
                     members.len() + 1,
                     compact_bytes + member_bytes,
                     note_bytes,
-                ) > MAX_FRAMED_BYTES
+                ) > frame_limit
                     || references + reference_bytes > MEMBER_REFERENCE_BYTES)
             {
                 *split = true;
@@ -1659,7 +1793,7 @@ fn reserve_in(
         if (!keep_all_backlog || members.len() == 1)
             && frame_with_senders(members.iter().map(FramedMember::render_input))
                 .map_or(true, |frame| {
-                    members.len() > 1 && frame.len() + note_bytes > MAX_FRAMED_BYTES
+                    members.len() > 1 && frame.len() + note_bytes > frame_limit
                 })
         {
             if members.len() == 1 {
@@ -1783,8 +1917,9 @@ fn reserve_in(
     }
     if let Some(reason) = owner_hold_reason {
         set_hold(tx, &recipient, Some(&reason), now_ms)?;
-    } else {
-        clear_path_hold(tx, &recipient, mode, now_ms)?;
+    } else if !active_input {
+        // An active-input hold keeps its age until the owner takes the message.
+        clear_path_hold(tx, &recipient, keep_message_work, now_ms)?;
     }
     let record = load_attempt(tx, attempt_seq)?
         .ok_or_else(|| corrupt("a freshly inserted attempt disappeared".into()))?;
@@ -1922,15 +2057,42 @@ impl Storage {
     ) -> Result<Selection, CoreError> {
         timing.validate()?;
         let tx = self.begin()?;
-        let selection = reserve_in(
-            &tx,
-            attestation,
-            mode,
-            now_ms,
-            timing,
-            true,
-            (note_bytes, &mut false),
-        )?;
+        let reserve = |view: &Attestation| {
+            reserve_in(
+                &tx,
+                view,
+                mode,
+                now_ms,
+                timing,
+                true,
+                (note_bytes, MAX_FRAMED_BYTES, &mut false),
+            )
+        };
+        let selection = if mode == EffectiveMode::Message && attestation.takes_active_input() {
+            let mut selection = reserve(&attestation.active_input_route())?;
+            // Other message work follows the rules of an owner without active
+            // input: the Codex recheck, or waiting for idle.
+            if selection == Selection::Idle && owner_recheck(attestation) {
+                selection = reserve(attestation)?;
+            }
+            match selection {
+                Selection::Idle => {
+                    let recipient = attestation.address.to_canonical_string();
+                    if crate::recovery::message_work_waiting(&tx, &recipient, now_ms)? {
+                        Selection::Held(owner_recheck_hold(&tx, &recipient, now_ms)?.0)
+                    } else {
+                        // A recheck in flight still owns its hold and timer.
+                        if !owner_recheck(attestation) {
+                            set_hold(&tx, &recipient, None, now_ms)?;
+                        }
+                        Selection::Idle
+                    }
+                }
+                selected => selected,
+            }
+        } else {
+            reserve(attestation)?
+        };
         tx.commit()?;
         Ok(selection)
     }
@@ -1975,7 +2137,7 @@ impl Storage {
             now_ms,
             timing,
             tool_boundary,
-            (note_bytes, &mut false),
+            (note_bytes, MAX_FRAMED_BYTES, &mut false),
         )?;
         let selection = match selection {
             Selection::Attempt(mut record) => {
@@ -2122,7 +2284,8 @@ impl Storage {
     }
 
     /// Drains hook frames while their twice-escaped size (with the note
-    /// budget) stays within `hook_budget` and the coordinator record bound.
+    /// budget) stays within `hook_budget` and the coordinator record bound,
+    /// and the reply's text within the harness's [`hook_context_bytes`].
     fn drain_hook_frames_within(
         &mut self,
         attestation: &Attestation,
@@ -2145,6 +2308,12 @@ impl Storage {
     }
 
     /// Selects and commits all invoking frames inside the caller's validated transaction.
+    ///
+    /// Whatever `hook_budget` leaves out of the whole hook reply is context
+    /// assembled outside custody, at four wire bytes per byte of text. An event
+    /// that does not fit beside that context stays queued and is logged as
+    /// `push_deferred`; one too large for any reply of its harness goes out only
+    /// in a reply of its own. Nothing bounds how many replies can defer it.
     fn drain_hook_frames_in(
         mut tx: Transaction<'_>,
         attestation: &Attestation,
@@ -2154,10 +2323,13 @@ impl Storage {
         note_bytes: usize,
         hook_budget: usize,
     ) -> Result<Vec<AttemptRecord>, CoreError> {
+        let ceiling = hook_context_bytes(attestation.address.harness).unwrap_or(usize::MAX);
+        let mut context_bytes = (HOOK_CONTEXT_WIRE_BYTES - hook_budget).div_ceil(4);
         let mut records = Vec::new();
         let mut hook_bytes = 0;
         let mut ipc_bytes = 0;
         loop {
+            let room = ceiling.saturating_sub(context_bytes).min(MAX_FRAMED_BYTES);
             let mut split = false;
             let savepoint = tx.savepoint()?;
             let selection = reserve_in(
@@ -2167,7 +2339,7 @@ impl Storage {
                 now_ms,
                 timing,
                 tool_boundary,
-                (note_bytes, &mut split),
+                (note_bytes, room, &mut split),
             )?;
             let Selection::Attempt(mut record) = selection else {
                 savepoint.commit()?;
@@ -2181,14 +2353,33 @@ impl Storage {
             let record_bytes = serde_json::to_vec(&record)
                 .expect("a validated attempt record is serializable")
                 .len();
-            // Each note byte can expand to at most four bytes across two JSON
-            // encodings. IPC carries only the frozen source content.
-            let note_wire_bytes = if record.manifest.len() + note_bytes <= MAX_FRAMED_BYTES {
-                note_bytes * 4
+            let frame_note = if record.manifest.len() + note_bytes <= MAX_FRAMED_BYTES {
+                note_bytes
             } else {
                 0
             };
-            let hook_frame_bytes = encoded * 2 + note_wire_bytes;
+            let frame_bytes = record.manifest.len() + frame_note;
+            if frame_bytes > room && context_bytes > 0 {
+                // With no frame taken yet, only context assembled outside
+                // custody is in the way; a frame behind another is an ordinary
+                // backlog split and is not logged.
+                let code = if frame_bytes > ceiling {
+                    Some("larger_than_hook_reply")
+                } else {
+                    records.is_empty().then_some("beside_items")
+                };
+                if let Some(code) = code {
+                    crate::service::log_event(
+                        "warn",
+                        "push_deferred",
+                        &[("code", code), ("bytes", &frame_bytes.to_string())],
+                    );
+                }
+                break;
+            }
+            // Each note byte can expand to at most four bytes across two JSON
+            // encodings. IPC carries only the frozen source content.
+            let hook_frame_bytes = encoded * 2 + frame_note * 4;
             if hook_bytes + hook_frame_bytes > hook_budget
                 || ipc_bytes + record_bytes > HOOK_RECORD_WIRE_BYTES
             {
@@ -2198,6 +2389,7 @@ impl Storage {
             record.state = AttemptState::Invoking;
             record.lease_expires_ms = None;
             savepoint.commit()?;
+            context_bytes += frame_bytes;
             hook_bytes += hook_frame_bytes;
             ipc_bytes += record_bytes;
             records.push(*record);
@@ -2257,13 +2449,28 @@ impl Storage {
                 "the attested endpoint no longer matches the reserved address or epoch".into(),
             );
         }
-        if [LIVE_RESUME_ROUTE, CODEX_OWNER_RECHECK_ROUTE]
-            .into_iter()
-            .any(|prefix| {
-                record.proof_ref.starts_with(prefix) != attestation.proof_ref.starts_with(prefix)
-            })
-            || (record.proof_ref.starts_with(CODEX_OWNER_RECHECK_ROUTE)
-                && (!owner_recheck(attestation) || record.proof_ref != attestation.proof_ref))
+        let active_input = record.active_input() && attestation.takes_active_input();
+        let route = active_input.then(|| attestation.active_input_route());
+        let attestation = route.as_ref().unwrap_or(attestation);
+        // Work selected for an idle recipient never enters a running turn.
+        if !active_input
+            && record.effective_mode == EffectiveMode::Message
+            && attestation.takes_active_input()
+            && !record.proof_ref.starts_with(CODEX_OWNER_RECHECK_ROUTE)
+        {
+            return release(tx, OWNER_NOT_IDLE.into());
+        }
+        if [
+            LIVE_RESUME_ROUTE,
+            CODEX_OWNER_RECHECK_ROUTE,
+            ACTIVE_INPUT_ROUTE,
+        ]
+        .into_iter()
+        .any(|prefix| {
+            record.proof_ref.starts_with(prefix) != attestation.proof_ref.starts_with(prefix)
+        }) || (record.proof_ref.starts_with(CODEX_OWNER_RECHECK_ROUTE)
+            && (!owner_recheck(attestation) || record.proof_ref != attestation.proof_ref))
+            || (active_input && record.proof_ref != attestation.proof_ref)
         {
             return release(
                 tx,
@@ -2303,6 +2510,7 @@ impl Storage {
             && record.requested_mode == Mode::Auto
             && attestation.lifecycle != Lifecycle::Inactive
             && !owner_recheck(attestation)
+            && !active_input
         {
             return release(
                 tx,
@@ -2312,6 +2520,7 @@ impl Storage {
         if record.effective_mode == EffectiveMode::Message
             && record.granted == "message"
             && !owner_recheck(attestation)
+            && !active_input
             && attestation.lifecycle == Lifecycle::Active
             && attestation.capabilities.inject
             && tx.query_row(
@@ -2659,7 +2868,7 @@ impl Storage {
 /// only while this attempt still owns that member, and only
 /// closes incidents that this attempt raised. The attempt row and evidence
 /// are retained; a confirmed resume uses a distinct note, not a no-effect tier.
-/// A correlated owner lifecycle refusal keeps the recheck hold visible.
+/// A correlated owner lifecycle refusal keeps the owner hold visible.
 pub(crate) fn apply_outcome(
     tx: &Transaction<'_>,
     record: &AttemptRecord,
@@ -2670,7 +2879,7 @@ pub(crate) fn apply_outcome(
     let now = to_sql(now_ms)?;
     let resumed = matches!(&outcome, Outcome::ResumeAcceptedNoMessage { .. });
     let conditional_owner = record.proof_ref.starts_with(CODEX_OWNER_RECHECK_ROUTE);
-    let owner_hold = if conditional_owner {
+    let owner_hold = if conditional_owner || record.active_input() {
         match &outcome {
             Outcome::DeferredKnownUnsent { evidence } if evidence == OWNER_NOT_IDLE => {
                 Some(OWNER_NOT_IDLE)
@@ -2831,12 +3040,16 @@ pub(crate) fn apply_outcome(
             owned_members.push(member);
         }
     }
-    let current_owner_recheck = conditional_owner
+    let current_owner_attempt = (conditional_owner || record.active_input())
         && record.state == AttemptState::Invoking
         && !owned_members.is_empty()
         && stored_epoch(tx, &record.fence.recipient)? == Some(record.fence.endpoint_epoch);
-    if current_owner_recheck && state != AttemptState::KnownUnsent {
-        set_hold(tx, &record.fence.recipient, None, now_ms)?;
+    if current_owner_attempt && state != AttemptState::KnownUnsent {
+        if conditional_owner {
+            set_hold(tx, &record.fence.recipient, None, now_ms)?;
+        } else {
+            clear_path_hold(tx, &record.fence.recipient, true, now_ms)?;
+        }
     }
     match state {
         AttemptState::NativeAccepted => {
@@ -2909,9 +3122,13 @@ pub(crate) fn apply_outcome(
                 resumed,
             )?;
             if let Some(reason) = owner_hold
-                && current_owner_recheck
+                && current_owner_attempt
             {
-                set_hold(tx, &record.fence.recipient, Some(reason), now_ms)?;
+                if record.active_input() {
+                    refuse_active_input(tx, &record.fence.recipient, reason, now_ms)?;
+                } else {
+                    set_hold(tx, &record.fence.recipient, Some(reason), now_ms)?;
+                }
             }
             resolve_attempt_incidents(
                 tx,
@@ -3032,6 +3249,8 @@ fn resolve_attempt_incidents(
 /// accepted resumes refund their respective charge without clearing history.
 /// Confirmed owner lifecycle refusals and accepted resumes refund managed
 /// originals as well.
+/// Every active-input attempt returned here is deferred and refunded, whatever
+/// its reason, and delays neither the other routes nor their budgets.
 /// Immutable attempt history and retirement fences remain. A replaced snapshot
 /// is superseded instead of retried when no historical effect is possible.
 fn return_unsent(
@@ -3042,6 +3261,11 @@ fn return_unsent(
     refund_managed: bool,
     resumed: bool,
 ) -> Result<(), CoreError> {
+    // Active input is an extra route: an attempt on it that is provably unsent,
+    // for any reason, is deferred and charges no retry or send budget.
+    let active_input = record.active_input();
+    let deferred = deferred || active_input;
+    let refund_managed = refund_managed || active_input;
     for member in &record.members {
         let row: Option<(i64, bool, bool, bool)> = tx
             .query_row(
@@ -3221,6 +3445,10 @@ fn return_unsent(
                                     .is_some_and(|epoch| epoch > record.fence.endpoint_epoch)
                             {
                                 RETRY_BASE_MS
+                            } else if active_input {
+                                // `active_input_ready` delays the owner route
+                                // alone; the other routes may take the event now.
+                                0
                             } else {
                                 retry_delay_ms(attempts)
                             }

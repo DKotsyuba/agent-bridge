@@ -52,8 +52,9 @@ pub mod pull;
 use bridge_core::dispatch::{
     AttemptFence, AttemptRecord, Attestation, DispatchTiming, Outcome, lock_storage,
 };
+use bridge_core::framing::hook_context_bytes;
 use bridge_core::recovery::EvidenceTier;
-use bridge_core::service::{current_unix_millis, log_event};
+use bridge_core::service::{DaemonInfo, current_unix_millis, log_event};
 use bridge_core::{Harness, Storage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -249,9 +250,7 @@ pub trait DeliverySink: Send + Sync {
     /// Like [`DeliverySink::drain_hook`], but leaves `reserved_wire_bytes` of
     /// the bounded hook reply to opt-in pull items. A sink without such a
     /// budget selects nothing then, so every frame stays queued for a later
-    /// hook. System channels accept shadow Pull only, and shadow never
-    /// produces a nonzero reservation; `RemoteDelivery` still forwards a
-    /// reservation when it is given one.
+    /// hook.
     fn drain_hook_reserving(
         &self,
         attestation: &Attestation,
@@ -776,11 +775,29 @@ impl ChannelServer {
         pull: Option<pull::PullConfig>,
     ) -> std::io::Result<ChannelServer> {
         let delivery = Arc::new(LocalDelivery::new(Arc::clone(&custody)));
-        // Pull is optional: a store that cannot record the run must not take
-        // Push down with it.
+        let pull = pull.map(|config| pull::PullState::new(config, Arc::clone(&custody)));
+        Self::start_with_delivery(socket, registry, custody, timing, delivery, pull)
+    }
+
+    /// Starts the channel with an explicit delivery boundary, local producer
+    /// custody and the Pull state built over that custody, if configured. A
+    /// state that could not be built is logged and serves without Pull: a store
+    /// that cannot record the run must not take Push down with it.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an unsafe endpoint or any restored binding that cannot be recorded.
+    pub(crate) fn start_with_delivery(
+        socket: &Path,
+        registry: Arc<Mutex<Registry>>,
+        custody: Arc<dyn Custody>,
+        timing: DispatchTiming,
+        delivery: Arc<dyn DeliverySink>,
+        pull: Option<Result<pull::PullState, String>>,
+    ) -> std::io::Result<ChannelServer> {
         let configured = pull.is_some();
-        let pull = pull.and_then(|config| {
-            pull::PullState::new(config, Arc::clone(&custody))
+        let pull = pull.and_then(|state| {
+            state
                 .inspect_err(|_| {
                     log_event("warn", "pull_store_unavailable", &[("code", "run")]);
                 })
@@ -813,48 +830,18 @@ impl ChannelServer {
         }
     }
 
-    /// Starts the channel with an explicit delivery boundary and local producer custody.
-    ///
-    /// # Errors
-    ///
-    /// Refuses an unsafe endpoint or any restored binding that cannot be recorded.
-    pub fn start_with_delivery(
-        socket: &Path,
-        registry: Arc<Mutex<Registry>>,
-        custody: Arc<dyn Custody>,
-        timing: DispatchTiming,
-        delivery: Arc<dyn DeliverySink>,
-    ) -> std::io::Result<ChannelServer> {
-        Self::start_limited(
-            socket,
-            registry,
-            custody,
-            timing,
-            delivery,
-            Limits::DEFAULT,
-            None,
-        )
-    }
-
-    /// Starts the account channel with remote delivery and validated shadow state.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn start_system_shadow(
-        socket: &Path,
-        registry: Arc<Mutex<Registry>>,
-        custody: Arc<dyn Custody>,
-        timing: DispatchTiming,
-        delivery: Arc<dyn DeliverySink>,
-        pull: Arc<pull::PullState>,
-    ) -> std::io::Result<ChannelServer> {
-        Self::start_limited(
-            socket,
-            registry,
-            custody,
-            timing,
-            delivery,
-            Limits::DEFAULT,
-            Some(pull),
-        )
+    /// What the daemon serving this channel reports about itself: its release
+    /// identity and [`Self::pull_state`].
+    pub fn daemon_info(&self) -> DaemonInfo {
+        DaemonInfo {
+            build: Some(format!(
+                "{}+{}",
+                env!("CARGO_PKG_VERSION"),
+                option_env!("BRIDGE_BUILD_LABEL").unwrap_or("dev")
+            )),
+            pull: Some(self.pull_state().into()),
+            system: None,
+        }
     }
 
     /// Starts the channel with explicit connection limits, so a test can
@@ -1470,9 +1457,10 @@ fn serve_hook(
 /// Replies to an admitted hook after its pull step: pulled items, then the
 /// push frames drained at a context point with inject granted, in one reply
 /// whose matching flush confirmation decides every frame's outcome and the
-/// pulled cookies. An abandoned standalone plan reserves nothing. An exchanged
-/// system shadow plan can drain Push while the peer and host window allow it. Frames past their
-/// deadline, or whose hook left before any reply byte was written, are
+/// pulled cookies. An abandoned plan reserves nothing. An exchanged system
+/// shadow plan can drain Push while the peer and host window allow it, and a
+/// system deliver reply too late for the drain RPC carries its items alone.
+/// Frames past their deadline, or whose hook left before any reply byte was written, are
 /// recorded known unsent and stay queued. So are the frames of a pulled reply
 /// that would start after its plan's safe reply time: that hook gets `ok`,
 /// and its pulled items are skipped without a cookie write. The reply is
@@ -1531,17 +1519,24 @@ fn reply_hook(
             // keep their share of the bounded hook reply.
             let now = current_unix_millis();
             let tool_boundary = admission.kind == crate::registry::HookKind::PostToolUse;
-            let drained = match pulled.as_ref().map_or(0, pull::Pulled::reserved_wire_bytes) {
-                0 => state
-                    .delivery
-                    .drain_hook(attestation, now, &state.timing, tool_boundary),
-                reserved => state.delivery.drain_hook_reserving(
-                    attestation,
-                    now,
-                    &state.timing,
-                    tool_boundary,
-                    reserved,
-                ),
+            let drained = if pulled.as_ref().is_some_and(|pulled| !pulled.can_drain()) {
+                // Too late for a full coordinator RPC: the pulled items still
+                // leave in time, and the frames stay queued.
+                log_event("info", "drain_deferred", &[("code", "reply_window")]);
+                Ok(HookSelection::Idle)
+            } else {
+                match pulled.as_ref().map_or(0, pull::Pulled::reserved_wire_bytes) {
+                    0 => state
+                        .delivery
+                        .drain_hook(attestation, now, &state.timing, tool_boundary),
+                    reserved => state.delivery.drain_hook_reserving(
+                        attestation,
+                        now,
+                        &state.timing,
+                        tool_boundary,
+                        reserved,
+                    ),
+                }
             };
             match drained {
                 Ok(HookSelection::Attempt { delivery, record }) => vec![(delivery, *record)],
@@ -1573,6 +1568,19 @@ fn reply_hook(
         let text = record.recipient_text();
         includes_note |= text.len() != record.manifest.len();
         context.push_str(&text);
+    }
+    if hook_context_bytes(harness).is_some_and(|ceiling| context.len() > ceiling) {
+        // One event too large for any reply: the host shows a preview and the
+        // path of the full text.
+        log_event(
+            "warn",
+            "hook_reply_oversized",
+            &[
+                ("hook_event", admission.kind.as_str()),
+                ("harness", harness.as_str()),
+                ("bytes", &context.len().to_string()),
+            ],
+        );
     }
     let stdout = serde_json::json!({
         "hookSpecificOutput": {
