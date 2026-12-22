@@ -19,6 +19,14 @@ source, and the crates are not published to crates.io.
   `system_deadline_cut`, the producers that exceed it. The latter warns when the
   running daemon reports the new optional `system` fact.
 
+### Changed
+
+- One hook reply to Claude Code or Codex carries at most 10,000 bytes of Pull
+  items, Push frames and framing together. Above that both hosts replace the
+  text with a preview and a file path. Items that do not fit are dropped whole
+  (`dropped_budget`), and a Push backlog continues in the next hooks. A single
+  event above the limit is delivered alone and logged as `hook_reply_oversized`.
+
 ## [0.11.0] - 2026-12-22
 
 ### Fixed

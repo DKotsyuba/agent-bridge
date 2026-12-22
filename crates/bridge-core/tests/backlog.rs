@@ -4,10 +4,12 @@ use bridge_core::dispatch::{
     AttemptRecord, AttemptState, DispatchTiming, EffectiveMode, Invoked, Lifecycle, Outcome,
     Selection,
 };
-use bridge_core::framing::MAX_FRAMED_BYTES;
+use bridge_core::framing::{MAX_FRAMED_BYTES, hook_context_bytes};
 use bridge_core::managed::ManagedSender;
 use bridge_core::recovery::{DeliveryState, EvidenceTier};
-use bridge_core::{Envelope, EventState, ExpiresAt, Kind, Limits, Mode, Payload, Storage};
+use bridge_core::{
+    Envelope, EventState, ExpiresAt, Harness, Kind, Limits, Mode, NativeAddress, Payload, Storage,
+};
 
 use crate::common::{TempDir, attest, codex, keep_all, register_tags, store};
 
@@ -29,6 +31,13 @@ fn offline_config(temp: &TempDir) -> bridge_core::service::Config {
         universal_limits: bridge_core::UniversalLimits::default(),
         recipient_note: None,
     }
+}
+
+/// A recipient whose harness has no known hook context limit.
+fn unlimited(session: &str) -> NativeAddress {
+    let address = NativeAddress::new("host-1", Harness::OPENCODE, "default", session).unwrap();
+    assert_eq!(hook_context_bytes(address.harness), None);
+    address
 }
 
 /// Makes a root-style independent message for the supplied recipient.
@@ -131,7 +140,7 @@ fn keep_all_idle_backlog_has_one_attempt_and_per_event_receipts() {
 #[test]
 fn keep_all_hook_splits_at_frame_byte_limit_in_same_drain() {
     let mut storage = store();
-    let recipient = codex("hook-backlog");
+    let recipient = unlimited("hook-backlog");
     let route = attest(&recipient, Lifecycle::Active, 1).with_multi_event_frames(true);
     for i in 0..4 {
         let mut message = root_message(&format!("hook-{i}"), &recipient, Mode::Inject);
@@ -152,6 +161,79 @@ fn keep_all_hook_splits_at_frame_byte_limit_in_same_drain() {
     assert_ne!(frames[0].fence, frames[1].fence);
 }
 
+/// Frames of one hook reply stay within the harness's context limit, note
+/// included; the rest of the backlog follows in later hooks, all of it once.
+#[test]
+fn hook_frames_stay_within_the_harness_context_limit() {
+    use bridge_core::Policy;
+
+    let recipient = codex("limited");
+    let ceiling = 10_000;
+    assert_eq!(hook_context_bytes(recipient.harness), Some(ceiling));
+    let route = attest(&recipient, Lifecycle::Active, 1).with_multi_event_frames(true);
+    for policy in [
+        Policy::KeepAll,
+        Policy::Batch {
+            group: "limited".into(),
+        },
+    ] {
+        let mut storage = store();
+        for i in 0..12 {
+            let mut message = root_message(&format!("limited-{i:02}"), &recipient, Mode::Inject);
+            message.policy = policy.clone();
+            message.payload = Payload::new("я".repeat(1_000)).unwrap();
+            storage.publish(&message, 1000 + i).unwrap();
+        }
+        let mut delivered = Vec::new();
+        for hook in 0..4 {
+            let frames = storage
+                .drain_hook_frames_with_note_budget(
+                    &route,
+                    2000 + hook,
+                    &DispatchTiming::default(),
+                    true,
+                    100,
+                )
+                .unwrap();
+            let bytes: usize = frames.iter().map(|frame| frame.manifest.len() + 100).sum();
+            assert!(bytes <= ceiling, "{bytes}");
+            for frame in frames {
+                delivered.extend(frame.members.into_iter().map(|member| member.event_id));
+            }
+        }
+        let expected: Vec<_> = (0..12).map(|i| format!("limited-{i:02}")).collect();
+        assert_eq!(delivered, expected, "{policy:?}");
+    }
+}
+
+/// An event larger than any hook reply is still handed over, but alone: it
+/// waits while the reply carries other context, and nothing joins it.
+#[test]
+fn an_event_above_the_context_limit_takes_a_reply_of_its_own() {
+    let mut storage = store();
+    let recipient = codex("oversized");
+    let route = attest(&recipient, Lifecycle::Active, 1).with_multi_event_frames(true);
+    for (i, bytes) in [30_000, 10].into_iter().enumerate() {
+        let mut message = root_message(&format!("oversized-{i}"), &recipient, Mode::Inject);
+        message.payload = Payload::new("x".repeat(bytes)).unwrap();
+        storage.publish(&message, 1000 + i as u64).unwrap();
+    }
+    let mut drain = |now, reserved| -> Vec<String> {
+        let frames = storage.drain_hook_frames_reserving(
+            &route,
+            now,
+            &DispatchTiming::default(),
+            true,
+            reserved,
+        );
+        let members = frames.unwrap().into_iter().flat_map(|frame| frame.members);
+        members.map(|member| member.event_id).collect()
+    };
+    assert!(drain(2000, 40).is_empty());
+    assert_eq!(drain(2001, 0), ["oversized-0"]);
+    assert_eq!(drain(2002, 40), ["oversized-1"]);
+}
+
 /// Both incremental keep-all selection and explicit batches reserve room for
 /// the recipient note, leaving source manifests and their fences unchanged.
 #[test]
@@ -159,7 +241,7 @@ fn recipient_note_budget_cuts_batches_early() {
     use bridge_core::Policy;
     use bridge_core::framing::RecipientNote;
 
-    let recipient = codex("note-budget");
+    let recipient = unlimited("note-budget");
     let route = attest(&recipient, Lifecycle::Active, 1).with_multi_event_frames(true);
     let note = RecipientNote::new(&"я".repeat(256)).unwrap();
     for policy in [

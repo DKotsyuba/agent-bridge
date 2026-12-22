@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::framing::{
     MAX_FRAMED_BYTES, MAX_RECIPIENT_NOTE_BYTES, RecipientNote, compact_member_bytes,
-    frame_with_senders, framed_batch_bytes,
+    frame_with_senders, framed_batch_bytes, hook_context_bytes,
 };
 use crate::recovery::{bound_text, open_incident_in, record_evidence_row, resolve_hold_incidents};
 use crate::storage::{
@@ -1382,6 +1382,8 @@ fn clear_path_hold(
 /// Shared by [`Storage::reserve_next`] and [`Storage::drain_inject`]; see
 /// the former for the full rules. Reconciles obsolete snapshots before
 /// looking for eligible work, including old rows returned by a reservation.
+/// A frame takes no second event that would bring it, with its note, above
+/// `frame_limit` bytes.
 fn reserve_in(
     tx: &Connection,
     attestation: &Attestation,
@@ -1389,7 +1391,7 @@ fn reserve_in(
     now_ms: u64,
     timing: &DispatchTiming,
     tool_boundary: bool,
-    (note_bytes, split): (usize, &mut bool),
+    (note_bytes, frame_limit, split): (usize, usize, &mut bool),
 ) -> Result<Selection, CoreError> {
     if note_bytes > MAX_RECIPIENT_NOTE_BYTES {
         return Err(CoreError::InvalidEnvelope(
@@ -1646,7 +1648,7 @@ fn reserve_in(
                     members.len() + 1,
                     compact_bytes + member_bytes,
                     note_bytes,
-                ) > MAX_FRAMED_BYTES
+                ) > frame_limit
                     || references + reference_bytes > MEMBER_REFERENCE_BYTES)
             {
                 *split = true;
@@ -1659,7 +1661,7 @@ fn reserve_in(
         if (!keep_all_backlog || members.len() == 1)
             && frame_with_senders(members.iter().map(FramedMember::render_input))
                 .map_or(true, |frame| {
-                    members.len() > 1 && frame.len() + note_bytes > MAX_FRAMED_BYTES
+                    members.len() > 1 && frame.len() + note_bytes > frame_limit
                 })
         {
             if members.len() == 1 {
@@ -1929,7 +1931,7 @@ impl Storage {
             now_ms,
             timing,
             true,
-            (note_bytes, &mut false),
+            (note_bytes, MAX_FRAMED_BYTES, &mut false),
         )?;
         tx.commit()?;
         Ok(selection)
@@ -1975,7 +1977,7 @@ impl Storage {
             now_ms,
             timing,
             tool_boundary,
-            (note_bytes, &mut false),
+            (note_bytes, MAX_FRAMED_BYTES, &mut false),
         )?;
         let selection = match selection {
             Selection::Attempt(mut record) => {
@@ -2122,7 +2124,8 @@ impl Storage {
     }
 
     /// Drains hook frames while their twice-escaped size (with the note
-    /// budget) stays within `hook_budget` and the coordinator record bound.
+    /// budget) stays within `hook_budget` and the coordinator record bound,
+    /// and the reply's text within the harness's [`hook_context_bytes`].
     fn drain_hook_frames_within(
         &mut self,
         attestation: &Attestation,
@@ -2145,6 +2148,10 @@ impl Storage {
     }
 
     /// Selects and commits all invoking frames inside the caller's validated transaction.
+    ///
+    /// Whatever `hook_budget` leaves out of the whole hook reply is context
+    /// assembled outside custody, at four wire bytes per byte of text. An event
+    /// too large for any reply of its harness goes out only in a reply of its own.
     fn drain_hook_frames_in(
         mut tx: Transaction<'_>,
         attestation: &Attestation,
@@ -2154,10 +2161,13 @@ impl Storage {
         note_bytes: usize,
         hook_budget: usize,
     ) -> Result<Vec<AttemptRecord>, CoreError> {
+        let ceiling = hook_context_bytes(attestation.address.harness).unwrap_or(usize::MAX);
+        let mut context_bytes = (HOOK_CONTEXT_WIRE_BYTES - hook_budget).div_ceil(4);
         let mut records = Vec::new();
         let mut hook_bytes = 0;
         let mut ipc_bytes = 0;
         loop {
+            let room = ceiling.saturating_sub(context_bytes).min(MAX_FRAMED_BYTES);
             let mut split = false;
             let savepoint = tx.savepoint()?;
             let selection = reserve_in(
@@ -2167,7 +2177,7 @@ impl Storage {
                 now_ms,
                 timing,
                 tool_boundary,
-                (note_bytes, &mut split),
+                (note_bytes, room, &mut split),
             )?;
             let Selection::Attempt(mut record) = selection else {
                 savepoint.commit()?;
@@ -2181,14 +2191,28 @@ impl Storage {
             let record_bytes = serde_json::to_vec(&record)
                 .expect("a validated attempt record is serializable")
                 .len();
-            // Each note byte can expand to at most four bytes across two JSON
-            // encodings. IPC carries only the frozen source content.
-            let note_wire_bytes = if record.manifest.len() + note_bytes <= MAX_FRAMED_BYTES {
-                note_bytes * 4
+            let frame_note = if record.manifest.len() + note_bytes <= MAX_FRAMED_BYTES {
+                note_bytes
             } else {
                 0
             };
-            let hook_frame_bytes = encoded * 2 + note_wire_bytes;
+            let frame_bytes = record.manifest.len() + frame_note;
+            if frame_bytes > room && context_bytes > 0 {
+                if frame_bytes > ceiling {
+                    crate::service::log_event(
+                        "warn",
+                        "push_deferred",
+                        &[
+                            ("code", "larger_than_hook_reply"),
+                            ("bytes", &frame_bytes.to_string()),
+                        ],
+                    );
+                }
+                break;
+            }
+            // Each note byte can expand to at most four bytes across two JSON
+            // encodings. IPC carries only the frozen source content.
+            let hook_frame_bytes = encoded * 2 + frame_note * 4;
             if hook_bytes + hook_frame_bytes > hook_budget
                 || ipc_bytes + record_bytes > HOOK_RECORD_WIRE_BYTES
             {
@@ -2198,6 +2222,7 @@ impl Storage {
             record.state = AttemptState::Invoking;
             record.lease_expires_ms = None;
             savepoint.commit()?;
+            context_bytes += frame_bytes;
             hook_bytes += hook_frame_bytes;
             ipc_bytes += record_bytes;
             records.push(*record);

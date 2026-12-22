@@ -52,6 +52,7 @@ pub mod pull;
 use bridge_core::dispatch::{
     AttemptFence, AttemptRecord, Attestation, DispatchTiming, Outcome, lock_storage,
 };
+use bridge_core::framing::hook_context_bytes;
 use bridge_core::recovery::EvidenceTier;
 use bridge_core::service::{DaemonInfo, current_unix_millis, log_event};
 use bridge_core::{Harness, Storage};
@@ -1569,6 +1570,19 @@ fn reply_hook(
         let text = record.recipient_text();
         includes_note |= text.len() != record.manifest.len();
         context.push_str(&text);
+    }
+    if hook_context_bytes(harness).is_some_and(|ceiling| context.len() > ceiling) {
+        // One event too large for any reply: the host shows a preview and the
+        // path of the full text.
+        log_event(
+            "warn",
+            "hook_reply_oversized",
+            &[
+                ("hook_event", admission.kind.as_str()),
+                ("harness", harness.as_str()),
+                ("bytes", &context.len().to_string()),
+            ],
+        );
     }
     let stdout = serde_json::json!({
         "hookSpecificOutput": {

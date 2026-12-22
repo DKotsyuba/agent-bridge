@@ -95,6 +95,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bridge_core::Harness;
+use bridge_core::framing::hook_context_bytes;
 use bridge_core::pull_cookies::{PullCookieWrite, StoredPullCookie};
 use bridge_core::service::log_event;
 use bridge_protocol::pull::{
@@ -1664,7 +1665,7 @@ impl PullState {
                 .as_deref()
                 .filter(|_| is_tool_event(admission.kind))
                 .map_or_else(|| "none".into(), |call| sha256_hex(call.as_bytes())),
-            harness: harness_name.into(),
+            harness,
             event,
             generation,
             epoch,
@@ -1808,8 +1809,8 @@ pub(crate) struct Planned<'a> {
     address: String,
     /// Native actor id.
     actor: String,
-    /// Harness name, for diagnostics.
-    harness: String,
+    /// The hook's harness.
+    harness: Harness,
     /// Event name, for diagnostics.
     event: &'static str,
     /// Context generation the requests carried.
@@ -2024,12 +2025,13 @@ impl Planned<'_> {
     /// Assembles deliverable items in plan order and logs one value-free line
     /// per producer. Delivers only in deliver mode with the binding still at
     /// the planning epoch, a valid `ok` reply and room for all its items in the
-    /// event budget; an `empty` reply's cookie is committed at once. The
+    /// event budget and, with their separators, in the harness's hook reply; an `empty` reply's cookie is committed at once. The
     /// result keeps the plan's safe reply start.
     fn assemble(self, results: Vec<Option<PullResult>>, current_epoch: Option<u64>) -> Pulled {
         let deliver = self.mode == PullMode::Deliver;
         let fresh = current_epoch == Some(self.epoch);
         let budget = self.slot.state.config.budget as usize;
+        let ceiling = hook_context_bytes(self.harness).unwrap_or(usize::MAX);
         let mode = if deliver { "deliver" } else { "shadow" };
         let (mut text, mut used) = (String::new(), 0);
         let (mut pending, mut immediate) = (Vec::new(), Vec::new());
@@ -2064,6 +2066,9 @@ impl Planned<'_> {
                 })
             };
             let bytes = reply.as_ref().map_or(0, |reply| reply.text_bytes());
+            let items = reply.as_ref().map_or(0, |reply| reply.items.len());
+            // One blank line before each item but the reply's first.
+            let separators = 2 * items.saturating_sub(usize::from(text.is_empty()));
             // What `scripts/pull-shadow-report.py` compares with the text a
             // direct hook injected: trailing whitespace is not part of it.
             let digests = reply.as_ref().map_or_else(
@@ -2096,7 +2101,9 @@ impl Planned<'_> {
                     immediate.extend(commit(&reply.cookie));
                     "empty"
                 }
-                Ok(_) if used + bytes > budget => "dropped_budget",
+                Ok(_) if used + bytes > budget || text.len() + bytes + separators > ceiling => {
+                    "dropped_budget"
+                }
                 Ok(reply) => {
                     used += bytes;
                     for item in &reply.items {
@@ -2115,7 +2122,7 @@ impl Planned<'_> {
                 &[
                     ("producer", &pull.producer),
                     ("hook_event", self.event),
-                    ("harness", &self.harness),
+                    ("harness", self.harness.as_str()),
                     ("mode", mode),
                     ("code", code),
                     ("ms", &ms.to_string()),
@@ -5438,6 +5445,68 @@ argv.claude-code = ["{exe}", "memory"]
             "pull reservation {reservation} + push frame {push_frame} = {total} exceeds {}",
             MAX_HOOK_RESERVED_WIRE_BYTES
         );
+    }
+
+    /// One hook reply never exceeds what its harness hands over whole: a
+    /// producer that does not fit is dropped whole with its cookie unwritten,
+    /// and a Push frame that does not fit beside the items stays queued.
+    #[test]
+    fn a_reply_stays_within_the_harness_context_limit() {
+        let ceiling = hook_context_bytes(Harness::CLAUDE_CODE).unwrap();
+        let root = draining();
+        let ups = payload(HookKind::UserPromptSubmit, None);
+        // The two items take the ceiling exactly with their blank line, or
+        // one byte more.
+        for (over, delivered) in [(0, [true, true]), (1, [true, false])] {
+            let state = PullState::in_memory(config());
+            let plan = || {
+                state
+                    .plan_now(Harness::CLAUDE_CODE, &root, &ups, deliver(), 3)
+                    .unwrap()
+            };
+            let quota = "q".repeat(4_000);
+            let memory = "m".repeat(ceiling - 2 - quota.len() + over);
+            let pulled = play(plan(), Some(3), move |plan| {
+                Some(vec![
+                    reply(&plan.pulls[0], PullStatus::Ok, &[&memory], cookie("m1")),
+                    reply(&plan.pulls[1], PullStatus::Ok, &[&quota], cookie("q1")),
+                ])
+            })
+            .unwrap();
+            assert_eq!(pulled.text().len() == ceiling, delivered[1]);
+            assert!(pulled.text().len() <= ceiling);
+            flush(&state, pulled, 3);
+            let again = plan();
+            let pulls = &again.plan().pulls;
+            let stored = pulls.iter().map(|p| p.request.last_delivered.is_some());
+            assert_eq!(stored.collect::<Vec<_>>(), delivered);
+        }
+
+        for (item, fits) in [(1_000, true), (ceiling - 100, false)] {
+            let (sink, channel) = queued_channel();
+            let pulled = Pulled {
+                text: "i".repeat(item),
+                pending: Vec::new(),
+                reply_by: Instant::now() + Duration::from_secs(60),
+                drain_budget: Duration::ZERO,
+                completion: None,
+            };
+            let reserved = pulled.reserved_wire_bytes();
+            let drained = channel.delivery.drain_hook_reserving(
+                root.drain.as_ref().unwrap(),
+                bridge_core::service::current_unix_millis(),
+                &channel.timing,
+                true,
+                reserved,
+            );
+            let HookSelection::Frames(frames) = drained.unwrap() else {
+                panic!("expected frames");
+            };
+            assert_eq!(frames.len(), usize::from(fits));
+            let push: usize = frames.iter().map(|(_, r)| r.recipient_text().len()).sum();
+            assert!(item + 2 + push <= ceiling);
+            assert_eq!(sink.queued_state().0 == DeliveryState::Unhanded, !fits);
+        }
     }
 
     /// Repeats of the accepted completion that are sent before the hook reads

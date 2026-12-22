@@ -677,7 +677,7 @@ argv.claude-code = ["/usr/local/bin/example-producer", "pull"]
 |---|---|
 | `version` | Exactly 1. Unknown keys are refused in every table. |
 | `deliver_generations`, `shadow_generations` | Distinct, disjoint sets of at most 16 hook-set generations. Deliver plans deliver items; shadow plans only validate and log replies, deliver no Pull items and write no Pull cookies, while retaining bounded in-memory context generation and deduplication state. |
-| `budget_bytes` | Total item text of one event, 1–24576 (default 24576). Push frames keep the rest of the bounded hook reply. |
+| `budget_bytes` | Total item text of one event, 1–24576 (default 24576). One reply also stays within the [hook context limit](#hook-context-limit), which is lower: 10,000 bytes for items, Push and separators together. |
 | `[harness.<name>]` | `claude-code` or `codex`; OpenCode has no Pull. `events` lists pull events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`); `host_timeout_ms` gives each listed event's native hook timeout, 1600–600000. The host timeout starts before the daemon accepts the connection: the event ceiling is that timeout minus 1500 ms and at most 60000 ms (for a [system account](#linux-system-service), a root `UserPromptSubmit` or `PostToolUse` keeps a further 3250 ms), and a plan gets only what remains after admission and planning (less than 100 ms of the event ceiling left yields no plan). |
 | `[[producer]]` | `name` (`[a-z][a-z0-9-]{0,63}`, unique); `order` (delivery order, ties by name); `events`; `roles` (default `["root"]`; `"child"` is an explicit opt-in); `fields`; `deadline_ms` (1–60000); `max_bytes` (1–`budget_bytes`); `enabled` (default `true`); `argv.<harness>` (1–32 entries of at most 1024 bytes, run directly by the hook as the hook's own user, never through a shell); `tools.<harness>` (required for tool events, refused otherwise: exact native tool names or `"*"`). |
 
@@ -698,6 +698,39 @@ Semantics:
 - If the hook disconnects after push frames were reserved but before any reply byte is written, every remaining reserved frame is deferred as known_unsent with the local disconnect reason and nothing is written; the reply's `ok` pull cookies are not committed. The final reply is rendered before the last disconnect and `reply_by` checks, then written with counted progress: a write that accepts zero bytes before failing is the same no-progress case—no `inject` payload reaches the peer, remaining reserved frames are deferred known_unsent with the local no-byte reason, and `ok` pull cookies are not committed. Once any reply byte is accepted, a failed, partial or ambiguous write, or a missing or mismatched flush confirmation, is an unknown outcome: frames stay retained and are never resent automatically.
 - Distinct from individual frame deadlines and event expiry, a Pull plan's reply must start by `reply_by` (`budget_end + 250 ms`, plus 3250 ms for a system plan that may drain Push through the coordinator). After the completion's epoch read, the daemon checks `reply_by` and abandons the plan before reserving push frames if it has passed; this is before assembly, so no pull cookie is committed. After push reservation it checks again before sending any delivery bytes. If that post-reservation check fails, reserved push frames are deferred known_unsent, `ok` pull cookies are not committed, and an `empty` cookie already committed at assembly remains. In both cases no `inject` payload is sent; only an empty `ok` control reply is attempted, so this is distinct from the ambiguous-write outcome above.
 - After replying `inject`, while waiting for `Flushed`, the daemon consumes at most two byte-identical repeats of the accepted `pull_complete` line including its trailing LF on the same connection. Repeats produce no output, no second drain, no cookie change and no confirmation-deadline reset; all share the original absolute confirmation deadline. A third repeat, a foreign or conflicting completion, a mismatched `Flushed`, EOF or timeout leaves submitted frames unconfirmed (`OutcomeUnknown`) and commits no delivered-item cookie; an `empty` update already committed at assembly remains. There is no confirmation slot after `ok`, and a `pull_complete` on a fresh connection with no plan is refused. Wire shapes are unchanged; this is not retry advice or a durable replay path.
+
+### Hook context limit
+
+Claude Code and Codex hand the model only a limited `additionalContext` from one
+hook command. They store longer text in a file and show its beginning and path
+instead, so the agent may never read the rest. Measured with the real CLIs
+against a local stand-in API, for all four Pull events:
+
+| Harness | Whole up to | Unit |
+|---|---|---|
+| Claude Code 2.1.332, 2.1.345, 2.1.354 | 10,000 | UTF-16 units (1 per Latin or Cyrillic letter, 2 per emoji) |
+| Codex 0.179.0 | 10,000 | UTF-8 bytes: the default `additionalContextLimit` of 2,500 tokens, 4 bytes each |
+
+The limit holds for each hook command on its own, so other hooks of the same
+event do not use it up. Bridge sends everything from one hook command, so it keeps
+each reply of these harnesses within 10,000 UTF-8 bytes, which fits both units.
+Other harnesses keep only the general reply bound.
+
+- Items come first, in producer order. A producer whose items do not fit whole
+  is dropped with code `dropped_budget`, and its cookie stays unchanged. Keep the
+  `max_bytes` of the producers of one event, plus 2 bytes per separator, within
+  10,000 to rule this out.
+- Push frames, with the recipient note, take what is left. A backlog is split
+  into frames of that size, and events that do not fit stay queued for the next
+  hook.
+- One event that is above the limit by itself is still delivered, but only in a
+  reply without anything else. The host then shows its beginning and the path of
+  the full text, and Bridge logs `hook_reply_oversized` with the size. While a
+  reply carries items, such an event waits and is logged as `push_deferred` with
+  code `larger_than_hook_reply`.
+
+A Codex hook whose own `additionalContextLimit` is set below 2,500 cuts replies
+that Bridge considers whole. Leave it unset for the Bridge hook.
 
 ### Pull result log lines
 

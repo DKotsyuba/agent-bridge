@@ -285,7 +285,8 @@ Reference specifications: [wire v1](../crates/bridge-protocol/docs/wire-v1.md),
 Bridge frames every delivered event with an escaped compact header (including
 its UTC custody timestamp), the payload verbatim except frame-breaking
 `<bridge`/`</bridge` tags neutralized to `&lt;`, and one provenance line. Total
-rendered frame size is bounded at 96 KiB (98,304 bytes).
+rendered frame size is bounded at 96 KiB (98,304 bytes), and by the lower
+[hook context limit](configuration.md#hook-context-limit) for hook delivery.
 
 Service notice:
 

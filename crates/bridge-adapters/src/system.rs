@@ -2115,17 +2115,18 @@ mod tests {
         })
     }
 
-    /// Creates an isolated coordinator with a fixed namespace and no OS processes.
+    /// Creates an isolated coordinator with fixed namespaces and no OS processes.
     fn coordinator(links: BTreeMap<u32, Link>) -> Arc<Coordinator> {
-        let mut scopes = BTreeMap::new();
-        scopes.insert(
-            Scope {
-                host: "host".into(),
-                harness: Harness::CLAUDE_CODE.as_str().into(),
-                namespace: "store/one".into(),
-            },
-            2000,
-        );
+        let scopes = [Harness::CLAUDE_CODE, Harness::OPENCODE]
+            .map(|harness| {
+                let scope = Scope {
+                    host: "host".into(),
+                    harness: harness.as_str().into(),
+                    namespace: "store/one".into(),
+                };
+                (scope, 2000)
+            })
+            .into();
         let coordinator = Coordinator::new(scopes, links, Arc::new(AtomicBool::new(false)));
         coordinator.active.store(true, Ordering::SeqCst);
         coordinator.starting.store(false, Ordering::SeqCst);
@@ -2458,9 +2459,11 @@ mod tests {
     /// Payload bytes per keep-all event: two never share one frame.
     const LARGE_PAYLOAD_BYTES: usize = 50 * 1024;
 
-    /// A multi-frame inject binding with a configured destination note budget.
+    /// A multi-frame inject binding with a configured destination note budget,
+    /// on a harness without a context limit so that large frames share a reply.
     fn keep_all_binding() -> BindingFacts {
         let mut target = binding();
+        target.address.harness = Harness::OPENCODE;
         target.lifecycle = Lifecycle::Active;
         target.capabilities.inject = true;
         target.multi_event_frames = true;
