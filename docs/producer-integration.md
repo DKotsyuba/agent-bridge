@@ -147,7 +147,9 @@ Include urgency in the intention you persist and replay. Omitted and false
 have the same canonical bytes as older requests.
 
 Urgent work takes a qualified PostToolUse hook while the recipient is
-active. An idle recipient uses the normal native queue, as does a binding
+active. A recipient whose native owner accepts
+[active input](linux-native-owner.md#active-input) can get it from that owner
+during the turn instead, whichever comes first. An idle recipient uses the normal native queue, as does a binding
 that lacks injection. The event's v1 `delivery.note` begins with `urgent`
 or `urgent_fallback` (optionally followed by `: ` and an attempt note).
 Use the existing delivery disposition and evidence tiers to determine

@@ -6,6 +6,22 @@ source, and the crates are not published to crates.io.
 
 ## Unreleased
 
+### Added
+
+- An urgent message can reach a running Codex, Claude Code, OpenCode or
+  profile-only session through its native owner, without waiting for a tool
+  boundary. The owner opts in with `BRIDGE_NATIVE_OWNER_FEATURES=active_v1` and
+  then receives `wake_only: false` for urgent messages and a `source` object
+  naming the event. A Claude Code owner may answer `written`, recorded in the
+  `hook_emitted` tier. Without the variable, and in the Linux system daemon,
+  requests and delivery are unchanged.
+
+### Changed
+
+- A recipient whose native hand-off takes a second or longer gets one attempt
+  per dispatch pass instead of up to four, so its backlog delays other
+  recipients less.
+
 ## [0.11.0] - 2026-12-22
 
 ### Fixed

@@ -196,6 +196,13 @@ Rules enforced by core:
   under the existing delay, expiry, coalescing and retirement fences. Immutable
   attempt history is retained; no lost, malformed or uncorrelated receipt can
   obtain this deferral.
+- `Attestation::with_active_input` marks a running recipient whose proven owner
+  accepts input during a turn. The message path then selects only urgent
+  messages for it; other work holds until the recipient is idle (or, for Codex,
+  until the owner recheck). The owner route and `PostToolUse` use the same
+  reservation, so one of them takes the message. The reservation is released
+  before invocation if the recipient, its epoch, its binding or its opt-in
+  changed, or a member expired; a retired delivery scope is refused.
 - Held and written-without-receipt hand-offs are non-terminal with recheck deadlines
   and overdue incidents.
 - Only an audited operator decision (`authorize_manual_retry` on the *same* event with
@@ -337,6 +344,9 @@ signal exits immediately). The maintenance loop survives panics, a carrier whose
 attestation panics holds only its own recipient, and each dispatch pass takes a
 rotating window of recipients so idle or blocked recipients with unchanging work cannot
 pin the window (no exact coverage bound is promised while the workload keeps changing).
+One thread hands work to all recipients, so an owner that is slow to reply delays the
+others by up to its 35-second exchange budget. A recipient whose attempts have already
+taken a second gets no further attempt in the same pass.
 
 Logging is JSON lines on stderr without tokens, payloads or config text.
 

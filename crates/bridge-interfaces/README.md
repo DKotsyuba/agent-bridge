@@ -118,7 +118,8 @@ message).
   current work, a cancel or stop request, or an answer to a blocking question.
   The default is false. Urgency requires `mode: "message"` and both send
   permissions (`message` and `inject`). A qualified active session receives
-  urgency at PostToolUse, after the tool returns. An idle session uses the
+  urgency at PostToolUse, after the tool returns, or earlier from a native
+  owner that accepts input during a turn. An idle session uses the
   native message queue. When injection is unavailable the queue is also used,
   and status records `delivery.urgent_fallback`. `priority` remains a display field.
 - `bridge_status(request_id)` → only the caller's own events: `custody`,
