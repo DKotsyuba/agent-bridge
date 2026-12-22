@@ -4908,26 +4908,43 @@ fn refused_active_input_backs_off_without_delaying_other_routes() {
                 1_001,
             )
             .unwrap();
-        let (mut steers, mut rechecks) = (Vec::new(), Vec::new());
-        for second in 2..=3_601 {
-            if let Some((event, active)) =
-                refuse_due(&mut storage, &owner, evidence, second * 1_000)
-            {
-                assert_eq!(event, if active { "urgent" } else { "normal" });
-                if active { &mut steers } else { &mut rechecks }.push(second);
+        // Steps through one hour by due time: nothing is taken a millisecond
+        // early, and the expected attempt is taken on time.
+        let (mut steer_due, mut delay, mut recheck_due) = (2_000, 1_000, 62_000);
+        let (mut steers, mut rechecks, mut refused) = (0, 0, 0);
+        loop {
+            let now = steer_due.min(recheck_due);
+            if now > 3_601_000 {
+                break;
+            }
+            if now > 2_000 {
+                assert_eq!(refuse_due(&mut storage, &owner, evidence, now - 1), None);
+            }
+            if now == steer_due {
+                assert_eq!(
+                    refuse_due(&mut storage, &owner, evidence, now),
+                    Some(("urgent".into(), true)),
+                    "{evidence} at {now}"
+                );
+                (steers, refused) = (steers + 1, now);
+                steer_due = now + delay;
+                delay = (delay * 2).min(60_000);
+            }
+            if now == recheck_due {
+                assert_eq!(
+                    refuse_due(&mut storage, &owner, evidence, now),
+                    Some(("normal".into(), false)),
+                    "{evidence} at {now}"
+                );
+                rechecks += 1;
+                recheck_due = now + 60_000;
             }
         }
-        let gaps: Vec<u64> = steers.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        assert_eq!(gaps[..7], [1, 2, 4, 8, 16, 32, 60], "{evidence}");
-        // A due recheck and a due steer may share a second; one waits for the next.
-        assert!(gaps[7..].iter().all(|gap| (60..=61).contains(gap)));
-        assert!((60..=66).contains(&steers.len()), "{}", steers.len());
-        assert!((57..=60).contains(&rechecks.len()), "{}", rechecks.len());
+        assert_eq!((steers, rechecks), (65, 59), "{evidence}");
         let hold = &storage.holds(10).unwrap()[0];
         assert_eq!(hold.since_ms, 2_000);
         assert_eq!(hold.reason, evidence);
 
-        let refused = steers[steers.len() - 1] * 1_000;
         let hook = attempt(storage.drain_inject(&owner, refused, &timing()).unwrap());
         assert_eq!(hook.members[0].event_id, "urgent");
     }
