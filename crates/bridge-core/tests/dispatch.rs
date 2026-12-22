@@ -5048,3 +5048,168 @@ fn no_wake_pause_holds_active_input_but_not_the_tool_boundary() {
     let hook = attempt(storage.drain_inject(&owner, 10_001, &timing()).unwrap());
     assert_eq!(hook.members[0].event_id, "urgent");
 }
+
+/// Publishes one urgent message and leaves it after more unsent active-input
+/// attempts than any retry budget allows, with released reservations between
+/// them. Returns the running owner and the time after the last attempt.
+fn owner_stays_down(storage: &mut Storage, managed: bool) -> (NativeAddress, Attestation, u64) {
+    let recipient = codex("active-down");
+    let owner = owner_input(&recipient, Lifecycle::Active, false);
+    let message = urgent("urgent", &recipient);
+    if managed {
+        storage
+            .publish_managed(
+                &message,
+                &bridge_core::managed::ManagedSender {
+                    address: codex("sender"),
+                    request_id: "fixture".into(),
+                },
+                1_000,
+            )
+            .unwrap();
+    } else {
+        storage.publish(&message, 1_000).unwrap();
+    }
+    let mut now = 1_000;
+    let reserve = |storage: &mut Storage, now| {
+        attempt(
+            storage
+                .reserve_next(&owner, EffectiveMode::Message, now, &timing())
+                .unwrap(),
+        )
+    };
+    // The owner route itself still backs off after each of them.
+    let waits = |storage: &mut Storage, now| {
+        let selection = storage
+            .reserve_next(&owner, EffectiveMode::Message, now + 999, &timing())
+            .unwrap();
+        assert!(matches!(selection, Selection::Held(_)), "{selection:?}");
+    };
+    // More releases than a managed message's reservation budget.
+    for _ in 0..25 {
+        now += 100_000;
+        let record = reserve(storage, now);
+        storage
+            .release_attempt(&record.fence, "owner socket unavailable", now)
+            .unwrap();
+        waits(storage, now);
+    }
+    for round in 0..12 {
+        now += 100_000;
+        let record = reserve(storage, now);
+        storage.mark_invoking(&record.fence, &owner, now).unwrap();
+        let evidence = "owner socket unavailable".into();
+        let outcome = if round % 2 == 0 {
+            Outcome::KnownUnsent { evidence }
+        } else {
+            Outcome::DeferredKnownUnsent { evidence }
+        };
+        storage.record_outcome(&record.fence, outcome, now).unwrap();
+        waits(storage, now);
+    }
+    let status = storage
+        .delivery_evidence("agent-run", "urgent")
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.delivery, DeliveryState::Unhanded);
+    assert_eq!(status.attempts_made, 0);
+    (recipient, owner, now)
+}
+
+/// However often the owner route fails without sending, PostToolUse or idle
+/// delivery still takes the urgent message at once, exactly once.
+#[test]
+fn unsent_active_input_never_takes_the_message_from_other_routes() {
+    for managed in [false, true] {
+        for idle in [false, true] {
+            let mut storage = store();
+            let (recipient, owner, now) = owner_stays_down(&mut storage, managed);
+            let record = if idle {
+                let resting = attest(&recipient, Lifecycle::Inactive, 1);
+                let record = attempt(
+                    storage
+                        .reserve_next(&resting, EffectiveMode::Message, now, &timing())
+                        .unwrap(),
+                );
+                storage.mark_invoking(&record.fence, &resting, now).unwrap();
+                record
+            } else {
+                attempt(storage.drain_inject(&owner, now, &timing()).unwrap())
+            };
+            assert_eq!(record.members[0].event_id, "urgent");
+            assert!(!record.active_input());
+            storage
+                .record_outcome(
+                    &record.fence,
+                    Outcome::HookSubmitted {
+                        evidence: "fixture delivery".into(),
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(
+                storage
+                    .drain_inject(&owner, now + 100_000, &timing())
+                    .unwrap(),
+                Selection::Idle,
+                "managed {managed}, idle {idle}"
+            );
+        }
+    }
+}
+
+/// After any number of unsent attempts, an unknown one is neither refunded nor
+/// offered to any route again.
+#[test]
+fn unknown_active_input_after_unsent_ones_is_not_refunded_or_resent() {
+    for managed in [false, true] {
+        let mut storage = store();
+        let (recipient, owner, mut now) = owner_stays_down(&mut storage, managed);
+        now += 100_000;
+        let record = attempt(
+            storage
+                .reserve_next(&owner, EffectiveMode::Message, now, &timing())
+                .unwrap(),
+        );
+        storage.mark_invoking(&record.fence, &owner, now).unwrap();
+        storage
+            .record_outcome(
+                &record.fence,
+                Outcome::OutcomeUnknown {
+                    reason: "fixture lost receipt".into(),
+                },
+                now,
+            )
+            .unwrap();
+        let status = storage
+            .delivery_evidence("agent-run", "urgent")
+            .unwrap()
+            .unwrap();
+        // A managed delivery in review is archived as unconfirmed.
+        let expected = if managed {
+            DeliveryState::Disposed
+        } else {
+            DeliveryState::Review
+        };
+        assert_eq!(status.delivery, expected);
+        assert_eq!(status.attempts_made, 1);
+        now += 100_000;
+        for lifecycle in [Lifecycle::Active, Lifecycle::Inactive] {
+            assert_eq!(
+                storage
+                    .reserve_next(
+                        &owner_input(&recipient, lifecycle, false),
+                        EffectiveMode::Message,
+                        now,
+                        &timing()
+                    )
+                    .unwrap(),
+                Selection::Idle
+            );
+        }
+        assert_eq!(
+            storage.drain_inject(&owner, now, &timing()).unwrap(),
+            Selection::Idle
+        );
+    }
+}

@@ -799,10 +799,11 @@ const RESUME_HISTORY_GATE: &str = " AND NOT EXISTS (
 
 /// Urgent messages whose active-input backoff has elapsed.
 ///
-/// An owner refusal is refunded, so the event's own retry count and time cannot
-/// slow it down, and that time would also delay PostToolUse. The delay is derived
-/// from the refusals recorded under the current endpoint epoch instead: it doubles
-/// from [`RETRY_BASE_MS`] up to [`OWNER_RECHECK_MS`] and applies to this route only.
+/// An active-input attempt that ends unsent or is released is refunded, so the
+/// event's own retry count and time cannot slow it down, and that time would also
+/// delay the other routes. The delay is derived from those attempts under the
+/// current endpoint epoch instead: it doubles from [`RETRY_BASE_MS`] up to
+/// [`OWNER_RECHECK_MS`] and applies to this route only.
 fn active_input_ready() -> String {
     format!(
         "e.mode = 'message' AND e.urgent = 1 AND ?2 >= COALESCE((
@@ -812,7 +813,7 @@ fn active_input_ready() -> String {
              JOIN attempts a ON a.attempt_seq = am.attempt_seq
              JOIN bindings b ON b.recipient = a.recipient AND b.endpoint_epoch = a.endpoint_epoch
              WHERE am.publisher_id = e.publisher_id AND am.event_id = e.event_id
-               AND a.state = 'known_unsent' AND a.note GLOB 'known_unsent: deferred; *'
+               AND a.state IN ('known_unsent','closed')
                AND a.proof_ref GLOB '{ACTIVE_INPUT_ROUTE}*'), 0)"
     )
 }
@@ -1422,6 +1423,8 @@ pub(crate) fn release_reservation(
 
 /// Finds a managed original's exhausted no-message or released-reservation
 /// budget for an epoch. Existing history is read without modification.
+/// Active-input attempts never count: an urgent message stays available to the
+/// other routes however often that one fails.
 fn managed_epoch_exhausted(
     tx: &Connection,
     publisher: &str,
@@ -1445,7 +1448,8 @@ fn managed_epoch_exhausted(
                            AND e.event_id=am.event_id AND e.attempt_seq=am.attempt_seq
                            AND e.tier='known_unsent')))
                    AND m.feedback_sender IS NOT NULL AND m.outcome='active'
-                   AND NOT (a.state='known_unsent' AND (a.proof_ref GLOB ?6 OR a.proof_ref GLOB ?10)
+                   AND a.proof_ref NOT GLOB ?10
+                   AND NOT (a.state='known_unsent' AND a.proof_ref GLOB ?6
                      AND COALESCE(a.note, '') IN (?7,?8,?9))
                  ORDER BY am.attempt_seq DESC LIMIT 1 OFFSET ?5",
                 params![
@@ -3208,6 +3212,8 @@ fn resolve_attempt_incidents(
 /// accepted resumes refund their respective charge without clearing history.
 /// Confirmed owner lifecycle refusals and accepted resumes refund managed
 /// originals as well.
+/// Every active-input attempt returned here is deferred and refunded, whatever
+/// its reason, and delays neither the other routes nor their budgets.
 /// Immutable attempt history and retirement fences remain. A replaced snapshot
 /// is superseded instead of retried when no historical effect is possible.
 fn return_unsent(
@@ -3218,6 +3224,11 @@ fn return_unsent(
     refund_managed: bool,
     resumed: bool,
 ) -> Result<(), CoreError> {
+    // Active input is an extra route: an attempt on it that is provably unsent,
+    // for any reason, is deferred and charges no retry or send budget.
+    let active_input = record.active_input();
+    let deferred = deferred || active_input;
+    let refund_managed = refund_managed || active_input;
     for member in &record.members {
         let row: Option<(i64, bool, bool, bool)> = tx
             .query_row(
@@ -3397,9 +3408,9 @@ fn return_unsent(
                                     .is_some_and(|epoch| epoch > record.fence.endpoint_epoch)
                             {
                                 RETRY_BASE_MS
-                            } else if deferred && record.active_input() {
+                            } else if active_input {
                                 // `active_input_ready` delays the owner route
-                                // alone; PostToolUse may take the event now.
+                                // alone; the other routes may take the event now.
                                 0
                             } else {
                                 retry_delay_ms(attempts)

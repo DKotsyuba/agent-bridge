@@ -253,9 +253,11 @@ written". It proves neither acceptance nor context. The same state in reply to
 `wake_only:true` or from another harness is an unusable receipt, so the outcome is
 unknown.
 
-While the session stays active, a `known_unsent` answer to `wake_only:false` with
-reason `not_idle`, `awaiting_input`, `finished` or `capacity` makes Bridge ask
-again after 1 second, then after twice as long each time, up to 60 seconds.
+While the session stays active, any `known_unsent` result of `wake_only:false`,
+whatever its reason and including an unreachable owner socket, makes Bridge ask
+again after 1 second, then after twice as long each time, up to 60 seconds. It
+uses none of the event's retry budget, so `PostToolUse` or idle delivery can
+still take the message.
 
 ### Owner identity
 
