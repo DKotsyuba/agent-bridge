@@ -4,15 +4,7 @@ All notable changes to Agent Bridge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions describe the
 source, and the crates are not published to crates.io.
 
-## Unreleased
-
-### Added
-
-- The `pull_result` log line carries `session_digest`, `tool_use_digest` and
-  `item_digests` (SHA-256; never the values or text).
-- `scripts/pull-shadow-report.py` compares shadow Pull results in the daemon log
-  with the context the direct hooks left in Claude Code and Codex session logs
-  and gives a go/no-go verdict per harness, event and producer.
+## 0.11.0 — 2026-12-22
 
 ### Fixed
 
@@ -32,6 +24,11 @@ source, and the crates are not published to crates.io.
 
 ### Added
 
+- The `pull_result` log line carries `session_digest`, `tool_use_digest` and
+  `item_digests` (SHA-256; never the values or text).
+- `scripts/pull-shadow-report.py` compares shadow Pull results in the daemon log
+  with the context the direct hooks left in Claude Code and Codex session logs
+  and gives a go/no-go verdict per harness, event and producer.
 - `bridge doctor --daemon-config` reports read-only `pull.*` checks: the Pull
   file by the daemon's own loader, producer command trust, host timeout budget,
   matching hook and daemon builds and the running daemon's Pull state.

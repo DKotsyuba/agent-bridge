@@ -14,11 +14,11 @@ an exact native address, Bridge keeps them in SQLite custody and delivers them
 through native hooks, queues, live App Server, or direct-parent owners, and
 every uncertain outcome is retained for an audited operator decision.
 
-Current `main` source carries Cargo version `0.10.3`, producer API v1 (wire
+Current `main` source carries Cargo version `0.11.0`, producer API v1 (wire
 revision 4, core/native revision 3), and storage schema 11
-(`crates/bridge-core/src/schema.rs`). Published `v0.10.3` release archives
+(`crates/bridge-core/src/schema.rs`). Published `v0.11.0` release archives
 differ from `main`; do not imply unreleased changes on `main` are present in
-published `v0.10.3`. macOS Apple silicon is the supported release platform;
+published `v0.11.0`. macOS Apple silicon is the supported release platform;
 Linux x86_64/ARM64 are source and local-bundle candidates with separate native
 qualification requirements.
 

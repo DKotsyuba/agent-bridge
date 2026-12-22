@@ -259,8 +259,8 @@ a production outbox. Build it with
 Pin **both** `bridge-protocol` and `bridge-sdk` versions with exact commits or
 release archive checksums and build the consumer offline against those artifacts
 and locked third-party dependencies (current `main` differs from published
-`v0.10.3` release archives; do not assume unreleased `main` additions exist in
-`v0.10.3`). The
+`v0.11.0` release archives; do not assume unreleased `main` additions exist in
+`v0.11.0`). The
 source manifests inherit workspace metadata, so a standalone package must materialize its
 own manifests and a versioned protocol dependency. API v1, the legacy envelope schema and
 the database schema are distinct versions; unsupported versions refuse before mutation.
