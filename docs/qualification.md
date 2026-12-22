@@ -287,7 +287,7 @@ can show as `different_text`. The report does not measure `bridge-hook` wall tim
 against the legacy hook, admission refusals, duplicate side effects or the real
 host gates.
 
-## Linux two-account system shadow lab
+## Linux two-account system Pull lab
 
 Run this opt-in acceptance fixture in a fresh, disposable Linux VM with its
 network disconnected and no host directories mounted. The guest needs systemd
@@ -329,8 +329,11 @@ requires systemd to report a successful positive shutdown and checks that
 the coordinator, both workers, and both relays from its ready snapshot have
 exited. The script permits traversal of the lab root while keeping each
 account's state private. It uses distinct account-local
-generations, rejects foreign channel access and generation offers, checks
-validated shadow replies and ordinary Push output, and requires the worker's
-explicit deliver-configuration refusal on the second startup. Logs stay in the
-lab root. Discard the VM after collecting the result. The harness is the
+generations, rejects foreign channel access and generation offers, and checks
+validated shadow replies and ordinary Push output. A second startup switches one
+account to deliver while the other stays on shadow: the first gets its item once,
+ahead of Push, and its cookie appears only in its own database. A third
+startup gives the other account an unusable Pull file: that account keeps Push,
+and the first one is offered its stored cookie as another context. Logs stay in
+the lab root. Discard the VM after collecting the result. The harness is the
 repository's synthetic Claude stand-in.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise real Linux system-mode shadow Pull in a disposable systemd VM."""
+"""Exercise real Linux system-mode Pull, shadow then deliver, in a disposable systemd VM."""
 
 import argparse
 import grp
@@ -25,7 +25,11 @@ ACCOUNTS = (("a", 31001, 11), ("b", 31002, 22))
 BINARIES = ("bridge-native-daemon", "bridge-root-relay", "bridge-hook", "bridge-fixture")
 PYTHON = Path("/usr/bin/python3").resolve()
 
-# The producer records only synthetic assertions and returns a real Pull reply.
+# Hooks a queued Push may need while the coordinator looks at its recipient.
+PUSH_HOOKS = 20
+
+# The producer records only synthetic assertions and returns a real Pull reply:
+# its item, or `empty` when the same context already has it.
 PRODUCER = """\
 import json
 import os
@@ -34,18 +38,20 @@ import sys
 uid, address, marker, text = sys.argv[1:]
 request = json.load(sys.stdin)
 assert (os.getuid(), os.geteuid()) == (int(uid), int(uid))
-assert request["protocol"] == "bridge.pull.v1" and request["mode"] == "shadow"
+assert request["protocol"] == "bridge.pull.v1"
 assert request["event"]["name"] == "UserPromptSubmit"
 assert request["actor"]["address"] == address and request["actor"]["role"] == "root"
 assert request["native"] == {"session_id": address.rsplit("/", 1)[1]}
-assert "last_delivered" not in request
+last = request.get("last_delivered")
+assert last is None or request["mode"] == "deliver" and last["cookie"] == text
+seen = "none" if last is None else "same" if last["same_context"] else "other"
 with open(marker, "a", encoding="ascii") as output:
-    output.write(uid + "\\n")
-print(json.dumps({
-    "protocol": "bridge.pull.v1", "request_id": request["request_id"],
-    "status": "ok", "items": [{"kind": "memory.brief", "text": text}],
-    "cookie": "lab-cookie", "diag": {"code": "ok", "ms": 1},
-}))
+    output.write(f"{uid} {request['mode']} {seen}\\n")
+reply = {"protocol": "bridge.pull.v1", "request_id": request["request_id"],
+         "status": "empty", "diag": {"code": "ok", "ms": 1}}
+if seen != "same":
+    reply.update(status="ok", items=[{"kind": "memory.brief", "text": text}], cookie=text)
+print(json.dumps(reply))
 """
 
 
@@ -183,9 +189,12 @@ kinds = ["bridge.probe"]
         self.configure_pull("shadow")
 
     def configure_pull(self, mode):
-        """Write the selected mode into this account's private Pull configuration."""
+        """Write the selected mode, or an unusable file, as this account's Pull configuration."""
         path = self.state / "pull.toml"
         path.unlink(missing_ok=True)
+        if mode == "invalid":
+            write(path, "version = 2\n", self.uid)
+            return
         args = [str(PYTHON), "-I", str(ROOT / "producer.py"), str(self.uid),
                 self.address, str(self.marker), self.shadow]
         write(path, f"""\
@@ -244,9 +253,8 @@ namespace = "shadow-{self.label}"
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=3)
 
-    def hook(self, process, event, generation, *, expect_push=False):
-        """Check hook isolation and return bounded facts for a Push assertion."""
-        started = time.monotonic()
+    def exchange(self, process, event, generation):
+        """Run one real hook and return its output after the account isolation checks."""
         request = {"cmd": "hook", "bin": str(self.home / f"hook-{generation}"),
                    "socket": str(self.channel), "harness": "claude-code",
                    "payload": {"hook_event_name": event, "session_id": self.session}}
@@ -257,21 +265,44 @@ namespace = "shadow-{self.label}"
             require(selector.select(timeout=15), f"{self.name} hook timed out")
         reply = json.loads(process.stdout.readline())
         require(reply["status"] == 0, f"{self.name} hook failed")
-        if not expect_push:
-            require(not reply["stdout"], f"{self.name} unexpectedly emitted context")
         for label, _, _ in ACCOUNTS:
-            require(f"SHADOW_ITEM_{label}" not in reply["stdout"] + reply["stderr"],
-                    "shadow text appeared in hook output")
             if label != self.label:
-                require(f"ORDINARY_PUSH_{label}" not in reply["stdout"],
-                        "another account's Push appeared in hook output")
-        return (reply["stdout"].count(self.push), len(reply["stdout"]), len(reply["stderr"]),
+                output = reply["stdout"] + reply["stderr"]
+                require(f"SHADOW_ITEM_{label}" not in output
+                        and f"ORDINARY_PUSH_{label}" not in output,
+                        "another account's item or Push appeared in hook output")
+        return reply["stdout"], reply["stderr"]
+
+    def hook(self, process, event, generation, *, expect_push=False):
+        """Check a shadow hook and return bounded facts for a Push assertion."""
+        started = time.monotonic()
+        stdout, stderr = self.exchange(process, event, generation)
+        if not expect_push:
+            require(not stdout, f"{self.name} unexpectedly emitted context")
+        require(self.shadow not in stdout + stderr, "shadow text appeared in hook output")
+        return (stdout.count(self.push), len(stdout), len(stderr),
                 round((time.monotonic() - started) * 1000))
 
-    def publish(self):
-        """Publish one synthetic ordinary Inject event through the real core socket."""
+    def prompt(self, process):
+        """Return the context one prompt hook of this account's generation emitted."""
+        stdout, _ = self.exchange(process, "UserPromptSubmit", self.generation)
+        return json.loads(stdout)["hookSpecificOutput"]["additionalContext"] if stdout else ""
+
+    def cookies(self):
+        """Read the stored cookies as this user; the unit must be stopped."""
+        query = """\
+import sqlite3, sys
+rows = sqlite3.connect(sys.argv[1]).execute("SELECT address, cookie FROM pull_cookies")
+print("\\n".join(" ".join(map(str, row)) for row in rows))
+"""
+        result = command(PYTHON, "-I", "-c", query, self.state / "db", **self.credentials())
+        require(result.returncode == 0, f"{self.name} cookies are unreadable")
+        return result.stdout.split()
+
+    def publish(self, phase=""):
+        """Publish one synthetic ordinary Inject event of `phase` through the real core socket."""
         result = command(ROOT / "bin/claude", "publish", self.core, self.state / "token",
-                         self.address, "inject", f"push-{self.label}", self.push,
+                         self.address, "inject", f"push-{phase}{self.label}", self.push,
                          **self.credentials())
         require(result.returncode == 0 and "Published" in json.loads(result.stdout),
                 f"{self.name} ordinary Push admission failed")
@@ -364,8 +395,7 @@ def coordinator(phase):
             if result.returncode:
                 check_unit_absent()
             if completed:
-                expected = "success" if phase == "shadow" else "exit-code"
-                require(stop_result.read_text().splitlines() == [expected],
+                require(stop_result.read_text().splitlines() == ["success"],
                         f"unexpected systemd result for {phase} unit (see {phase}.stop)")
         except (OSError, RuntimeError, subprocess.SubprocessError):
             if completed:
@@ -423,12 +453,12 @@ def check_shadow_results(accounts, log):
             "shadow content appeared in daemon log")
 
 
-def check_positive(accounts, log, push_profile):
-    """Prove shadow and Push coexist, and return the ready process incarnations."""
+def wait_ready(accounts, log):
+    """Wait for the whole unit and return its process incarnations."""
     def ready():
         """Resolve coordinator activation from its protected status snapshot."""
         require(not any(row["event"] == "system_service_failed" for row in log_records(log)),
-                "shadow startup failed, see shadow.log")
+                f"startup failed, see {log.name}")
         status = RUNTIME / "status.json"
         if not status.exists():
             return False
@@ -451,8 +481,55 @@ def check_positive(accounts, log, push_profile):
                 "ready coordinator, worker, or relay exited before capture")
         return processes
 
-    processes = wait_for(ready, "coordinator did not become ready within 75 seconds (see shadow.log)",
-                         timeout=75)
+    return wait_for(ready, f"coordinator did not become ready within 75 seconds (see {log.name})",
+                    timeout=75)
+
+
+def check_stopped(processes, log):
+    """Require a clean shutdown that left no process of the unit behind."""
+    require(not any(row["event"] == "system_service_failed" for row in log_records(log)),
+            f"coordinator shutdown failed (see {log.name})")
+    wait_for(lambda: all(process_start_tick(pid) != tick for pid, tick in processes.items()),
+             "a coordinator, worker, or relay process survived shutdown", timeout=5)
+
+
+def check_deliver(accounts, log, phase, first_seen):
+    """Prove account a delivers its item, then Push, while account b gets only Push.
+
+    `first_seen` is what a's producer must learn about its cookie on the first
+    prompt. Returns the ready process incarnations.
+    """
+    processes = wait_ready(accounts, log)
+    with ExitStack() as stack:
+        harnesses = [stack.enter_context(account.harness()) for account in accounts]
+        for account, process in zip(accounts, harnesses):
+            account.marker.unlink(missing_ok=True)
+            account.publish(f"{phase}-")
+            first = account.prompt(process)
+            contexts = [first]
+            while account.push not in contexts[-1] and len(contexts) < PUSH_HOOKS:
+                contexts.append(account.prompt(process))
+            contexts.append(account.prompt(process))
+            text = "".join(contexts)
+            require(text.count(account.push) == 1, f"{account.name} Push was lost or repeated")
+            require(contexts[-1] == "", f"{account.name} repeated context")
+            seen = [line.split() for line in account.marker.read_text().splitlines()
+                    ] if account.marker.exists() else []
+            if account is accounts[0]:
+                require(first.startswith(account.shadow) and text.count(account.shadow) == 1,
+                        "the pulled item was lost, repeated or not first")
+                require(seen == [[str(account.uid), "deliver", first_seen]]
+                        + [[str(account.uid), "deliver", "same"]] * (len(contexts) - 1),
+                        "the producer saw an unexpected mode or cookie")
+            else:
+                require(account.shadow not in text, "an account without deliver got an item")
+                require(all(row[1] == "shadow" for row in seen), "unexpected deliver request")
+    return processes
+
+
+def check_shadow(accounts, log, push_profile):
+    """Prove shadow and Push coexist, and return the ready process incarnations."""
+    processes = wait_ready(accounts, log)
     with ExitStack() as stack:
         harnesses = [stack.enter_context(account.harness()) for account in accounts]
         for account, process, other in zip(accounts, harnesses, reversed(accounts)):
@@ -469,14 +546,14 @@ def check_positive(accounts, log, push_profile):
                 account.publish()
             account.check_first_push(process)
             account.hook(process, "UserPromptSubmit", account.generation)
-            require(account.marker.read_text().splitlines() == [str(account.uid)] * 2,
+            require(account.marker.read_text().splitlines() == [f"{account.uid} shadow none"] * 2,
                     "missing or unexpected account producer invocations")
     check_shadow_results(accounts, log)
     return processes
 
 
 def main():
-    """Prepare a fresh VM lab and exercise success and deliver-mode refusal."""
+    """Prepare a fresh VM lab and exercise shadow, a staged deliver switch and a bad file."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path)
     parser.add_argument("--push-profile", choices=("prequeued", "immediate"), default="prequeued")
@@ -501,23 +578,27 @@ def main():
     accounts = [Account(*spec, relay, relay_hash.hexdigest()) for spec in ACCOUNTS]
     write(ROOT / "system.toml", "version = 1\n" + "".join(a.system_entry() for a in accounts))
     with coordinator("shadow") as log:
-        processes = check_positive(accounts, log, args.push_profile)
-    require(not any(row["event"] == "system_service_failed" for row in log_records(log)),
-            "positive coordinator shutdown failed (see shadow.log)")
-    wait_for(lambda: all(process_start_tick(pid) != tick for pid, tick in processes.items()),
-             "a positive coordinator, worker, or relay process survived shutdown", timeout=5)
-    accounts[0].configure_pull("deliver")
+        processes = check_shadow(accounts, log, args.push_profile)
+    check_stopped(processes, log)
+    require(not any(account.cookies() for account in accounts), "shadow stored a cookie")
+    # Account a switches to deliver while b stays on shadow.
+    first, second = accounts
+    first.configure_pull("deliver")
     with coordinator("deliver") as log:
-        def refused():
-            """Require the worker's exact shadow-only refusal and coordinator failure."""
-            records = log_records(log)
-            return any(row["event"] == "system_service_failed" for row in records) and any(
-                row["event"] == "system_worker_failed"
-                and row["detail"] == "system pull requires shadow-only generations"
-                for row in records)
-
-        wait_for(refused, "system deliver refusal was not observed, see deliver.log")
-    print("PASS: two-UID system shadow Pull, Push, isolation, and deliver startup refusal")
+        processes = check_deliver(accounts, log, "deliver", "none")
+    check_stopped(processes, log)
+    expected = [first.address, first.shadow]
+    require(first.cookies() == expected and not second.cookies(),
+            "cookies are missing or in another account's database")
+    # A restart offers a's cookie as another context; b's bad file affects only b.
+    second.configure_pull("invalid")
+    with coordinator("invalid") as log:
+        processes = check_deliver(accounts, log, "invalid", "other")
+        require(sum(row["event"] == "pull_config_invalid" for row in log_records(log)) == 1,
+                "the refused Pull file was not reported once")
+    check_stopped(processes, log)
+    require(first.cookies() == expected, "the restart lost the delivered cookie")
+    print("PASS: two-UID system shadow and deliver Pull, Push, isolation, restart and a bad file")
 
 
 if __name__ == "__main__":
