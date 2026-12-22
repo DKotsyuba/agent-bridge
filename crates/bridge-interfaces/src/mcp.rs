@@ -414,7 +414,7 @@ fn status_summary(value: &Value) -> String {
         .unwrap_or_default();
     match native {
         Some("native_accepted") => format!("The recipient’s native queue accepted the message{} — wait for the recipient’s response.", time()),
-        Some("hook_emitted") => format!("Bridge handed the message to the recipient’s hook{} — wait for the recipient’s response.", time()),
+        Some("hook_emitted") => format!("Bridge handed the message to the recipient’s hook or native input{} — wait for the recipient’s response.", time()),
         Some("in_flight") => "Bridge has custody and the handoff is in progress — check again with bridge_status and do not resend.".into(),
         Some("native_held") => format!("The native route is holding the message{hold_reason} — check again with bridge_status and do not resend."),
         Some("written_no_receipt") => "The message was written without a receipt — check again with bridge_status and do not resend.".into(),
