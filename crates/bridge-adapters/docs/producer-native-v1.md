@@ -290,6 +290,13 @@ result or prompt, makes the hook send `flushed`. Any other line, end of input, o
 hook killed at the plugin's `timeoutMs` leaves the outcome unknown, and the context
 is not repeated. A plugin that ignores replies therefore never confirms one.
 
+`timeoutMs` is a hard bound: the plugin releases the call at that moment and kills the
+hook with `SIGKILL`, also when the hook ignores signals or its output stays open. A
+hook that cannot be started at all counts as no context. A producer may outlive a
+killed hook; what it had already taken from its own store for that call is lost.
+An older `bridge-hook` reads its input to the end and so runs into the bound on every
+call: install the new hook before enabling `inject`.
+
 Not supported, because OpenCode 2.3.0 and 2.6.6 only announce them and offer nothing
 a plugin can change: session start, resume and the time after a compaction. A pull
 configuration that names `SessionStart` or `PreToolUse` for `opencode` is refused.

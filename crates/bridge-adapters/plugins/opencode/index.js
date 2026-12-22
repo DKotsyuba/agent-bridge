@@ -83,15 +83,30 @@ export default {
     /** @type {Set<Promise<void>>} Context requests still running. */
     const contexts = new Set();
 
-    /** Invoke the existing bounded hook client without a shell or credentials.
+    /** Run the hook client without a shell or credentials. It always settles, at `timeout`
+     * at the latest: a hook that cannot start (no descriptors, not executable), ignores
+     * signals or leaves its output open is a lost observation, never a failed native call.
+     * @param {string[]} offer Extra hook arguments. @param {number} timeout Hard bound in ms, after which the hook is killed.
+     * @param {number} maxBuffer Output bound in bytes. @param {(child:import('node:child_process').ChildProcess)=>void} talk Exchange with the started hook.
+     * @returns {Promise<void>} Hook exit, failed start or the deadline; never rejects. */
+    function run(offer, timeout, maxBuffer, talk) {
+      return new Promise(resolve => {
+        const deadline = setTimeout(resolve, timeout);
+        const settle = () => { clearTimeout(deadline); resolve(); };
+        try {
+          const child = execFile(hookCommand, [channel, 'opencode', ...offer], { timeout, killSignal: 'SIGKILL', maxBuffer }, settle);
+          // Without descriptors there are no pipes; that is a failed start as well.
+          child.stdin.on('error', () => {});
+          talk(child);
+        } catch { settle(); }
+      });
+    }
+
+    /** Send one observation to the hook client.
      * @param {object} payload Lifecycle/native call metadata, never tool arguments or prompt text.
      * @returns {Promise<void>} Fail-open observation; never retries message effects. */
     function hook(payload) {
-      return new Promise(resolve => {
-        const child = execFile(hookCommand, [channel, 'opencode'], { timeout: 5000, maxBuffer: 65536 }, () => resolve());
-        child.stdin.on('error', () => {});
-        child.stdin.end(JSON.stringify(payload));
-      });
+      return run([], 5000, 65536, child => { child.stdin.end(JSON.stringify(payload)); });
     }
 
     /** Ask Bridge for the context of one native point and hand it to the session. The
@@ -99,14 +114,12 @@ export default {
      * closing its input instead leaves the outcome unknown. At `timeoutMs` the hook is
      * killed and its output dropped, so nothing is applied after the native point.
      * @param {object} payload Native metadata. @param {(context:string)=>void} apply Synchronous native mutation.
-     * @returns {Promise<void>} Fail-open completion after the hook has exited. */
+     * @returns {Promise<void>} Fail-open completion within `timeoutMs`. */
     function requestContext(payload, apply) {
-      return new Promise(resolve => {
-        const offer = inject.pullGeneration === undefined ? [] : ['--pull-gen', String(inject.pullGeneration)];
-        const child = execFile(hookCommand, [channel, 'opencode', ...offer], { timeout: inject.timeoutMs, maxBuffer: MAX_REPLY }, () => resolve());
-        /** @type {string|undefined} Bytes before the first line end; undefined once answered. */
-        let reply = '';
-        child.stdin.on('error', () => {});
+      const offer = inject.pullGeneration === undefined ? [] : ['--pull-gen', String(inject.pullGeneration)];
+      /** @type {string|undefined} Bytes before the first line end; undefined once answered or settled. */
+      let reply = '';
+      return run(offer, inject.timeoutMs, MAX_REPLY, child => {
         child.stdout.on('data', chunk => {
           if (reply === undefined) return;
           reply += chunk;
@@ -121,7 +134,7 @@ export default {
           child.stdin.end(answer);
         });
         child.stdin.write(JSON.stringify(payload) + '\n');
-      });
+      }).finally(() => { reply = undefined; });
     }
 
     /** Offer one native context point of a bound session. Requests of parallel calls
@@ -134,8 +147,7 @@ export default {
       if (!active || !actor || contexts.size >= MAX_PENDING) return;
       const request = requestContext({ hook_event_name: kind, session_id: sessionID, ...(actor.child ? { agent_id: sessionID } : {}), ...call }, apply);
       contexts.add(request);
-      await request;
-      contexts.delete(request);
+      try { await request; } finally { contexts.delete(request); }
     }
 
     /** Read immutable native parent facts. A timeout only discards metadata;
