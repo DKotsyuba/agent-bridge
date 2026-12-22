@@ -29,5 +29,7 @@ mod producer_ingress;
 mod pull_joint;
 #[path = "../qualify_codex.rs"]
 mod qualify_codex;
+#[path = "../system_deliver.rs"]
+mod system_deliver;
 #[path = "../system_multi_uid.rs"]
 mod system_multi_uid;
