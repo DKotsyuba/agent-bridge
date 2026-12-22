@@ -24,6 +24,10 @@ use serde::{Deserialize, Serialize};
 use crate::system_ipc::{BindingFacts, Event, HookFrame, Request, Response, WireOutcome};
 use crate::system_link::{Incoming, Link};
 
+/// The real coordinator and worker for tests that cannot start as root.
+#[cfg(feature = "test-fixtures")]
+pub mod fixture;
+
 /// One root-approved native namespace served by exactly one account.
 #[derive(Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -306,6 +310,38 @@ struct Coordinator {
 }
 
 impl Coordinator {
+    /// Fresh state for one generation that has not started its workers yet.
+    fn new(
+        scopes: BTreeMap<Scope, u32>,
+        links: BTreeMap<u32, Link>,
+        stopping: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            scopes,
+            links,
+            state: Mutex::new(CoordinatorState {
+                frozen: HashSet::new(),
+                busy: HashMap::new(),
+                native_busy: HashSet::new(),
+                maintenance: HashSet::new(),
+                polling: HashSet::new(),
+                work_hints: HashSet::new(),
+                windows: BTreeMap::new(),
+                cursors: BTreeMap::new(),
+                turns: HashMap::new(),
+                tickets: HashMap::new(),
+                next_ticket: 1,
+            }),
+            changed: Condvar::new(),
+            scheduler: OnceLock::new(),
+            fatal: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            starting: AtomicBool::new(true),
+            stopping,
+            jobs: AtomicUsize::new(0),
+        }
+    }
+
     /// Closes admission after an IPC, protocol or coordinator failure.
     fn fail(&self) {
         self.fatal.store(true, Ordering::SeqCst);
@@ -1784,30 +1820,7 @@ fn coordinate(config: SystemConfig, scopes: BTreeMap<Scope, u32>) -> Result<(), 
         return Err(error);
     }
     drop(sender);
-    let shared = Arc::new(Coordinator {
-        scopes,
-        links,
-        state: Mutex::new(CoordinatorState {
-            frozen: HashSet::new(),
-            busy: HashMap::new(),
-            native_busy: HashSet::new(),
-            maintenance: HashSet::new(),
-            polling: HashSet::new(),
-            work_hints: HashSet::new(),
-            windows: BTreeMap::new(),
-            cursors: BTreeMap::new(),
-            turns: HashMap::new(),
-            tickets: HashMap::new(),
-            next_ticket: 1,
-        }),
-        changed: Condvar::new(),
-        scheduler: OnceLock::new(),
-        fatal: AtomicBool::new(false),
-        active: AtomicBool::new(false),
-        starting: AtomicBool::new(true),
-        stopping: Arc::clone(&stopped),
-        jobs: AtomicUsize::new(0),
-    });
+    let shared = Arc::new(Coordinator::new(scopes, links, Arc::clone(&stopped)));
     let dispatcher = {
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || dispatch_incoming(shared, receiver))
@@ -2113,30 +2126,10 @@ mod tests {
             },
             2000,
         );
-        Arc::new(Coordinator {
-            scopes,
-            links,
-            state: Mutex::new(CoordinatorState {
-                frozen: HashSet::new(),
-                busy: HashMap::new(),
-                native_busy: HashSet::new(),
-                maintenance: HashSet::new(),
-                polling: HashSet::new(),
-                work_hints: HashSet::new(),
-                windows: BTreeMap::new(),
-                cursors: BTreeMap::new(),
-                turns: HashMap::new(),
-                tickets: HashMap::new(),
-                next_ticket: 1,
-            }),
-            changed: Condvar::new(),
-            scheduler: OnceLock::new(),
-            fatal: AtomicBool::new(false),
-            active: AtomicBool::new(true),
-            starting: AtomicBool::new(false),
-            stopping: Arc::new(AtomicBool::new(false)),
-            jobs: AtomicUsize::new(0),
-        })
+        let coordinator = Coordinator::new(scopes, links, Arc::new(AtomicBool::new(false)));
+        coordinator.active.store(true, Ordering::SeqCst);
+        coordinator.starting.store(false, Ordering::SeqCst);
+        Arc::new(coordinator)
     }
 
     /// Supplies a real source store behind a synthetic coordinator RPC peer.

@@ -279,7 +279,7 @@ Claude Code and Codex offer Pull. The hook first verifies the channel as for eve
 hook (private directory, listener of the same user). A daemon without Pull, or
 without a plan for the event, answers the offer like any hook; a hook token still
 answers an unplanned `PreToolUse` only. Daemon configuration is described in
-[Opt-in Pull](../../../docs/configuration.md#opt-in-pull-standalone-daemon).
+[Opt-in Pull](../../../docs/configuration.md#opt-in-pull).
 
 When the daemon answers with a `pull_plan`, the hook checks it against its own
 event before it starts anything and refuses the whole plan (nothing runs, nothing
@@ -329,7 +329,7 @@ frames unconfirmed (`OutcomeUnknown`) and commits no delivered-item cookie; an
 `empty` update already committed at assembly remains. There is no confirmation
 slot after `ok`, and a `pull_complete` on a fresh connection with no plan is
 refused. Wire shapes are unchanged; this is not retry advice or a durable replay
-path. System mode remains shadow-only.
+path.
 
 ### Run receipt projection (`run_bind_v1`)
 

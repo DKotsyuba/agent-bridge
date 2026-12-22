@@ -6,6 +6,17 @@ source, and the crates are not published to crates.io.
 
 ## Unreleased
 
+### Added
+
+- The Linux system service delivers Pull items: an account's `[pull]` accepts
+  `deliver_generations` beside `shadow_generations`, with the semantics of the
+  standalone daemon and cookies in that account's own database. Until now a
+  deliver generation stopped the whole service. Accounts without `[pull]` and
+  hooks of earlier releases are unchanged, and no wire or schema changed.
+- The operator `counts` response of a system account reports its build and Pull
+  state, so `bridge doctor` checks them. `pull.budget` shows
+  `system_producer_ms`, the producer time left in the system service.
+
 ## [0.11.0] - 2026-12-22
 
 ### Fixed
@@ -63,7 +74,7 @@ source, and the crates are not published to crates.io.
   `bridge-protocol` supplies the DTOs, strict codec and std-only helpers,
   re-exported by `bridge-sdk`. See the
   [Pull v1 contract](crates/bridge-protocol/docs/pull-v1.md) and
-  [configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
+  [configuration](docs/configuration.md#opt-in-pull).
 - Linux system-service Pull shadow mode: an account worker loads its optional
   `[pull]` configuration after dropping to the account UID with the same trust
   checks; it accepts only `shadow_generations` and refuses any
@@ -171,7 +182,7 @@ source, and the crates are not published to crates.io.
   cookies, while any partial or ambiguous write stays unknown; in-memory cookie
   limits are LRU 1024 addresses, 64 oldest-evicted cookies per address, and
   4096 remembered tool calls. See
-  [Pull configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
+  [Pull configuration](docs/configuration.md#opt-in-pull).
 
 ## [0.10.3] - 2026-12-06
 

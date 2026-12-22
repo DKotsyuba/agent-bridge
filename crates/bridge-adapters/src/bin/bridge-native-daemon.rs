@@ -340,14 +340,7 @@ fn main() -> ExitCode {
             return code;
         }
     };
-    running.set_daemon_info(service::DaemonInfo {
-        build: Some(format!(
-            "{}+{}",
-            env!("CARGO_PKG_VERSION"),
-            option_env!("BRIDGE_BUILD_LABEL").unwrap_or("dev")
-        )),
-        pull: Some(channel.pull_state().into()),
-    });
+    running.set_daemon_info(channel.daemon_info());
     let ingresses = match ProducerIngress::serve_all(prepared, &running) {
         Ok(ingresses) => ingresses,
         Err(error) => {

@@ -3,8 +3,9 @@
 //! the push frames in that hook's single reply.
 //!
 //! Pull requires a trusted configuration ([`PullConfig::load`]) and a hook
-//! offer with a configured generation. A system account worker accepts only
-//! shadow generations and plans only while active with a live coordinator link.
+//! offer with a configured generation. A system account worker plans in both
+//! modes, over its own account's store, but only while it is active with a live
+//! coordinator link.
 //!
 //! Exchange on the hook's own channel connection, one JSON line each:
 //!
@@ -33,6 +34,13 @@
 //! complete line while the peer is present and the drain and reply fit the
 //! host window. An incomplete line leaves Push queued so its confirmation
 //! cannot be preceded by an outstanding completion.
+//!
+//! In a system worker Push is drained by an RPC to the coordinator, so a plan of
+//! either mode whose hook may also drain Push leaves that RPC's full time out of
+//! its producer budget. A deliver reply that can no longer fit the RPC skips
+//! it: the pulled items are still delivered and Push stays queued. Items are
+//! account-local, so a refused drain RPC does not take them away; a lost link,
+//! a fenced worker or a changed binding epoch does, without a cookie write.
 //!
 //! The daemon never starts a producer: the hook runs the plan's argv as its own
 //! user, and that argv comes only from the trusted configuration. The daemon
@@ -74,7 +82,7 @@
 //! the stored cookie's epoch and generation are the current ones. An `ok`
 //! reply's cookie is written only after the matching `flushed` of the reply that
 //! carried all its items; an `empty` reply's cookie is written at once; shadow
-//! plans and system states write nothing. A cookie that cannot be read plans as
+//! plans write nothing. A cookie that cannot be read plans as
 //! absent, and one that cannot be written stays as it was. No registry or memory
 //! lock is held while the store is used.
 
@@ -132,8 +140,12 @@ const HOST_MARGIN_MS: u32 = 1500;
 /// Time outside the shadow reply window for hook startup and final output.
 const SHADOW_REPLY_MARGIN_MS: u32 = 250;
 
-/// Time for the worker to process an expired completion before starting Push.
-const SHADOW_DRAIN_SLACK_MS: u32 = 250;
+/// Full time of a system worker's drain RPC, including the coordinator's 2.4 s
+/// drain window.
+pub(crate) const SYSTEM_DRAIN_RPC: Duration = Duration::from_secs(3);
+
+/// Time for the worker to process a completion before starting Push.
+const SYSTEM_DRAIN_SLACK_MS: u32 = 250;
 
 /// Shortest plan deadline worth starting; a hook with less of its plan's time
 /// left starts no producer.
@@ -777,6 +789,12 @@ impl PullConfig {
                         event: kind.as_str(),
                         host_timeout_ms: ceiling + HOST_MARGIN_MS,
                         reserved_ms: HOST_MARGIN_MS,
+                        system_producer_ms: if kind.is_context_point() {
+                            ceiling.saturating_sub(drain_reserve_ms(SYSTEM_DRAIN_RPC))
+                        } else {
+                            *ceiling
+                        }
+                        .min(MAX_PULL_DEADLINE_MS),
                         producer_ms: (*ceiling).min(MAX_PULL_DEADLINE_MS),
                     })
                 })
@@ -792,16 +810,6 @@ impl PullConfig {
                     max_bytes: producer.max_bytes,
                 })
                 .collect(),
-        }
-    }
-
-    /// Refuses configurations that could deliver Pull items on a system account.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn require_shadow_only(&self) -> Result<(), &'static str> {
-        if self.deliver.is_empty() {
-            Ok(())
-        } else {
-            Err("system pull requires shadow-only generations")
         }
     }
 
@@ -969,6 +977,9 @@ pub struct PullEventBudget {
     pub reserved_ms: u32,
     /// Most a plan can give its producers, before admission time.
     pub producer_ms: u32,
+    /// The same in an account of the Linux system service, whose hook that may
+    /// drain Push also keeps time for the coordinator.
+    pub system_producer_ms: u32,
 }
 
 /// One enabled producer, without its command.
@@ -1282,19 +1293,27 @@ pub(crate) struct Commit {
 pub(crate) struct PullState {
     /// The validated configuration.
     config: PullConfig,
-    /// The daemon's store of deliver cookies; `None` for a system state.
-    custody: Option<Arc<dyn Custody>>,
+    /// The daemon's store of deliver cookies; in a system worker, the store of
+    /// its one account.
+    custody: Arc<dyn Custody>,
     /// Deliver bookkeeping behind one short lock, never held across I/O or a
     /// store call.
     memory: Mutex<Memory>,
     /// Independent planning and context history for observational requests.
     shadow: Mutex<Memory>,
     /// System worker admission gate and full RPC window, when coordinator-routed.
-    system: Option<SystemShadow>,
+    system: Option<SystemRoute>,
+}
+
+/// Host time a system plan keeps for a drain RPC of `rpc`.
+fn drain_reserve_ms(rpc: Duration) -> u32 {
+    u32::try_from(rpc.as_millis())
+        .unwrap_or(u32::MAX)
+        .saturating_add(SYSTEM_DRAIN_SLACK_MS)
 }
 
 /// Live system-worker admission and the full time required to start a drain RPC.
-struct SystemShadow {
+struct SystemRoute {
     /// True only when the worker and its coordinator link admit new plans.
     active: Box<dyn Fn() -> bool + Send + Sync>,
     /// The fixed worker RPC timeout, including coordinator processing.
@@ -1313,7 +1332,7 @@ impl PullState {
                 .ok_or_else(|| "custody unavailable".to_string())?
                 .map_err(|error| error.to_string())?
         };
-        Ok(Self::build(config, Some(custody), run))
+        Ok(Self::build(config, custody, run))
     }
 
     /// `deliver` with any deliver generation, else `shadow` with any shadow
@@ -1329,7 +1348,7 @@ impl PullState {
     }
 
     /// A state of `run` with empty memory.
-    fn build(config: PullConfig, custody: Option<Arc<dyn Custody>>, run: u64) -> Self {
+    fn build(config: PullConfig, custody: Arc<dyn Custody>, run: u64) -> Self {
         let memory = || {
             Mutex::new(Memory {
                 run,
@@ -1345,17 +1364,18 @@ impl PullState {
         }
     }
 
-    /// Creates system state only for a shadow-only configuration; it has no
-    /// cookie store.
+    /// [`Self::new`] for a system account worker over that account's own store:
+    /// it plans only while `active`, and reserves `drain_budget` for the
+    /// coordinator RPC that drains Push.
     #[cfg(target_os = "linux")]
-    pub(crate) fn system_shadow(
+    pub(crate) fn system(
         config: PullConfig,
+        custody: Arc<dyn Custody>,
         drain_budget: Duration,
         active: impl Fn() -> bool + Send + Sync + 'static,
-    ) -> Result<Self, &'static str> {
-        config.require_shadow_only()?;
-        let mut state = Self::build(config, None, 0);
-        state.system = Some(SystemShadow {
+    ) -> Result<Self, String> {
+        let mut state = Self::new(config, custody)?;
+        state.system = Some(SystemRoute {
             active: Box::new(active),
             drain_budget,
         });
@@ -1392,10 +1412,8 @@ impl PullState {
     /// overwrite a row they did not read.
     fn load_cookies(&self, admission: &HookAdmission) -> Vec<StoredPullCookie> {
         let address = admission.address.to_canonical_string();
-        let loaded = self.custody.as_ref().and_then(|custody| {
-            with_custody(custody.as_ref(), |storage| {
-                storage.pull_cookies(&address, &admission.native_id)
-            })
+        let loaded = with_custody(self.custody.as_ref(), |storage| {
+            storage.pull_cookies(&address, &admission.native_id)
         });
         match loaded {
             Some(Ok(rows)) => rows,
@@ -1548,15 +1566,9 @@ impl PullState {
         let (mode, selected) = self.select(harness, admission, payload, ask)?;
         let harness_name = harness.as_str();
         let ceiling = self.event_ceiling(harness, admission.kind)?;
-        let drain_ms = if mode == PullMode::Shadow && admission.drain.is_some() {
-            self.system.as_ref().map_or(0, |system| {
-                u32::try_from(system.drain_budget.as_millis())
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(SHADOW_DRAIN_SLACK_MS)
-            })
-        } else {
-            0
-        };
+        let route = self.system.as_ref().filter(|_| admission.drain.is_some());
+        let drain_budget = route.map_or(Duration::ZERO, |system| system.drain_budget);
+        let drain_ms = route.map_or(0, |system| drain_reserve_ms(system.drain_budget));
         let ceiling = ceiling.saturating_sub(drain_ms).min(MAX_PULL_DEADLINE_MS);
         let root = admission.role == ActorRole::Root;
         // A tool event without its call id cannot be deduplicated, and its
@@ -1658,6 +1670,12 @@ impl PullState {
             epoch,
             budget_end: ask.accepted
                 + Duration::from_millis(u64::from(ceiling)).saturating_sub(spent),
+            // Shadow drains Push in its own host window (`ShadowWindow`).
+            drain_reserve: match mode {
+                PullMode::Deliver => Duration::from_millis(u64::from(drain_ms)),
+                PullMode::Shadow => Duration::ZERO,
+            },
+            drain_budget,
         })
     }
 
@@ -1733,10 +1751,8 @@ impl PullState {
         drop(memory);
         let mut conflicts = total - writes.len();
         if let Some(address) = address {
-            let written = self.custody.as_ref().and_then(|custody| {
-                with_custody(custody.as_ref(), |storage| {
-                    storage.commit_pull_cookies(&address, &writes)
-                })
+            let written = with_custody(self.custody.as_ref(), |storage| {
+                storage.commit_pull_cookies(&address, &writes)
             });
             match written {
                 Some(Ok(refused)) => conflicts += refused,
@@ -1803,6 +1819,11 @@ pub(crate) struct Planned<'a> {
     /// Latest end of the runs: the accept time plus the event's ceiling, so
     /// the host margin stays for the reply.
     budget_end: Instant,
+    /// Host time a system deliver plan kept out of its budget for the drain
+    /// RPC, which the reply may still use; zero otherwise.
+    drain_reserve: Duration,
+    /// Full time of that drain RPC; zero when the drain is local.
+    drain_budget: Duration,
 }
 
 impl Planned<'_> {
@@ -1812,11 +1833,15 @@ impl Planned<'_> {
         &self.plan
     }
 
-    /// The latest safe start of the hook's reply: the budget end plus
-    /// [`REPORT_MARGIN_MS`], so the reply keeps the host margin of the latest
-    /// timely completion.
-    fn reply_by(&self) -> Instant {
+    /// The latest timely completion: the budget end plus [`REPORT_MARGIN_MS`].
+    fn report_by(&self) -> Instant {
         self.budget_end + Duration::from_millis(REPORT_MARGIN_MS)
+    }
+
+    /// The latest safe start of the hook's reply: [`Self::report_by`] plus the
+    /// time reserved for the drain RPC, so the reply keeps the host margin.
+    fn reply_by(&self) -> Instant {
+        self.report_by() + self.drain_reserve
     }
 
     /// Sends the plan and reads its `pull_complete`, then checks every result
@@ -1855,8 +1880,7 @@ impl Planned<'_> {
     /// whether it is late; a later one is still read for
     /// [`PULL_COMPLETE_GRACE_MS`], but it is stale. After the epoch read, which
     /// may wait for a busy registry, the hook must still be connected and the
-    /// reply must still start by the budget end plus the report margin, so it
-    /// keeps the host margin of the latest timely completion.
+    /// reply must still be able to start by [`Self::reply_by`].
     ///
     /// `None` (nothing delivered, no cookie written): the hook did not complete
     /// the plan by its due time (write failure, EOF, timeout, a late or
@@ -1871,7 +1895,7 @@ impl Planned<'_> {
         let report = Duration::from_millis(REPORT_MARGIN_MS);
         let reply_by = self.reply_by();
         let deadline = Instant::now() + Duration::from_millis(u64::from(self.plan.deadline_ms));
-        let due = (deadline + report).min(reply_by);
+        let due = (deadline + report).min(self.report_by());
         let wait = (due + Duration::from_millis(PULL_COMPLETE_GRACE_MS))
             .saturating_duration_since(Instant::now());
         let line = read_line(reader, wait);
@@ -2109,6 +2133,7 @@ impl Planned<'_> {
             text,
             pending,
             reply_by: self.reply_by(),
+            drain_budget: self.drain_budget,
             completion: None,
         }
     }
@@ -2143,9 +2168,11 @@ pub(crate) struct Pulled {
     text: String,
     /// Cookie writes of the delivered producers.
     pending: Vec<Commit>,
-    /// The plan's budget end plus the report margin: a reply started later
-    /// could outlive the host's hook timeout.
+    /// The plan's safe reply start: a reply started later could outlive the
+    /// host's hook timeout.
     reply_by: Instant,
+    /// Full time of a coordinator drain RPC; zero when the drain is local.
+    drain_budget: Duration,
     /// The accepted completion line, whose repeats the confirmation read
     /// consumes.
     completion: Option<Completion>,
@@ -2173,6 +2200,12 @@ impl Pulled {
     /// The hook then gets no reply carrying these items or push frames.
     pub(crate) fn reply_late(&self) -> bool {
         Instant::now() > self.reply_by
+    }
+
+    /// Whether draining Push now still leaves the reply its safe start even if
+    /// the coordinator RPC takes its full time; always true for a local drain.
+    pub(crate) fn can_drain(&self) -> bool {
+        self.drain_budget.is_zero() || Instant::now() + self.drain_budget < self.reply_by
     }
 
     /// Hook reply bytes to keep from push frames: the text and the separator
@@ -2271,7 +2304,7 @@ pub(super) fn serve(
     )
 }
 
-/// Rechecks the exact Push attestation on system shadow channels. A held or
+/// Rechecks the exact Push attestation on system channels with Pull. A held or
 /// renewed binding and a fenced or disconnected worker cannot start an RPC.
 pub(super) fn system_drain_allowed(
     state: &ChannelState,
@@ -3856,13 +3889,23 @@ argv.claude-code = ["{exe}", "memory"]
         check_departure_after_planning(PullState::in_memory(config()));
     }
 
+    /// A system worker's state over its own in-memory account store.
+    #[cfg(target_os = "linux")]
+    fn system_state(
+        config: PullConfig,
+        drain_budget: Duration,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> PullState {
+        PullState::system(config, shared_store(), drain_budget, active).unwrap()
+    }
+
     /// System shadow treats an observed departure before plan write as terminal.
     #[cfg(target_os = "linux")]
     #[test]
     fn system_shadow_departure_after_planning_skips_push() {
         let mut config = config();
         config.deliver.clear();
-        let state = PullState::system_shadow(config, Duration::from_secs(3), || true).unwrap();
+        let state = system_state(config, Duration::from_secs(3), || true);
         check_departure_after_planning(state);
     }
 
@@ -3988,7 +4031,7 @@ argv.claude-code = ["{exe}", "memory"]
     fn system_shadow_completion_preserves_the_push_window() {
         let mut config = config();
         config.deliver.clear();
-        let state = PullState::system_shadow(config, Duration::from_secs(3), || true).unwrap();
+        let state = system_state(config, Duration::from_secs(3), || true);
         check_shadow_completion(
             state,
             &[
@@ -4030,12 +4073,11 @@ argv.claude-code = ["{exe}", "memory"]
     }
 
     /// System shadow preserves the entire drain RPC across busy retries, and
-    /// rejects deliver-enabled configuration and inactive planning.
+    /// rejects inactive planning.
     #[cfg(target_os = "linux")]
     #[test]
     fn system_shadow_preserves_rpc_budget_after_busy_retry() {
         let rpc = Duration::from_secs(3);
-        assert!(PullState::system_shadow(config(), rpc, || true).is_err());
         let mut config = config();
         config.deliver.clear();
         let root = draining();
@@ -4049,13 +4091,13 @@ argv.claude-code = ["{exe}", "memory"]
             },
             ..deliver()
         };
-        let inactive = PullState::system_shadow(config.clone(), rpc, || false).unwrap();
+        let inactive = system_state(config.clone(), rpc, || false);
         assert!(
             inactive
                 .plan_now(harness, &root, &payload, ask, 3)
                 .is_none()
         );
-        let state = PullState::system_shadow(config, rpc, || true).unwrap();
+        let state = system_state(config, rpc, || true);
         let planned = state.plan_now(harness, &root, &payload, ask, 3).unwrap();
         assert_eq!(
             planned.budget_end,
@@ -4363,17 +4405,18 @@ argv.claude-code = ["{exe}", "memory"]
         if !matching {
             config.producers.clear();
         }
-        let pull = PullState::system_shadow(config, Duration::from_secs(3), || true).unwrap();
+        let pull = system_state(config, Duration::from_secs(3), || true);
         channel.pull = Some(Arc::new(pull));
         lock_registry(&channel.registry).fixture_install_inject_binding(&draining().address, 3);
         (sink, channel)
     }
 
-    /// Exchanges one admitted system shadow offer over a socket pair and
-    /// reports whether it used the ordinary no-plan path.
+    /// Exchanges one admitted offer of `generation` over a socket pair of a system
+    /// channel and reports whether it used the ordinary no-plan path.
     #[cfg(target_os = "linux")]
     fn system_hook(
         channel: &ChannelState,
+        generation: u64,
         epoch: u64,
         client: impl FnOnce(&mut BufReader<UnixStream>) + Send,
     ) -> bool {
@@ -4384,7 +4427,7 @@ argv.claude-code = ["{exe}", "memory"]
         let harness = Harness::CLAUDE_CODE;
         let ask = PullAsk {
             offer: PullOffer {
-                generation: 11,
+                generation,
                 ..OFFER
             },
             ..deliver()
@@ -4447,7 +4490,7 @@ argv.claude-code = ["{exe}", "memory"]
     fn system_shadow_no_plan_preserves_short_hook_push() {
         for (host_ms, matching) in [(3000, true), (3000, false), (5000, false)] {
             let (sink, channel) = system_store_channel(host_ms, matching);
-            assert!(system_hook(&channel, 3, confirm_system_push));
+            assert!(system_hook(&channel, 11, 3, confirm_system_push));
             assert_eq!(sink.drains.load(Ordering::SeqCst), 1);
             assert_eq!(
                 sink.queued_state(),
@@ -4465,7 +4508,7 @@ argv.claude-code = ["{exe}", "memory"]
 
         for prefix_len in [0, 1, crate::server::MAX_REQUEST_BYTES + 1] {
             let (sink, channel) = system_store_channel(6000, true);
-            assert!(!system_hook(&channel, 3, |hook| {
+            assert!(!system_hook(&channel, 11, 3, |hook| {
                 let HookReply::Plan(plan) = system_reply(hook) else {
                     panic!("expected plan");
                 };
@@ -4508,7 +4551,7 @@ argv.claude-code = ["{exe}", "memory"]
                 reply_by: cutoff + rpc_budget,
                 drain_budget: rpc_budget,
             };
-            let pull = PullState::system_shadow(config, rpc_budget, move || {
+            let pull = system_state(config, rpc_budget, move || {
                 // The worker is inside the registry authority check when
                 // either event occurs, so the final drain check must follow it.
                 assert!(window.can_drain());
@@ -4519,8 +4562,7 @@ argv.claude-code = ["{exe}", "memory"]
                     assert!(!window.can_drain());
                 }
                 true
-            })
-            .unwrap();
+            });
             channel.pull = Some(Arc::new(pull));
             reply_hook(
                 &channel,
@@ -4558,7 +4600,7 @@ argv.claude-code = ["{exe}", "memory"]
     #[test]
     fn system_shadow_rebind_before_completion_holds_stale_push() {
         let (sink, channel) = system_store_channel(8000, true);
-        assert!(!system_hook(&channel, 3, |hook| {
+        assert!(!system_hook(&channel, 11, 3, |hook| {
             let HookReply::Plan(plan) = system_reply(hook) else {
                 panic!("expected plan");
             };
@@ -4580,14 +4622,14 @@ argv.claude-code = ["{exe}", "memory"]
             sink.queued_state(),
             (DeliveryState::Unhanded, "none".into())
         );
-        assert!(system_hook(&channel, 3, |hook| {
+        assert!(system_hook(&channel, 11, 3, |hook| {
             assert!(matches!(
                 system_reply(hook),
                 HookReply::Channel(ChannelResponse::Ok)
             ));
         }));
         assert_eq!(sink.drains.load(Ordering::SeqCst), 0);
-        assert!(!system_hook(&channel, 4, |hook| {
+        assert!(!system_hook(&channel, 11, 4, |hook| {
             let HookReply::Plan(plan) = system_reply(hook) else {
                 panic!("expected plan");
             };
@@ -4599,6 +4641,190 @@ argv.claude-code = ["{exe}", "memory"]
             sink.queued_state(),
             (DeliveryState::HookSubmitted, "hook_submitted".into())
         );
+    }
+
+    /// A system deliver plan leaves the drain RPC's full time out of its budget
+    /// only when the hook may drain, still accepts no completion after that
+    /// budget, and lets the reply use the reserved time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_deliver_reserves_the_drain_rpc() {
+        let state = system_state(config(), Duration::from_secs(3), || true);
+        let ask = deliver();
+        let plan = |actor: &HookAdmission, spent_ms| {
+            let offer = PullOffer { spent_ms, ..OFFER };
+            let ask = PullAsk { offer, ..ask };
+            state.plan_now(
+                Harness::CLAUDE_CODE,
+                actor,
+                &payload(actor.kind, None),
+                ask,
+                3,
+            )
+        };
+        let after = |ms| ask.accepted + Duration::from_millis(ms);
+        let (draining, quiet) = (draining(), prompt_root());
+        let planned = plan(&draining, None).unwrap();
+        assert_eq!(planned.budget_end, after(3250));
+        assert_eq!(planned.report_by(), after(3500));
+        assert_eq!(planned.reply_by(), after(6750));
+        drop(planned);
+        let planned = plan(&quiet, None).unwrap();
+        assert_eq!(planned.budget_end, after(6500));
+        assert_eq!(planned.reply_by(), after(6750));
+        drop(planned);
+        assert!(plan(&draining, Some(3200)).is_none());
+        assert!(plan(&quiet, Some(3200)).is_some());
+    }
+
+    /// On one system channel a shadow offer leaves the store alone and a deliver
+    /// offer sends its item ahead of Push, writing the cookie only after the
+    /// reply was flushed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_deliver_and_shadow_share_a_channel() {
+        let (sink, mut channel) = queued_channel();
+        let store = shared_store();
+        let custody = Arc::clone(&store) as Arc<dyn Custody>;
+        let state = PullState::system(config(), custody, Duration::from_secs(3), || true).unwrap();
+        channel.pull = Some(Arc::new(state));
+        let root = draining();
+        lock_registry(&channel.registry).fixture_install_inject_binding(&root.address, 3);
+        let answer = |hook: &mut BufReader<UnixStream>| {
+            let HookReply::Plan(plan) = system_reply(hook) else {
+                panic!("expected plan");
+            };
+            let item = reply(
+                &plan.pulls[0],
+                PullStatus::Ok,
+                &["shadow item"],
+                cookie("m1"),
+            );
+            complete(hook.get_mut(), &plan, vec![item]);
+        };
+        assert!(!system_hook(&channel, 11, 3, |hook| {
+            answer(hook);
+            confirm_system_push(hook);
+        }));
+        assert!(stored_rows(&store, &root).is_empty());
+
+        sink.publish("later", "later push");
+        assert!(!system_hook(&channel, 12, 3, |hook| {
+            answer(hook);
+            let HookReply::Channel(ChannelResponse::Inject { stdout, digest }) = system_reply(hook)
+            else {
+                panic!("expected items and Push");
+            };
+            let item = stdout.find("shadow item").unwrap();
+            assert!(item < stdout.find("later push").unwrap(), "{stdout}");
+            assert!(stored_rows(&store, &root).is_empty());
+            hook.get_mut().write_all(&flushed_line(&digest)).unwrap();
+        }));
+        let rows = stored_rows(&store, &root);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cookie.as_deref(), Some("m1"));
+        assert_eq!(
+            sink.state_of("later"),
+            (DeliveryState::HookSubmitted, "hook_submitted".into())
+        );
+    }
+
+    /// A session bound again, or a worker fenced, while the hook runs its producers
+    /// gets no item: no cookie is written and no Push is reserved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_deliver_change_before_completion_delivers_nothing() {
+        for rebind in [true, false] {
+            let (sink, mut channel) = queued_channel();
+            let store = shared_store();
+            let custody = Arc::clone(&store) as Arc<dyn Custody>;
+            let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let admits = Arc::clone(&active);
+            let rpc = Duration::from_secs(3);
+            let state = PullState::system(config(), custody, rpc, move || {
+                admits.load(Ordering::SeqCst)
+            });
+            channel.pull = Some(Arc::new(state.unwrap()));
+            let root = draining();
+            lock_registry(&channel.registry).fixture_install_inject_binding(&root.address, 3);
+            assert!(!system_hook(&channel, 12, 3, |hook| {
+                let HookReply::Plan(plan) = system_reply(hook) else {
+                    panic!("expected plan");
+                };
+                if rebind {
+                    lock_registry(&channel.registry)
+                        .fixture_install_inject_binding(&root.address, 4);
+                } else {
+                    active.store(false, Ordering::SeqCst);
+                }
+                let item = reply(&plan.pulls[0], PullStatus::Ok, &["stale"], cookie("m1"));
+                complete(hook.get_mut(), &plan, vec![item]);
+                assert!(matches!(
+                    system_reply(hook),
+                    HookReply::Channel(ChannelResponse::Ok)
+                ));
+            }));
+            assert!(stored_rows(&store, &root).is_empty(), "rebind: {rebind}");
+            assert_eq!(
+                sink.queued_state(),
+                (DeliveryState::Unhanded, "none".into())
+            );
+        }
+    }
+
+    /// A deliver reply that can no longer fit the whole drain RPC still carries
+    /// its items and leaves Push queued; one that fits drains Push.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_deliver_skips_a_drain_that_no_longer_fits() {
+        for (left_ms, drained) in [(2_000, false), (20_000, true)] {
+            let (sink, mut channel) = queued_channel();
+            let rpc = Duration::from_secs(3);
+            channel.pull = Some(Arc::new(system_state(config(), rpc, || true)));
+            let root = draining();
+            lock_registry(&channel.registry).fixture_install_inject_binding(&root.address, 3);
+            let pulled = Pulled {
+                text: "brief".into(),
+                pending: Vec::new(),
+                reply_by: Instant::now() + Duration::from_millis(left_ms),
+                drain_budget: rpc,
+                completion: None,
+            };
+            let (daemon, hook) = UnixStream::pair().unwrap();
+            let mut writer = daemon.try_clone().unwrap();
+            let mut reader = BufReader::new(daemon);
+            let hook = std::thread::spawn(move || {
+                let mut hook = BufReader::new(hook);
+                let HookReply::Channel(ChannelResponse::Inject { stdout, digest }) =
+                    system_reply(&mut hook)
+                else {
+                    panic!("expected the item");
+                };
+                hook.get_mut().write_all(&flushed_line(&digest)).unwrap();
+                stdout
+            });
+            reply_hook(
+                &channel,
+                crate::os::PeerIdentity {
+                    pid: std::process::id(),
+                    uid: 0,
+                },
+                Harness::CLAUDE_CODE,
+                &root,
+                Step::Pulled(pulled),
+                &mut reader,
+                &mut writer,
+            );
+            let stdout = hook.join().unwrap();
+            assert!(stdout.contains("brief"), "{stdout}");
+            assert_eq!(stdout.contains("queued push"), drained, "{stdout}");
+            let expected = if drained {
+                (DeliveryState::HookSubmitted, "hook_submitted".into())
+            } else {
+                (DeliveryState::Unhanded, "none".into())
+            };
+            assert_eq!(sink.queued_state(), expected);
+        }
     }
 
     /// Plays one root `UserPromptSubmit` pull hook on a fresh queued channel:
@@ -5169,6 +5395,7 @@ argv.claude-code = ["{exe}", "memory"]
             text,
             pending: Vec::new(),
             reply_by: Instant::now(),
+            drain_budget: Duration::ZERO,
             completion: None,
         };
         let reservation = pulled.reserved_wire_bytes();
@@ -5356,7 +5583,7 @@ argv.claude-code = ["{exe}", "memory"]
     fn system_shadow_consumes_repeated_completions_before_push_confirmation() {
         for (repeats, confirmed) in [(2, true), (3, false)] {
             let (sink, channel) = system_store_channel(6000, true);
-            assert!(!system_hook(&channel, 3, |hook| {
+            assert!(!system_hook(&channel, 11, 3, |hook| {
                 let HookReply::Plan(plan) = system_reply(hook) else {
                     panic!("expected plan");
                 };
@@ -6746,10 +6973,13 @@ argv.codex = ["{exe}"]
         {
             let mut only_shadow = config();
             only_shadow.deliver.clear();
+            let store = shared_store();
+            let custody = Arc::clone(&store) as Arc<dyn Custody>;
             let system =
-                PullState::system_shadow(only_shadow, Duration::from_secs(3), || true).unwrap();
-            assert!(system.custody.is_none());
+                PullState::system(only_shadow, custody, Duration::from_secs(3), || true).unwrap();
             exercise(&system);
+            assert!(stored_rows(&store, &prompt_root()).is_empty());
+            assert_eq!(next_run(&store), 1);
         }
     }
 
