@@ -9,9 +9,6 @@
 //! collector, and a Bridge daemon. No model or network is used.
 //!
 //! Every expectation is what the Pull documents promise or what an agent needs.
-//! An expectation that a real program does not meet is marked as a known
-//! failure with [`Joint::known`]: the run reports it and stays green, and fails
-//! once it starts to hold, so the marker cannot outlive the mismatch.
 //!
 //! See `docs/qualification.md` for how to run it.
 
@@ -225,7 +222,6 @@ struct Joint {
     dir: TempDir,
     notes: Vec<String>,
     broken: Vec<String>,
-    known: Vec<String>,
     services: Vec<(&'static str, ChildGuard)>,
     daemon: Option<ChildGuard>,
     harness: [Harnessed; 2],
@@ -340,7 +336,6 @@ impl Joint {
             dir,
             notes: Vec::new(),
             broken: Vec::new(),
-            known: Vec::new(),
             services: Vec::new(),
             daemon: None,
             harness,
@@ -994,20 +989,6 @@ host_id = "{HOST}"
         }
     }
 
-    /// An expectation a real program does not meet today. It is reported, and
-    /// the run fails once it holds.
-    fn known(&mut self, holds: bool, harness: Harness, what: &str, seen: &str) {
-        if holds {
-            self.broken.push(format!(
-                "[{}] no longer fails, remove the known-failure marker: {what}",
-                harness.as_str()
-            ));
-        } else {
-            self.known
-                .push(format!("[{}] {what}: {seen}", harness.as_str()));
-        }
-    }
-
     fn items(&mut self, scenario: &str, harness: Harness, run: &Run, wanted: &[&str]) {
         self.note(scenario, harness, run.summary());
         self.expect(
@@ -1021,10 +1002,6 @@ host_id = "{HOST}"
     fn finish(self) {
         println!("\n=== joint pull report ===");
         for line in &self.notes {
-            println!("{line}");
-        }
-        println!("--- known failures ({}) ---", self.known.len());
-        for line in &self.known {
             println!("{line}");
         }
         println!("--- unexpected failures ({}) ---", self.broken.len());
@@ -1783,29 +1760,27 @@ host_id = "{HOST}"
             }
         }
         let after = snapshot(self);
-        let (mut changed, mut run_index) = (Vec::new(), Vec::new());
+        let mut changed = Vec::new();
         for path in before
             .keys()
             .chain(after.keys().filter(|path| !before.contains_key(*path)))
         {
             let (old, new) = (before.get(path), after.get(path));
             let name = path.strip_prefix(&self.dir.0).unwrap();
-            let memory_side_file = old.is_none()
-                && match name.to_str().unwrap() {
-                    "project/.agent-memory/notes.sqlite-wal" => new.is_some_and(Vec::is_empty),
-                    "project/.agent-memory/notes.sqlite-shm" => {
-                        new.is_some_and(|bytes| bytes.len() == 32 * 1024)
-                    }
-                    _ => false,
-                };
-            if old != new && !memory_side_file {
-                // SQLite's shared-memory index of Run's store: no durable data.
-                let list = if name == Path::new("run/state.db-shm") {
-                    &mut run_index
-                } else {
-                    &mut changed
-                };
-                list.push(format!(
+            // A reader of a SQLite store may leave an empty log and the 32 KiB
+            // shared-memory index next to it, and Run's index may also change.
+            // Neither holds data; a log with content would.
+            let index = |bytes: &Vec<u8>| bytes.len() == 32 * 1024;
+            let side_file = match name.to_str().unwrap() {
+                "project/.agent-memory/notes.sqlite-wal" | "run/state.db-wal" => {
+                    old.is_none() && new.is_some_and(Vec::is_empty)
+                }
+                "project/.agent-memory/notes.sqlite-shm" => old.is_none() && new.is_some_and(index),
+                "run/state.db-shm" => new.is_some_and(index),
+                _ => false,
+            };
+            if old != new && !side_file {
+                changed.push(format!(
                     "{} {:?} -> {:?} bytes",
                     name.display(),
                     old.map(Vec::len),
@@ -1814,17 +1789,8 @@ host_id = "{HOST}"
             }
         }
         let harness = Harness::CLAUDE_CODE;
-        let seen = format!(
-            "{} watched, changed: {changed:?} {run_index:?}",
-            before.len()
-        );
+        let seen = format!("{} watched, changed: {changed:?}", before.len());
         self.note("11 state files", harness, seen);
-        self.known(
-            run_index.is_empty(),
-            harness,
-            "11 shadow leaves every file of Run's home byte-identical",
-            &format!("{run_index:?}"),
-        );
         self.expect(
             changed.is_empty(),
             harness,

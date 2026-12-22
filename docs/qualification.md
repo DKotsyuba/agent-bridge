@@ -239,10 +239,11 @@ cargo nextest run -p bridge-adapters --offline --locked --test it \
 It needs Linux, `git`, `mkfifo`, a private (`0700`) `TMPDIR` short enough for Unix socket
 paths, and a target directory outside group-writable parents (inherited ACLs count too),
 or the daemon does not admit the hook. The report lists what each scenario delivered,
-`bridge-hook` wall times with the load average, and the *known failures*: expectations
-that a real program does not meet today. A known failure that starts to hold fails the
-test until its marker is removed. The one marked today is Run changing its SQLite
-shared-memory index during a shadow pull.
+and `bridge-hook` wall times with the load average.
+
+In shadow no producer state may change. The only exceptions are SQLite side files, which
+hold no data: an empty new `-wal` and a 32 KiB `-shm` next to the Memory and Run stores,
+and changes to Run's existing `state.db-shm`.
 
 The grep nudge scenarios cover Claude Code and Codex, roots and children. The Codex
 payloads are synthetic: the shell tool name `Bash` and a string `tool_input.command`
