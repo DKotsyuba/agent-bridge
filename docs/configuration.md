@@ -56,7 +56,10 @@ user after UID drop, loads and validates that file itself with the same
 trusted-path, size, ownership, and executable checks as standalone Pull. Without
 `[pull]`, system behavior is unchanged. In system mode only
 `shadow_generations` may be configured; any `deliver_generations` entry
-refuses startup, and there is no system-mode deliver path. The Linux `--system`
+refuses startup, and there is no system-mode deliver path. Any other refused file,
+including one whose producer executable is no longer trusted, is logged as
+`pull_config_invalid` and leaves Pull off for that account, so Push keeps running
+for every account. The Linux `--system`
 service continues to refuse `[[producer_ingress]]`.
 
 System shadow plans run only on an active account worker connected to the

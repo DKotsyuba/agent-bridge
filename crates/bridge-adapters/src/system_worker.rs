@@ -1025,6 +1025,26 @@ fn prepare_new_database(path: &Path, home: &Path, uid: u32) -> Result<(), &'stat
     }
 }
 
+/// The account's shadow Pull configuration. A file that is refused, also
+/// because a producer executable is no longer trusted, is logged and turns Pull
+/// off: a lost worker would stop Push for every account.
+///
+/// # Errors
+///
+/// The file is valid but asks for deliver generations.
+fn shadow_config(path: &Path, uid: u32) -> Result<Option<PullConfig>, &'static str> {
+    match PullConfig::load(path, uid) {
+        Ok(config) => {
+            config.require_shadow_only()?;
+            Ok(Some(config))
+        }
+        Err(detail) => {
+            service::log_event("warn", "pull_config_invalid", &[("detail", detail)]);
+            Ok(None)
+        }
+    }
+}
+
 /// Runs one UID's service, optionally creating only its explicitly approved new database.
 pub(crate) fn run(
     daemon_config: &Path,
@@ -1046,15 +1066,10 @@ pub(crate) fn run(
     if !config.producer_ingress.is_empty() {
         return Err("producer ingress is not supported by the system service".into());
     }
-    let pull_config = config
-        .pull
-        .as_ref()
-        .map(|settings| {
-            let config = PullConfig::load(&settings.config, uid)?;
-            config.require_shadow_only()?;
-            Ok::<_, &'static str>(config)
-        })
-        .transpose()?;
+    let pull_config = match &config.pull {
+        Some(settings) => shadow_config(&settings.config, uid)?,
+        None => None,
+    };
     let recipient_note = config.core.recipient_note.clone();
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("worker home unavailable")?);
     if let Some(path) = new_database {
@@ -1302,6 +1317,17 @@ mod tests {
 
     use super::*;
     use bridge_core::dispatch::{AttemptFence, MemberRef};
+
+    /// A missing Pull file turns Pull off instead of refusing the worker.
+    #[test]
+    fn an_unusable_pull_file_turns_pull_off() {
+        let uid = crate::os::process_facts(std::process::id())
+            .unwrap()
+            .uid
+            .unwrap();
+        let missing = shadow_config(Path::new("/nonexistent/pull.toml"), uid);
+        assert!(matches!(missing, Ok(None)));
+    }
 
     /// Static categories survive both filters; arbitrary upstream content never does.
     #[test]

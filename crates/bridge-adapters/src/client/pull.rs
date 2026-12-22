@@ -705,9 +705,7 @@ fn read_within(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, Pu
     let mut reply = Vec::new();
     let mut chunk = [0_u8; 8192];
     loop {
-        stream
-            .set_read_timeout(Some(remaining(deadline)?))
-            .map_err(|_| PullFailure::Io)?;
+        crate::os::bound_read(stream, remaining(deadline)?).map_err(|error| io_failure(&error))?;
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(reply),
             Ok(read) => {
@@ -824,6 +822,17 @@ mod tests {
         format!(
             r#"{{"protocol":"bridge.pull.v1","request_id":"{id}","status":"empty","diag":{{"code":"ok","ms":1}}}}"#
         )
+    }
+
+    /// A reply written before the producer closed its output is read whole, on
+    /// macOS too, where a socket timeout can no longer be set.
+    #[test]
+    fn a_reply_sent_before_the_producer_closed_is_read() {
+        let (mut stream, mut producer) = UnixStream::pair().unwrap();
+        producer.write_all(b"reply\n").unwrap();
+        drop(producer);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(read_within(&mut stream, deadline).unwrap(), b"reply\n");
     }
 
     /// A group with no whole millisecond left reports every job timed out

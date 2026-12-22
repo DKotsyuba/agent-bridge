@@ -704,6 +704,24 @@ pub fn process_env_shifted(pid: u32, name: &str) -> Option<OsString> {
     find_entry(arguments.get(1..).unwrap_or_default(), name)
 }
 
+/// Bounds the next read of `stream` by `budget`, which must not be zero.
+///
+/// macOS refuses a socket timeout once the peer has closed, although bytes it
+/// sent before may still be unread. Nothing more can arrive then, so the stream
+/// becomes nonblocking for good: reads return those bytes and then end of
+/// stream without waiting.
+pub(crate) fn bound_read(stream: &UnixStream, budget: std::time::Duration) -> std::io::Result<()> {
+    if budget.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    match stream.set_read_timeout(Some(budget)) {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            stream.set_nonblocking(true)
+        }
+        result => result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Facts about this very test process and a connected socket pair.

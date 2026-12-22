@@ -1202,7 +1202,7 @@ fn read_line(reader: &mut BufReader<UnixStream>, budget: Duration) -> Option<Str
     let mut bytes = Vec::new();
     loop {
         let remaining = deadline.checked_duration_since(Instant::now())?;
-        reader.get_ref().set_read_timeout(Some(remaining)).ok()?;
+        os::bound_read(reader.get_ref(), remaining).ok()?;
         let chunk = reader.fill_buf().ok()?;
         if chunk.is_empty() {
             return None;
@@ -1855,6 +1855,19 @@ mod tests {
             "nothing was consumed and blocking reads still work"
         );
         assert!(client_gone(&mut reader), "a closed client is gone");
+    }
+
+    /// A line the peer sent before it closed is still read, on macOS too, where
+    /// a socket timeout can no longer be set; then the stream has ended.
+    #[test]
+    fn a_line_sent_before_the_peer_closed_is_read() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(server);
+        client.write_all(b"flushed\n").unwrap();
+        drop(client);
+        let budget = Duration::from_secs(5);
+        assert_eq!(read_line(&mut reader, budget).as_deref(), Some("flushed\n"));
+        assert_eq!(read_line(&mut reader, budget), None);
     }
 
     /// A crashed server's socket (bound, listener gone) is removed; a live

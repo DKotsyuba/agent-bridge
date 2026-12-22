@@ -6,6 +6,11 @@ source, and the crates are not published to crates.io.
 
 ## Unreleased
 
+### Fixed
+
+- On macOS, a hook confirmation that was sent just before the hook exited is no
+  longer recorded as `OutcomeUnknown`.
+
 ### Changed
 
 - Standalone Pull deliver cookies now survive a daemon restart, in the additive
@@ -56,6 +61,7 @@ source, and the crates are not published to crates.io.
   `[pull]` configuration after dropping to the account UID with the same trust
   checks; it accepts only `shadow_generations` and refuses any
   `deliver_generations` entry at startup, while absent `[pull]` is unchanged.
+  Any other refused file is logged and leaves Pull off for that account.
   `[[producer_ingress]]` remains refused. Shadow plans run only on an active,
   coordinator-connected worker for an authenticated, eligible hook whose
   `--pull-gen` is paired to a configured shadow generation, using the existing

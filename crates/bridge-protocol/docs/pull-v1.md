@@ -126,6 +126,8 @@ let result = serve_stdio(|request| {
 std::process::exit(if result.is_ok() { 0 } else { 1 });
 ```
 
+A producer must keep its own deadline, as `serve_stdio` does, and must not start background children: if the host kills the hook, or a child outlives a producer that answered, Bridge does not stop them.
+
 `serve_once(input, output, handler)` is the same helper over any `Read`/`Write` pair for tests. It reads to EOF (one frame plus one optional LF; reading stops once the input exceeds the frame bound), calls the handler once, sets `diag.ms` to the elapsed time, validates the reply against the request and writes one LF-terminated line. It never enforces `deadline_ms` and never terminates the process. `serve_stdio(handler)` is the dedicated-process form over locked stdin/stdout: a watchdog holds a wall-clock deadline of `MAX_PULL_DEADLINE_MS` while the request is read and then the request's `deadline_ms`. If the deadline passes before the reply write starts, the process exits immediately with `PULL_DEADLINE_EXIT_CODE` (`124`) and writes nothing; if it passes during a started write, it exits the same way and stdout may hold a truncated line without its final LF, which is not a valid reply. Both helpers neither commit cookies nor talk to a daemon. On `PullServeError::Read` or `InvalidRequest` the handler did not run; on `InvalidRequest` and `InvalidReply` nothing is written. Errors carry I/O kinds or static protocol errors only.
 
 ## Executable fixture
