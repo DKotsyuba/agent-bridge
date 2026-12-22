@@ -3476,7 +3476,10 @@ fn concurrent_publishers_and_dispatch_share_one_database_without_losing_events()
                             result => break result.unwrap(),
                         }
                     };
-                    assert!(!receipt.receipt.replayed, "a busy publish committed nothing");
+                    assert!(
+                        !receipt.receipt.replayed,
+                        "a busy publish committed nothing"
+                    );
                 }
             })
         })
