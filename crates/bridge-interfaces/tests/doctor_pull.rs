@@ -11,7 +11,7 @@ use bridge_interfaces::doctor::{self, Check, DoctorInput};
 use bridge_interfaces::install::{
     BINARIES, MANIFEST, MANIFEST_SCHEMA, PRODUCT, ReleaseFile, ReleaseManifest, file_sha256, target,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// Operator grant token of the lab core.
 const OPERATOR: &str = "operator-token-for-doctor-pull";
@@ -484,5 +484,5 @@ fn the_recorded_core_process_supplies_the_daemon_build() {
         build.detail["daemon_source"],
         "release of the recorded core process"
     );
-    assert_eq!(build.detail["daemon"], Value::from(HOOK_BUILD));
+    assert_eq!(build.detail["daemon"], json!(HOOK_BUILD));
 }
