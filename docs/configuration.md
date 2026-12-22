@@ -724,7 +724,8 @@ Other harnesses keep only the general reply bound.
 - Items come first, in producer order. A producer whose items do not fit whole
   is dropped with code `dropped_budget`, and its cookie stays unchanged. Keep the
   `max_bytes` of the producers of one event, plus 2 bytes per separator, within
-  10,000 to rule this out.
+  10,000 to rule this out. `bridge doctor` warns (`pull.budget`) when producers
+  with one item each can exceed it; every further item needs 2 more bytes.
 - Push frames, with the recipient note, take what is left. A backlog is split
   into frames of that size, and events that do not fit stay queued for the next
   hook.
@@ -895,7 +896,7 @@ socket) and `--daemon-config`.
 | --- | --- |
 | `pull.config` | `not_configured`: no `[pull]`, Pull is off. `fail`: the daemon's own loader refuses the file (`reason` quotes no value), so a standalone daemon would not start and a system account would run with Pull off; fix the file. `warn`: valid, but no generation, event or producer can produce a plan. |
 | `pull.producer.<name>` | Events, deadline, byte limit, cookie use and, per harness, whether the command passes the daemon's and the hook's trust rules. `fail`: install it at a canonical path, owned by the daemon user or root, not group- or world-writable and not setuid or setgid. |
-| `pull.budget` | Per harness event: the host timeout, the 1500 ms Bridge reserves and the rest for producers (`producer_ms`; `system_producer_ms` for an account of the Linux system service). `deadline_cut` and `system_deadline_cut` list the producers whose `deadline_ms` exceeds each rest, so their run is cut short. `warn` for a `deadline_cut`, for a `system_deadline_cut` when the running daemon reports a system account (`system_account`), or when `producer_ms` is smaller than the reserve. Raise the host hook timeout together with `host_timeout_ms`, or lower `deadline_ms`. |
+| `pull.budget` | Per harness event: the host timeout, the 1500 ms Bridge reserves and the rest for producers (`producer_ms`; `system_producer_ms` for an account of the Linux system service). `deadline_cut` and `system_deadline_cut` list the producers whose `deadline_ms` exceeds each rest, so their run is cut short. `warn` for a `deadline_cut`, for a `system_deadline_cut` when the running daemon reports a system account (`system_account`), or when `producer_ms` is smaller than the reserve. Raise the host hook timeout together with `host_timeout_ms`, or lower `deadline_ms`. Also per harness event: the producers' `max_bytes` with one separator between them (`item_bytes`) and the [hook context limit](#hook-context-limit) (`context_bytes`, `null` without one). `warn` when the items exceed it (`items_over_context`): lower `max_bytes`. |
 | `pull.build` | `fail`: `bridge-hook` of the active release and the running daemon are different builds, an unsupported pair; restart the daemon from the active release. `not_verified`: one of them cannot be read, or both are unlabelled `dev` builds. |
 | `pull.state` | What the running daemon reports: `off`, `shadow`, `deliver` or `store_unavailable`. `store_unavailable` is `fail`: repair the store and restart. A state that differs from the file is `warn`: restart the daemon. An older or unreachable daemon is `not_verified`. |
 

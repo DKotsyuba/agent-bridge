@@ -42,6 +42,8 @@ source, and the crates are not published to crates.io.
   text with a preview and a file path. Items that do not fit are dropped whole
   (`dropped_budget`), and a Push backlog continues in the next hooks. A single
   event above the limit is delivered alone and logged as `hook_reply_oversized`.
+  `bridge doctor` warns in `pull.budget` when the enabled producers of one
+  harness event can exceed the limit together.
 - A recipient whose native hand-off takes a second or longer gets one attempt
   per dispatch pass instead of up to four, so its backlog delays other
   recipients less.

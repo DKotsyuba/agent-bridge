@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 use bridge_adapters::native_config::{NativeConfig, PullSettings};
 use bridge_adapters::server::pull::{PullConfig, PullInspection, PullSummary};
 use bridge_client::DaemonInfo;
+use bridge_core::Harness;
+use bridge_core::framing::hook_context_bytes;
 
 use crate::config::{InterfacesConfig, read_secret};
 use crate::install::verify_tree;
@@ -177,9 +179,10 @@ fn producer_checks(summary: &PullSummary, inspection: &PullInspection, push: &mu
     }
 }
 
-/// `pull.budget`: whether the producers fit inside each host hook timeout. The
-/// tighter limit of a system account counts only when the daemon reported that
-/// it is one (`system`); it is always shown.
+/// `pull.budget`: whether the producers fit inside each host hook timeout and
+/// their items inside one hook reply. The tighter time limit of a system account
+/// counts only when the daemon reported that it is one (`system`); it is always
+/// shown.
 fn budget_check(summary: &PullSummary, system: bool, push: &mut Push<'_>) {
     let mut warned = false;
     let events: Vec<Value> = summary
@@ -204,19 +207,27 @@ fn budget_check(summary: &PullSummary, system: bool, push: &mut Push<'_>) {
             let system_cut = cut_by(budget.system_producer_ms);
             // Less left for producers than Bridge keeps for itself.
             let small = !planned.is_empty() && budget.producer_ms < budget.reserved_ms;
-            warned |= small || !cut.is_empty() || (system && !system_cut.is_empty());
+            // A blank line of 2 bytes parts two items; one item per producer at least.
+            let item_bytes = planned.iter().map(|p| p.max_bytes as usize).sum::<usize>()
+                + 2 * planned.len().saturating_sub(1);
+            let limit = Harness::parse(&budget.harness)
+                .ok()
+                .and_then(hook_context_bytes);
+            let over = limit.is_some_and(|limit| item_bytes > limit);
+            warned |= small || over || !cut.is_empty() || (system && !system_cut.is_empty());
             json!({"harness": budget.harness, "event": budget.event,
                    "host_timeout_ms": budget.host_timeout_ms, "reserved_ms": budget.reserved_ms,
                    "producer_ms": budget.producer_ms,
                    "system_producer_ms": budget.system_producer_ms, "deadline_cut": cut,
-                   "system_deadline_cut": system_cut, "very_small": small})
+                   "system_deadline_cut": system_cut, "very_small": small,
+                   "item_bytes": item_bytes, "context_bytes": limit, "items_over_context": over})
         })
         .collect();
     push(
         "pull.budget",
         if warned { "warn" } else { "ok" },
         json!({"events": events, "system_account": system,
-               "note": "producer_ms is an upper bound: admission time is taken from it too. An account of the Linux system service gets system_producer_ms and system_deadline_cut instead; the status considers them only when the running daemon reports that it is one (system_account). For a cut deadline or very_small raise the host hook timeout and host_timeout_ms together, or lower deadline_ms"}),
+               "note": "producer_ms is an upper bound: admission time is taken from it too. An account of the Linux system service gets system_producer_ms and system_deadline_cut instead; the status considers them only when the running daemon reports that it is one (system_account). For a cut deadline or very_small raise the host hook timeout and host_timeout_ms together, or lower deadline_ms. item_bytes is the sum of max_bytes with one separator between producers; for items_over_context lower max_bytes, or a producer that does not fit the reply is dropped whole"}),
     );
 }
 
