@@ -718,8 +718,12 @@ argv.opencode = ["/ABS/bin/agent-lsp", "hook", "bridge-pull"]
 ```
 
 - `inject.timeoutMs` (1600–600000) is the native hook timeout: the plugin holds the
-  tool result or prompt at most that long, then stops the hook and changes nothing.
+  tool result or prompt at most that long, then kills the hook and changes nothing.
   Set `host_timeout_ms` to the same value.
+- Upgrade in this order: first install the `bridge-hook` that `hookCommand` names,
+  then add `inject`. An older hook waits for the end of its input, which the plugin
+  keeps open for the confirmation, so every completed tool call and prompt would
+  wait for the full `timeoutMs`. To go back, remove `inject` first.
 - `inject.pullGeneration` is the hook-set generation; without it only Push context
   is delivered. Without `inject` the plugin only observes, as before.
 - The plugin refuses `inject` on any other OpenCode version and with invalid values.
