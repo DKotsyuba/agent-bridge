@@ -788,6 +788,10 @@ argv.opencode = ["/ABS/bin/agent-lsp", "hook", "bridge-pull"]
   then add `inject`. An older hook waits for the end of its input, which the plugin
   keeps open for the confirmation, so every completed tool call and prompt would
   wait for the full `timeoutMs`. To go back, remove `inject` first.
+- An interrupted or failed execution takes no more context: the plugin kills the
+  hooks of its pending tool results and changes nothing. A message whose reply had
+  not left Bridge stays queued; otherwise its outcome is unknown and it is not
+  sent again.
 - `inject.pullGeneration` is the hook-set generation; without it only Push context
   is delivered. Without `inject` the plugin only observes, as before.
 - The plugin refuses `inject` on any other OpenCode version and with invalid values.

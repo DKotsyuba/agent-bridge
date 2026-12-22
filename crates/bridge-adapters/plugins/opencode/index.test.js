@@ -570,6 +570,32 @@ test('context requests are bounded, disposal waits for them and nothing starts a
   } finally { for (const child of held) child.exit(); restoreExecFile(); }
 });
 
+for (const end of ['interrupted', 'failed']) test(`an execution ${end} during a tool context request changes no result and confirms nothing`, { timeout: 20000 }, async () => {
+  const host = await contextHost('2.6.6', `sleep 0.5; ${reply('LATE')}`, { timeoutMs: 10000 });
+  try {
+    await host.hooks.get('execute.before')({ sessionID: 'root', id: 'a', tool: 'edit' });
+    const event = completed('a', { content: 'DONE' });
+    const call = host.hooks.get('execute.after')(event);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    host.publish({ type: `session.execution.${end}`, data: { sessionID: 'root' } });
+    await call;
+    // Past the moment the reply would have arrived.
+    await new Promise(resolve => setTimeout(resolve, 700));
+    assert.deepEqual(event.result, { content: 'DONE' });
+    assert.deepEqual((await host.log()).filter(line => line.startsWith('answer|')), []);
+    // A call that only finishes after the end is offered nothing; the next execution is served again.
+    const count = (await host.log()).filter(line => line.includes('"PostToolUse"')).length;
+    const late = completed('b', { content: 'DONE' });
+    await host.hooks.get('execute.after')(late);
+    assert.deepEqual(late.result, { content: 'DONE' });
+    assert.equal((await host.log()).filter(line => line.includes('"PostToolUse"')).length, count);
+    await host.hooks.get('execute.before')({ sessionID: 'root', id: 'c', tool: 'edit' });
+    const next = completed('c', { content: 'DONE' });
+    await host.hooks.get('execute.after')(next);
+    assert.equal(next.result.content[0].text, 'DONE\n\nLATE');
+  } finally { await host.dispose(); }
+});
+
 test('without the inject option nothing changes: no result hook, no offer, no compaction event', { timeout: 20000 }, async () => {
   const host = await contextHost('2.6.6', reply('CONTEXT'), null);
   try {

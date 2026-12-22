@@ -80,8 +80,11 @@ export default {
     /** @type {boolean} One queued invalidation replaces unbounded buffering; re-armed once it settles. */
     let overflow = false;
 
-    /** @type {Set<Promise<void>>} Context requests still running. */
-    const contexts = new Set();
+    /** @type {Map<Promise<void>,{kind:string,sessionID:string,cancel:()=>void}>} Context requests still running. */
+    const contexts = new Map();
+    /** @type {Map<string,symbol>} Sessions whose latest execution has ended, one mark per end.
+     * A started execution, admitted prompt or beginning tool call removes the mark. */
+    const ended = new Map();
 
     /** Run the hook client without a shell or credentials. It always settles, at `timeout`
      * at the latest: a hook that cannot start (no descriptors, not executable), ignores
@@ -113,13 +116,18 @@ export default {
      * hook confirms delivery only after `applied`, written once `apply` has returned;
      * closing its input instead leaves the outcome unknown. At `timeoutMs` the hook is
      * killed and its output dropped, so nothing is applied after the native point.
+     * Cancelling does the same at once: Bridge keeps a message whose reply had not
+     * left it, and records an unknown outcome otherwise.
      * @param {object} payload Native metadata. @param {(context:string)=>void} apply Synchronous native mutation.
-     * @returns {Promise<void>} Fail-open completion within `timeoutMs`. */
+     * @returns {{done:Promise<void>,cancel:()=>void}} Fail-open completion within `timeoutMs`, and its cancellation. */
     function requestContext(payload, apply) {
       const offer = inject.pullGeneration === undefined ? [] : ['--pull-gen', String(inject.pullGeneration)];
       /** @type {string|undefined} Bytes before the first line end; undefined once answered or settled. */
       let reply = '';
-      return run(offer, inject.timeoutMs, MAX_REPLY, child => {
+      /** @type {()=>void} Kills the started hook; a no-op before it starts. */
+      let kill = () => {};
+      const done = run(offer, inject.timeoutMs, MAX_REPLY, child => {
+        kill = () => { child.kill?.('SIGKILL'); child.stdout.destroy?.(); };
         child.stdout.on('data', chunk => {
           if (reply === undefined) return;
           reply += chunk;
@@ -135,19 +143,33 @@ export default {
         });
         child.stdin.write(JSON.stringify(payload) + '\n');
       }).finally(() => { reply = undefined; });
+      return { done, cancel: () => { if (reply !== undefined) { reply = undefined; kill(); } } };
+    }
+
+    /** Record that a session's execution ended. An interrupted or failed one takes
+     * no more context, so its running tool requests are cancelled. A prompt request
+     * belongs to the execution that prompt starts and keeps running.
+     * @param {string} sessionID Native actor id. @param {boolean} abandoned Interrupted or failed. */
+    function endExecution(sessionID, abandoned) {
+      if (!sessions.has(sessionID)) return;
+      ended.set(sessionID, Symbol('ended'));
+      if (abandoned) for (const request of contexts.values()) {
+        if (request.sessionID === sessionID && request.kind === 'PostToolUse') request.cancel();
+      }
     }
 
     /** Offer one native context point of a bound session. Requests of parallel calls
-     * overlap, so a slow producer delays only its own call.
+     * overlap, so a slow producer delays only its own call. A tool call of an ended
+     * execution is offered nothing.
      * @param {'PostToolUse'|'UserPromptSubmit'} kind Normalized event. @param {string} sessionID Native actor id.
      * @param {object} call Native call metadata only. @param {(context:string)=>void} apply Synchronous native mutation.
      * @returns {Promise<void>} Fail-open completion. */
     async function offerContext(kind, sessionID, call, apply) {
       const actor = sessions.get(sessionID);
-      if (!active || !actor || contexts.size >= MAX_PENDING) return;
-      const request = requestContext({ hook_event_name: kind, session_id: sessionID, ...(actor.child ? { agent_id: sessionID } : {}), ...call }, apply);
-      contexts.add(request);
-      try { await request; } finally { contexts.delete(request); }
+      if (!active || !actor || contexts.size >= MAX_PENDING || (kind === 'PostToolUse' && ended.has(sessionID))) return;
+      const { done, cancel } = requestContext({ hook_event_name: kind, session_id: sessionID, ...(actor.child ? { agent_id: sessionID } : {}), ...call }, apply);
+      contexts.set(done, { kind, sessionID, cancel });
+      try { await done; } finally { contexts.delete(done); }
     }
 
     /** Read immutable native parent facts. A timeout only discards metadata;
@@ -193,7 +215,7 @@ export default {
         if (!active) return;
         const actor = await identity(sessionID);
         await hook({ hook_event_name: kind, session_id: sessionID, ...(actor.child ? { agent_id: sessionID } : {}), ...call });
-        if (kind === 'SessionEnd') sessions.delete(sessionID);
+        if (kind === 'SessionEnd') { sessions.delete(sessionID); ended.delete(sessionID); }
       }).catch(() => {}).finally(() => { pending--; });
       serial = next;
       return next;
@@ -274,6 +296,7 @@ export default {
       }
     }) : undefined;
     const prompt = await ctx.session.hook('prompt', async event => {
+      ended.delete(event.sessionID);
       await observe('OpenCodeActivity', event.sessionID);
       if (inject) await offerContext('UserPromptSubmit', event.sessionID, {}, context => attachContext(event.prompt, context));
     });
@@ -281,6 +304,7 @@ export default {
      * to the model; 2.3.0 marks a nested call only by the outer `execute` call's id. */
     const codeCalls = new Set();
     const tool = await ctx.tool.hook('execute.before', event => {
+      ended.delete(event.sessionID);
       if (inject && event.tool === 'execute') codeCalls.add(event.id);
       return identifier(event.id) && identifier(event.tool)
         ? observe('PreToolUse', event.sessionID, { tool_use_id: event.id, tool_name: nativeCalls.get(event.tool) ?? event.tool }) : observe('OpenCodeUnknown', event.sessionID);
@@ -303,7 +327,7 @@ export default {
      * @returns {Promise<void>} Completion shared by feed loss and disposal. */
     function finalize() {
       active = false;
-      return finalization ??= Promise.all([serial, ...contexts]).then(invalidate);
+      return finalization ??= Promise.all([serial, ...contexts.keys()]).then(invalidate);
     }
     /** @type {Promise<void>} Owned local native subscription; no progress polling. */
     const feed = (async () => {
@@ -321,8 +345,13 @@ export default {
         const sessionID = event.data?.sessionID ?? event.data?.info?.id;
         if (!identifier(sessionID)) continue;
         if (event.type === 'session.created') await observe('OpenCodeUnknown', sessionID);
-        else if (event.type === 'session.execution.started' || (event.type === 'session.status' && ['busy', 'retry'].includes(event.data?.status?.type))) await observe('OpenCodeActivity', sessionID);
-        else if (['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted'].includes(event.type)) await observe('Stop', sessionID);
+        else if (event.type === 'session.execution.started' || (event.type === 'session.status' && ['busy', 'retry'].includes(event.data?.status?.type))) {
+          ended.delete(sessionID);
+          await observe('OpenCodeActivity', sessionID);
+        } else if (['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted'].includes(event.type)) {
+          endExecution(sessionID, event.type !== 'session.execution.succeeded');
+          await observe('Stop', sessionID);
+        }
         else if (inject && event.type === 'session.compaction.ended') await observe('SessionStart', sessionID, { source: 'compact' });
         else if (event.type === 'session.deleted') await observe('SessionEnd', sessionID);
       }
