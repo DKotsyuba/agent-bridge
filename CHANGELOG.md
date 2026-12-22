@@ -6,6 +6,17 @@ source, and the crates are not published to crates.io.
 
 ## Unreleased
 
+### Added
+
+- Context delivery into OpenCode 2.3.0 and 2.6.6, for root and child sessions: with
+  `inject = true` in the harness policy and the plugin's new `inject` option, Push
+  and Pull context is added to completed tool results and prompts. The plugin
+  confirms what it applied; only then is a frame submitted or a Pull cookie stored.
+  Pull accepts `[harness.opencode]` with `UserPromptSubmit` and `PostToolUse`.
+  Session start, resume and compaction stay unsupported: OpenCode has no writable
+  point there.
+- The OpenCode plugin supports OpenCode 2.3.0 and 2.6.6, protected MCP included.
+
 ## [0.11.0] - 2026-12-22
 
 ### Fixed

@@ -36,7 +36,7 @@ subsequent custody and native effects. See
 | v1 wire contract | `crates/bridge-protocol` | `serde`, `serde_json`, `sha2` only; fixtures in `tests/wire-v1.json` |
 | Producer SDK | `crates/bridge-sdk` | Synchronous Unix-socket client (`bridge-protocol`, `serde`, `serde_json`, `socket2`, `tokio`); no core or native dependency |
 | Native adapters | `crates/bridge-adapters/src` | `registry`, `server`, `codex`, `codex_live`, `claude`, `desktop`, `owner`, `owner_only`, `system`, `bridge-hook`, `bridge-fixture` |
-| OpenCode lifecycle plugin | `crates/bridge-adapters/plugins/opencode` | Pinned lifecycle plugin and protected MCP transport (ABI 2); `message`-only via native owner; no context injection |
+| OpenCode lifecycle plugin | `crates/bridge-adapters/plugins/opencode` | Pinned lifecycle plugin and protected MCP transport (ABI 2); messages via native owner, context into tool results and prompts via `bridge-hook` |
 | Root MCP, operator CLI, install | `crates/bridge-interfaces/src` | `mcp`, `root`, `operator`, `observe`, `notify`, `telegram`, `install`, `lifecycle`, `doctor` |
 | Packaging, repo checks, scripts | `xtask`, `install.sh`, `scripts/release-sdk.py` | `cargo xtask package`, `qualify`, `check-public`, `check-daemons`; standalone SDK archive builder |
 | Boundary contracts | `crates/*/docs` | [wire v1](crates/bridge-protocol/docs/wire-v1.md), [core v1](crates/bridge-core/docs/producer-core-v1.md), [native ingress v1](crates/bridge-adapters/docs/producer-native-v1.md), [attempt binding v1](crates/bridge-adapters/docs/attempt-binding-v1.md) |

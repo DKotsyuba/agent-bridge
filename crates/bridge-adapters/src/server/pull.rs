@@ -840,8 +840,12 @@ impl PullConfig {
         }
         let mut events = BTreeMap::new();
         for (harness, table) in &raw.harness {
-            if harness != Harness::CLAUDE_CODE.as_str() && harness != Harness::CODEX.as_str() {
-                return Err("pull harness must be claude-code or codex");
+            let opencode = harness == Harness::OPENCODE.as_str();
+            if !opencode
+                && harness != Harness::CLAUDE_CODE.as_str()
+                && harness != Harness::CODEX.as_str()
+            {
+                return Err("pull harness must be claude-code, codex or opencode");
             }
             if !distinct(&table.events) || table.host_timeout_ms.len() != table.events.len() {
                 return Err("pull harness events and host_timeout_ms must match one to one");
@@ -851,6 +855,9 @@ impl PullConfig {
                 let kind = pull_event(name).ok_or(
                     "pull events must be SessionStart, UserPromptSubmit, PreToolUse or PostToolUse",
                 )?;
+                if opencode && !kind.is_context_point() {
+                    return Err("pull events of opencode must be UserPromptSubmit or PostToolUse");
+                }
                 let host = *table
                     .host_timeout_ms
                     .get(name)
@@ -2742,6 +2749,42 @@ argv.claude-code = ["{exe}", "memory"]
         let tooled =
             PullConfig::parse(&format!("{nudge}tools.claude-code = [\"Grep\"]\n"), 4242).unwrap();
         assert!(tooled.producers[2].child && tooled.producers[2].root);
+    }
+
+    /// OpenCode takes producers only at the two points its plugin can change.
+    #[test]
+    fn opencode_accepts_only_its_context_points() {
+        let exe = system_executable();
+        let text = |event: &str| {
+            format!(
+                "version = 1
+deliver_generations = [12]
+[harness.opencode]
+events = [\"{event}\"]
+host_timeout_ms = {{ {event} = 15000 }}
+"
+            )
+        };
+        let producer = format!(
+            "[[producer]]
+name = \"lsp\"
+order = 50
+events = [\"PostToolUse\"]
+roles = [\"root\", \"child\"]
+tools.opencode = [\"*\"]
+fields = [\"tool_use_id\"]
+deadline_ms = 11500
+max_bytes = 8192
+argv.opencode = [\"{exe}\"]
+"
+        );
+        let parsed = PullConfig::parse(&(text("PostToolUse") + &producer), 4242).unwrap();
+        assert_eq!(parsed.events["opencode"], [(HookKind::PostToolUse, 13500)]);
+        assert_eq!(parsed.producers.len(), 1);
+        PullConfig::parse(&text("UserPromptSubmit"), 4242).unwrap();
+        for event in ["SessionStart", "PreToolUse"] {
+            assert!(PullConfig::parse(&text(event), 4242).is_err(), "{event}");
+        }
     }
 
     /// Only a canonical, trusted executable passes; the reasons are value-free.

@@ -32,7 +32,7 @@ a root-owned private home as a globally accessible installation.
 | Bash and `sha256sum` or `shasum` | installer and pre-execution SHA-256 verification |
 | [rustup](https://rustup.rs) with Rust 1.98.1 | pinned in `rust-toolchain.toml` |
 | A short directory you own for `TMPDIR` | Unix socket paths are limited to about 100 bytes |
-| An exact Codex, Claude Code or managed OpenCode build, run as the same user | the native session you want to reach; OpenCode 2.0.28 requires a supervisor/owner and lifecycle plugin; see the [qualification matrix](qualification.md) |
+| An exact Codex, Claude Code or managed OpenCode build, run as the same user | the native session you want to reach; OpenCode requires a supervisor/owner and lifecycle plugin; see the [qualification matrix](qualification.md) |
 | Node.js (to run the full tests) | the full workspace tests need an absolute `BRIDGE_TEST_NODE` for the deterministic Desktop regressions, and native probes use Node; building, installing and running Bridge or the SDK does not |
 
 The daemon, hook and relay are ordinary user processes. Nothing needs `sudo`,
@@ -172,7 +172,7 @@ message = true                   # and its message carrier
 [[adapters.harnesses]]
 harness = "OpenCode"
 namespace = "opencode-main"
-inject = false                   # OpenCode is message-only
+inject = false                   # true: also set the plugin's inject option
 message = true                   # requires owner + lifecycle plugin
 
 [[adapters.relays]]              # the relay_binding printed by the installer
@@ -227,7 +227,7 @@ configuration.
 ## 7. Connect a native session
 
 Codex and Claude use their own hooks and a restricted MCP server for sending.
-Managed OpenCode 2.0.28 requires its first-party lifecycle plugin and an exact
+Managed OpenCode requires its first-party lifecycle plugin and an exact
 direct-parent native owner exposing `BRIDGE_NATIVE_OWNER_SOCKET`; the supervisor
 must load the installed `plugin_binding` path/hash from step 3, with absolute
 `channel` and `hookCommand` options. Component ABI 2 (`native-context`) also needs
@@ -236,7 +236,8 @@ configured server names. The launcher wraps those local command arrays as
 `bridge-hook mcp-proxy <contextDirectory> <server> <absolute-backend> [args]`,
 using the same sealed hook executable; the reserved private worker MCP stays
 direct. Matching launcher/component deployment is required. Its native store is a private canonical
-parent of `OPENCODE_DB`. OpenCode has no inject/context path or qualified standalone
+parent of `OPENCODE_DB`. Context delivery is optional; see
+[OpenCode context](configuration.md#opencode-context). OpenCode has no qualified standalone
 root MCP path; use the v1 producer API for publication. These integrations are
 deliberate manual steps; packaging does not activate them in working applications.
 

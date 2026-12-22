@@ -179,7 +179,7 @@ excludes payloads, credentials, raw addresses, and incident reasons. See
 | `bridge-native-daemon` | `bridge-native-daemon --system <system.toml>` | Linux-only multi-account coordinator spawning per-account native workers |
 | `bridge-native-daemon` | `bridge-native-daemon --retire-backlog [--apply] <daemon.toml> <recipient>...` | Offline preview or schema-11 disposition of historical backlog for confirmed retired addresses |
 | `bridge-daemon` | `bridge-daemon <daemon.toml>` | Core custody socket service without native carriers |
-| `bridge-hook` | `bridge-hook <channel.sock> <harness>` | Fail-open (exit `0`) lifecycle and context-injection hook command |
+| `bridge-hook` | `bridge-hook <channel.sock> <harness>` | Fail-open (exit `0`) lifecycle and context-injection hook command. For `opencode`, started by Bridge's plugin, stdin is one JSON line and then `applied` to confirm a printed context |
 | `bridge-hook` | `bridge-hook mcp-proxy <ctx-dir> <server> <abs-backend> [args]` | Protected persistent stdio MCP transport for managed OpenCode ABI 2 |
 | `bridge-root-mcp` | `bridge-root-mcp <channel.sock> <relay.sock>` | Harness-launched stdio MCP frontend (holds no secrets) |
 | `bridge-root-relay` | `bridge-root-relay <interfaces.toml>` | Resident relay daemon redeeming sealed proofs and enforcing root caller policies |

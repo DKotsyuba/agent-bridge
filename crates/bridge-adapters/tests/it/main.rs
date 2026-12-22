@@ -19,6 +19,8 @@ mod native;
 mod native_mcp;
 #[path = "../observations.rs"]
 mod observations;
+#[path = "../opencode_inject.rs"]
+mod opencode_inject;
 #[path = "../owner.rs"]
 mod owner;
 #[path = "../producer.rs"]

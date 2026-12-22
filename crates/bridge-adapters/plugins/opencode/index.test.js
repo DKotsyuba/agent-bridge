@@ -319,7 +319,7 @@ test('no observation is accepted behind a queued overload invalidation', { timeo
 });
 
 // Protected context comes from the native callback, not identically named input fields.
-for (const version of ['2.0.28', '2.2.5']) test(`OpenCode ${version}: native MCP preserves permissions, serializes calls and never replaces a committed result`, { timeout: 5000 }, async () => {
+for (const version of ['2.0.28', '2.2.5', '2.3.0', '2.6.6']) test(`OpenCode ${version}: native MCP preserves permissions, serializes calls and never replaces a committed result`, { timeout: 5000 }, async () => {
   const net = await import('node:net');
   const { EventEmitter } = await import('node:events');
   const controls = [], executed = [], observations = [], hooks = new Map();
@@ -375,4 +375,110 @@ for (const version of ['2.0.28', '2.2.5']) test(`OpenCode ${version}: native MCP
     await assert.rejects(tool.execute({}, { sessionID: 'ses-real', id: 'call-after-failed-cleanup' }), /unavailable/);
     assert.ok(!executed.includes('call-after-failed-cleanup'));
   } finally { await dispose?.(); mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+/** Start the plugin with context delivery against a real hook process that logs its
+ * arguments and every stdin line, and answers context points from `script`.
+ * @param {string} version OpenCode version. @param {string} script Shell run after the first stdin line, with it in `$line`.
+ * @returns {Promise<{hooks:Map<string,Function>,log:()=>Promise<string[]>,publish:(event:object)=>void,dispose:()=>Promise<void>}>} Native callbacks and the hook's log. */
+async function contextHost(version, script) {
+  const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'oc-'));
+  const hookCommand = join(dir, 'hook');
+  await writeFile(hookCommand, `#!/bin/sh
+IFS= read -r line; echo "$*|$line" >> '${dir}/log'
+case "$line" in *PostToolUse*|*UserPromptSubmit*) ;; *) exit 0;; esac
+${script}
+if IFS= read -r answer; then echo "answer|$answer" >> '${dir}/log'; else echo 'answer|closed' >> '${dir}/log'; fi
+`, { mode: 0o700 });
+  const hooks = new Map();
+  let publish;
+  const register = async (name, callback) => { hooks.set(name, callback); return { dispose: async () => {} }; };
+  const { default: plugin } = await import('./index.js');
+  const dispose = await plugin.setup({
+    app: { version }, options: { channel: '/owned/channel', hookCommand, inject: { timeoutMs: 1600, pullGeneration: 9 } },
+    session: { hook: register, get: async ({ sessionID }) => ({ id: sessionID, ...(sessionID === 'child' ? { parentID: 'root' } : {}) }) },
+    tool: { hook: register },
+    event: { subscribe: async () => ({ [Symbol.asyncIterator]: () => ({
+      next: () => new Promise(resolve => { publish = value => resolve(value ? { done: false, value } : { done: true }); }),
+      return: async () => { publish(); return { done: true }; },
+    }) }) },
+  });
+  return { hooks, publish: event => publish(event),
+    log: async () => (await readFile(join(dir, 'log'), 'utf8')).trim().split('\n'),
+    dispose: async () => { await dispose(); await rm(dir, { recursive: true }); } };
+}
+
+/** One shell line that prints Bridge context `text`. */
+const reply = text => `printf '%s\\n' '${JSON.stringify({ hookSpecificOutput: { hookEventName: 'x', additionalContext: text } })}'`;
+
+/** A completed native tool event with `result`. */
+const completed = (id, result, extra = {}) => ({ sessionID: 'root', id, tool: 'edit', status: 'completed', result, ...extra });
+
+for (const version of ['2.3.0', '2.6.6']) test(`OpenCode ${version}: context joins the tool result or prompt before it is confirmed`, { timeout: 20000 }, async () => {
+  const host = await contextHost(version, reply('CONTEXT'));
+  try {
+    const before = event => host.hooks.get('execute.before')({ sessionID: 'root', tool: 'edit', ...event });
+    const after = async event => { await host.hooks.get('execute.after')(event); return event.result; };
+    await before({ id: 'a' });
+    const native = Object.freeze({ content: Object.freeze([Object.freeze({ type: 'text', text: 'DONE' })]), output: Object.freeze({ files: 1 }) });
+    assert.deepEqual(await after(completed('a', native)), { content: [{ type: 'text', text: 'DONE\n\nCONTEXT' }], output: { files: 1 } });
+    const lines = await host.log();
+    assert.equal(lines.at(-1), 'answer|applied');
+    assert.equal(lines.at(-2), '/owned/channel opencode --pull-gen 9|' + JSON.stringify({ hook_event_name: 'PostToolUse', session_id: 'root', tool_use_id: 'a', tool_name: 'edit' }));
+    assert.ok(lines.slice(0, -2).every(line => line.startsWith('/owned/channel opencode|')), 'plain observations offer no pull');
+    // Without content the model reads `output`, which must survive.
+    assert.deepEqual(await after(completed('b', { output: 'RAW', content: [] })), { content: [{ type: 'text', text: 'RAW\n\nCONTEXT' }], output: 'RAW\n\nCONTEXT' });
+    assert.deepEqual((await after(completed('c', { output: { n: 1 } }))).content, [{ type: 'text', text: '{"n":1}\n\nCONTEXT' }]);
+    assert.deepEqual((await after(completed('d', { content: 'TEXT' }))).content, [{ type: 'text', text: 'TEXT\n\nCONTEXT' }]);
+    assert.deepEqual((await after(completed('e', { content: [{ type: 'file', uri: 'data:,x' }] }))).content, [{ type: 'file', uri: 'data:,x' }, { type: 'text', text: 'CONTEXT' }]);
+
+    const prompt = { text: 'user text', files: [{ uri: 'data:,own' }] };
+    await host.hooks.get('prompt')({ sessionID: 'child', prompt });
+    assert.equal(prompt.text, 'user text');
+    assert.deepEqual(prompt.files, [{ uri: 'data:,own' }, { uri: 'data:text/plain;base64,Q09OVEVYVA==', name: 'agent-bridge-context.txt', description: 'Agent Bridge context' }]);
+    assert.match((await host.log()).at(-2), /"hook_event_name":"UserPromptSubmit","session_id":"child","agent_id":"child"/);
+
+    // Neither a failed call nor a code-mode nested call has a model-visible result.
+    const count = (await host.log()).length;
+    const failed = { ...completed('f'), status: 'error', error: new Error('x') };
+    await after(failed);
+    assert.equal(failed.result, undefined);
+    await before({ id: 'code', tool: 'execute' });
+    assert.deepEqual(await after(completed('code', { content: 'INNER' })), { content: 'INNER' });
+    assert.deepEqual(await after(completed('marked', { content: 'INNER' }, { codemode: true })), { content: 'INNER' });
+    assert.equal((await host.log()).length, count + 1, 'only the outer PreToolUse was observed');
+    assert.deepEqual((await after(completed('code', { content: 'OUTER' }, { tool: 'execute' }))).content[0].text, 'OUTER\n\nCONTEXT');
+
+    host.publish({ type: 'session.compaction.ended', data: { sessionID: 'root' } });
+    await before({ id: 'later' });
+    while (!(await host.log()).some(line => line.endsWith('"source":"compact"}'))) await new Promise(resolve => setTimeout(resolve, 10));
+  } finally { await host.dispose(); }
+});
+
+for (const [name, script, answer] of [
+  ['an unreadable reply', "echo 'not json'", 'answer|closed'],
+  ['an empty context', reply(''), 'answer|closed'],
+  ['a reply past the deadline', `exec 3>&1; sleep 3; ${reply('LATE')}`, undefined],
+  ['no context', 'exit 0', undefined],
+]) test(`${name} leaves the result unchanged and unconfirmed`, { timeout: 20000 }, async () => {
+  const host = await contextHost('2.6.6', script);
+  try {
+    await host.hooks.get('execute.before')({ sessionID: 'root', id: 'a', tool: 'edit' });
+    const event = completed('a', { content: 'DONE' });
+    await host.hooks.get('execute.after')(event);
+    assert.deepEqual(event.result, { content: 'DONE' });
+    const answers = (await host.log()).filter(line => line.startsWith('answer|'));
+    assert.deepEqual(answers, answer ? [answer] : []);
+  } finally { await host.dispose(); }
+});
+
+test('context delivery needs an explicit valid option and a proven version', async () => {
+  const { default: plugin } = await import('./index.js');
+  const setup = (version, inject) => plugin.setup({ app: { version }, options: { channel: '/c', hookCommand: '/h', inject } });
+  for (const [version, inject] of [['2.2.5', { timeoutMs: 5000 }], ['2.6.6', true], ['2.6.6', {}], ['2.6.6', { timeoutMs: 100 }], ['2.6.6', { timeoutMs: 5000, pullGeneration: '1' }]]) {
+    await assert.rejects(setup(version, inject), /context needs a proven OpenCode version/);
+  }
 });

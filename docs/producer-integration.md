@@ -102,7 +102,7 @@ supplied by a model cannot substitute for that join. Direct MCP calls are suppor
 the host paths the adapter reports as supported; a nested inner call, an outer wrapper
 and host observations are not.
 
-Managed OpenCode 2.0.28 uses the first-party component ABI 2 (`native-context`). Its
+Managed OpenCode (2.0.28, 2.2.5, 2.3.0 and 2.6.6) uses the first-party component ABI 2 (`native-context`). Its
 original permission-checked MCP executor supplies actual ToolContext through a
 private parent-authenticated control channel. The bootstrap execs the original
 backend in place, preserving its direct native parent; a separate worker moves

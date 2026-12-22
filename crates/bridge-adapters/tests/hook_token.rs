@@ -353,7 +353,7 @@ fn bridge_hook_initial_frames_carry_only_registry_payload() {
             "opencode",
             "OpenCode",
             &["--pull-gen", "7"][..],
-            false,
+            true,
             false,
         ),
     ] {
