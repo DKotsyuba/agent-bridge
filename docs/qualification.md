@@ -249,6 +249,44 @@ The grep nudge scenarios cover Claude Code and Codex, roots and children. The Co
 payloads are synthetic: the shell tool name `Bash` and a string `tool_input.command`
 have not been observed on a real Codex build.
 
+## Pull shadow comparison report
+
+While Pull runs in shadow beside the direct context hooks,
+`scripts/pull-shadow-report.py` (Python standard library, read-only) compares
+each `pull_result` digest with the text the direct hooks recorded in the hosts'
+session logs. It needs a daemon that logs the digest fields.
+
+```bash
+journalctl -u <bridge-unit> --since <date> -o cat |
+  python3 scripts/pull-shadow-report.py \
+    --claude ~/.claude/projects --codex ~/.codex/sessions   # add --json for data
+python3 scripts/test_pull_shadow_report.py                  # synthetic tests
+```
+
+Log files can be named instead of stdin. `--window` (default 15 seconds) bounds
+how far apart the two records of one event may be. A producer whose name does not
+contain `memory`, `nudge`, `quota` or `run` needs `--producer NAME=SERVICE`. Pass
+the session directories of every account whose hooks the log covers.
+
+A verdict is `go` only with 7 distinct UTC days, 500 shadow results, at least 20
+matching texts, a match rate of at least 99.5%, no unexplained mismatch and at most 0.5% pull errors. The match
+rate is matches over matches plus unexplained mismatches; events where neither
+side delivered are counted apart. Unexplained classes are `only_direct`,
+`only_shadow`, `different_text` and `no_session_log`. Explained classes are
+excluded from the rate: `direct_dedup` and `counts_partial_dedup` (the direct
+hook left out what it had already shown, which shadow cannot know because it gets
+no cookie), `only_direct_pull_error` (counted in the error rate instead) and
+`only_direct_daemon_restart` (within 60 seconds after a daemon start).
+
+Limits: the Codex rollout format was taken from one sample, so check the
+recognized context counts the report prints. Codex records name no hook event and
+pair by session, service and time only. Direct texts are recognized by how the
+producers' texts begin; unrecognized ones are counted as ignored. Text that
+depends on the moment of rendering (quota reset countdowns, outage timestamps)
+can show as `different_text`. The report does not measure `bridge-hook` wall time
+against the legacy hook, admission refusals, duplicate side effects or the real
+host gates.
+
 ## Linux two-account system shadow lab
 
 Run this opt-in acceptance fixture in a fresh, disposable Linux VM with its

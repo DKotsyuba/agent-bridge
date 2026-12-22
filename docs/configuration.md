@@ -674,6 +674,21 @@ Semantics:
 - Distinct from individual frame deadlines and event expiry, a Pull plan's reply must start by `reply_by` (`budget_end + 250 ms`). After the completion's epoch read, the daemon checks `reply_by` and abandons the plan before reserving push frames if it has passed; this is before assembly, so no pull cookie is committed. After push reservation it checks again before sending any delivery bytes. If that post-reservation check fails, reserved push frames are deferred known_unsent, `ok` pull cookies are not committed, and an `empty` cookie already committed at assembly remains. In both cases no `inject` payload is sent; only an empty `ok` control reply is attempted, so this is distinct from the ambiguous-write outcome above.
 - After replying `inject`, while waiting for `Flushed`, the daemon consumes at most two byte-identical repeats of the accepted `pull_complete` line including its trailing LF on the same connection. Repeats produce no output, no second drain, no cookie change and no confirmation-deadline reset; all share the original absolute confirmation deadline. A third repeat, a foreign or conflicting completion, a mismatched `Flushed`, EOF or timeout leaves submitted frames unconfirmed (`OutcomeUnknown`) and commits no delivered-item cookie; an `empty` update already committed at assembly remains. There is no confirmation slot after `ok`, and a `pull_complete` on a fresh connection with no plan is refused. Wire shapes are unchanged; this is not retry advice or a durable replay path. System mode remains shadow-only.
 
+### Pull result log lines
+
+The daemon writes one `pull_result` line per planned producer with `producer`,
+`hook_event`, `harness`, `mode`, `code`, `ms`, `bytes` and three SHA-256 hex
+fields, so that shadow results can be compared with the context the direct hooks
+injected (see [the shadow report](qualification.md#pull-shadow-comparison-report)):
+
+- `session_digest`: the native root session (Claude Code) or thread (Codex) id;
+- `tool_use_digest`: the call id of a `PreToolUse` or `PostToolUse` event, else `none`;
+- `item_digests`: one digest per reply item text without its trailing
+  whitespace, comma-separated in item order, or `none` without items.
+
+The lines never carry item text, ids or paths. A digest of a short or guessable
+text can be confirmed by someone who already has a candidate.
+
 ### Opt-in search_v1 tool projection
 
 A producer opts in with `tool_projection = "search_v1"` to receive bounded `tool_input` for exact search calls of Claude Code (`Bash`, `Grep`) and Codex (its shell, `Bash`). It has no live native-host qualification; verification is synthetic only. In particular, that Codex hooks name the shell tool `Bash` and report `tool_input.command` as one string has not been observed on a real Codex build here: a call with another tool name is not planned, and another `command` shape is not projected. These constraints apply together:

@@ -405,9 +405,9 @@ def process_start_tick(pid):
 
 def check_shadow_results(accounts, log):
     """Require two validated replies per account using the actual log schema."""
-    # Pull's native event field overwrites the logger's "pull_result" event key.
     results = [row for row in log_records(log)
-               if row.get("event") == "UserPromptSubmit" and "producer" in row]
+               if row.get("event") == "pull_result"
+               and row.get("hook_event") == "UserPromptSubmit"]
     for account in accounts:
         matching = [row for row in results if row["producer"] == f"shadow-{account.label}"]
         accepted = sum(row.get("harness") == "claude-code" and row.get("mode") == "shadow"

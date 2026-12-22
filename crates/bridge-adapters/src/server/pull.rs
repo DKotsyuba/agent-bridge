@@ -97,7 +97,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ChannelRequest, ChannelResponse, ChannelState, Custody, client_gone, lock_registry, read_line,
-    with_custody,
+    sha256_hex, with_custody,
 };
 use crate::registry::{ActorRole, HookAdmission, HookKind, HookPayload};
 
@@ -1646,6 +1646,12 @@ impl PullState {
             mode,
             address,
             actor: admission.native_id.clone(),
+            session_digest: sha256_hex(payload.session_id.as_bytes()),
+            tool_digest: payload
+                .tool_use_id
+                .as_deref()
+                .filter(|_| is_tool_event(admission.kind))
+                .map_or_else(|| "none".into(), |call| sha256_hex(call.as_bytes())),
             harness: harness_name.into(),
             event,
             generation,
@@ -1776,6 +1782,10 @@ pub(crate) struct Planned<'a> {
     plan: PullPlan,
     /// Cookie version read for each planned pull.
     versions: Vec<Option<u64>>,
+    /// SHA-256 of the native session id, for the result log line.
+    session_digest: String,
+    /// SHA-256 of a tool event's call id, else `none`, for the result log line.
+    tool_digest: String,
     /// Deliver or shadow.
     mode: PullMode,
     /// Canonical address.
@@ -2030,6 +2040,23 @@ impl Planned<'_> {
                 })
             };
             let bytes = reply.as_ref().map_or(0, |reply| reply.text_bytes());
+            // What `scripts/pull-shadow-report.py` compares with the text a
+            // direct hook injected: trailing whitespace is not part of it.
+            let digests = reply.as_ref().map_or_else(
+                |_| Vec::new(),
+                |reply| {
+                    reply
+                        .items
+                        .iter()
+                        .map(|item| sha256_hex(item.text.as_str().trim_end().as_bytes()))
+                        .collect()
+                },
+            );
+            let digests = if digests.is_empty() {
+                "none".into()
+            } else {
+                digests.join(",")
+            };
             let code = match reply {
                 Err(code) => code,
                 Ok(reply) if reply.status == PullStatus::Unavailable => "unavailable",
@@ -2069,6 +2096,9 @@ impl Planned<'_> {
                     ("code", code),
                     ("ms", &ms.to_string()),
                     ("bytes", &bytes.to_string()),
+                    ("session_digest", &self.session_digest),
+                    ("tool_use_digest", &self.tool_digest),
+                    ("item_digests", &digests),
                 ],
             );
         }
@@ -7064,7 +7094,8 @@ argv.codex = ["{exe}"]
     #[test]
     fn a_failed_cookie_write_keeps_the_cookie_and_push_and_logs_no_value() {
         if std::env::var_os(WRITE_CHILD).is_some() {
-            return fail_a_cookie_write();
+            fail_a_cookie_write();
+            return log_a_shadow_tool_result();
         }
         let name = std::thread::current().name().unwrap().to_owned();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -7083,6 +7114,63 @@ argv.codex = ["{exe}"]
         for value in ["old-cookie", "m1", "q1", "brief"] {
             assert!(!log.contains(&format!("\"{value}\"")), "{value}: {log}");
         }
+        // The result line carries digests of the session, the call and each
+        // item text (without trailing whitespace), never the values.
+        let result: serde_json::Value = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|line| line["event"] == "pull_result" && line["producer"] == "nudge")
+            .unwrap();
+        assert_eq!(result["session_digest"], sha256_hex(b"private-session"));
+        assert_eq!(result["tool_use_digest"], sha256_hex(b"private-call"));
+        assert_eq!(
+            result["item_digests"],
+            format!(
+                "{},{}",
+                sha256_hex(b"private hint"),
+                sha256_hex(b"private tail")
+            )
+        );
+        for value in [
+            "private-session",
+            "private-call",
+            "private hint",
+            "private tail",
+        ] {
+            assert!(!log.contains(value), "{value}: {log}");
+        }
+        assert!(log.contains(r#""item_digests":"none""#), "{log}");
+    }
+
+    /// One shadow tool event with distinctive native values and two items.
+    fn log_a_shadow_tool_result() {
+        let state = PullState::in_memory(config());
+        let mut native = payload(HookKind::PreToolUse, Some("private-call"));
+        native.session_id = "private-session".into();
+        let planned = state
+            .plan_now(
+                Harness::CLAUDE_CODE,
+                &admission(HookKind::PreToolUse, "s1"),
+                &native,
+                PullAsk {
+                    offer: PullOffer {
+                        generation: 11,
+                        ..OFFER
+                    },
+                    ..deliver()
+                },
+                3,
+            )
+            .unwrap();
+        play(planned, Some(3), |plan| {
+            Some(vec![reply(
+                &plan.pulls[0],
+                PullStatus::Ok,
+                &["private hint\n", "private tail"],
+                cookie("n1"),
+            )])
+        })
+        .unwrap();
     }
 
     /// Delivers one item and a push frame while the flush commit cannot write.

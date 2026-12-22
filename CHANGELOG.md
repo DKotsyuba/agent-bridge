@@ -6,6 +6,14 @@ source, and the crates are not published to crates.io.
 
 ## Unreleased
 
+### Added
+
+- The `pull_result` log line carries `session_digest`, `tool_use_digest` and
+  `item_digests` (SHA-256; never the values or text).
+- `scripts/pull-shadow-report.py` compares shadow Pull results in the daemon log
+  with the context the direct hooks left in Claude Code and Codex session logs
+  and gives a go/no-go verdict per harness, event and producer.
+
 ### Fixed
 
 - On macOS, a hook confirmation that was sent just before the hook exited is no
