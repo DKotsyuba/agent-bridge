@@ -289,7 +289,7 @@ fn main() -> ExitCode {
         Arc::clone(&late) as Arc<dyn Custody>,
         ClaudeTiming::default(),
     ) {
-        Ok(carrier) => carrier,
+        Ok(carrier) => carrier.with_active_input(),
         Err(error) => return fail("carrier_start_failed", &error.to_string()),
     };
     let codex = CodexQueueCarrier::new(
@@ -297,9 +297,11 @@ fn main() -> ExitCode {
         config.adapters.sandbox.clone(),
         DEFAULT_HELPER_TIMEOUT,
     )
+    .with_active_input()
     .with_desktop_directory(config.adapters.channel.parent().unwrap().to_path_buf());
     let terminate = Arc::new(AtomicBool::new(false));
-    let opencode = bridge_adapters::owner_only::OwnerOnlyCarrier::new(Arc::clone(&registry));
+    let opencode = bridge_adapters::owner_only::OwnerOnlyCarrier::new(Arc::clone(&registry))
+        .with_active_input();
     for signal in [SIGTERM, SIGINT] {
         let registered =
             signal_hook::flag::register_conditional_shutdown(signal, 1, Arc::clone(&terminate))
