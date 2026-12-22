@@ -3421,6 +3421,86 @@ mod tests {
         }
     }
 
+    /// A refused urgent message is backed off by the source store on the owner
+    /// route alone: the coordinator asks again only when the delay has elapsed,
+    /// other messages are not held behind it, and the next PostToolUse or idle
+    /// delivery takes it at once.
+    #[test]
+    fn a_refused_urgent_message_backs_off_on_the_owner_route_only() {
+        let running = running_binding();
+        let mut ended = running.clone();
+        ended.lifecycle = Lifecycle::Inactive;
+        let timing = DispatchTiming::default();
+        let refused = WireOutcome::DeferredKnownUnsent {
+            evidence: "not_idle".into(),
+        };
+        let owner_is_asked = |storage: &mut bridge_core::Storage, now_ms: u64| {
+            match crate::system_worker::reserve_message(storage, &running, now_ms, &timing) {
+                Response::Attempt { attempt, .. } => attempt.is_some(),
+                Response::Held { .. } => false,
+                _ => panic!("reservation failed"),
+            }
+        };
+        let dispatch = |storage| {
+            dispatch_active(
+                storage,
+                vec![running.clone()],
+                &refused,
+                Duration::ZERO,
+                |_| {},
+            )
+        };
+        let names = |sent: Sent| -> Vec<String> { sent.into_iter().map(|one| one.0).collect() };
+
+        for boundary in [true, false] {
+            let before = current_unix_millis();
+            let (storage, sent) = dispatch(urgent_source(&["first", "second"]));
+            assert_eq!(names(sent), ["first"]);
+            // The refused message does not hold the next one back.
+            let (mut storage, sent) = dispatch(storage);
+            assert_eq!(names(sent), ["second"]);
+            assert!(!owner_is_asked(&mut storage, before + 999));
+            let now_ms = current_unix_millis();
+            let taken = if boundary {
+                inject_frames(crate::system_worker::drain_inject(
+                    &mut storage,
+                    &running,
+                    now_ms,
+                    &timing,
+                    true,
+                    0,
+                ))
+                .iter()
+                .flat_map(|record| record.members.iter())
+                .map(|member| member.event_id.clone())
+                .collect()
+            } else {
+                match crate::system_worker::reserve_message(&mut storage, &ended, now_ms, &timing) {
+                    Response::Attempt {
+                        attempt: Some(record),
+                        ..
+                    } => vec![record.members[0].event_id.clone()],
+                    _ => Vec::new(),
+                }
+            };
+            assert_eq!(
+                taken.first().map(String::as_str),
+                Some("first"),
+                "{boundary}"
+            );
+        }
+
+        // The delay grows with each refusal: here from 1 s to 2 s.
+        let (storage, _) = dispatch(urgent_source(&["only"]));
+        std::thread::sleep(Duration::from_millis(1_100));
+        let before = current_unix_millis();
+        let (mut storage, sent) = dispatch(storage);
+        assert_eq!(names(sent), ["only"]);
+        let after = current_unix_millis();
+        assert!(!owner_is_asked(&mut storage, before + 1_999));
+        assert!(owner_is_asked(&mut storage, after + 2_000));
+    }
+
     /// A binding update fences admission until an already-issued hook finishes.
     #[test]
     fn binding_update_waits_for_issued_hook() {
