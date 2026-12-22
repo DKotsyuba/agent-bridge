@@ -27,6 +27,8 @@ mod migration;
 mod owner_v2;
 #[path = "../peer_surface.rs"]
 mod peer_surface;
+#[path = "../pull_cookies.rs"]
+mod pull_cookies;
 #[path = "../service.rs"]
 mod service;
 #[path = "../storage.rs"]

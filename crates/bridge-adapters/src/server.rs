@@ -18,6 +18,11 @@
 //!   `outcome_unknown` (retained, never re-offered).
 //! - `{"op":"attest","meta":{..}}` attests the presenting process as the
 //!   caller of one MCP request (see [`crate::registry::Registry::attest_caller`]).
+//! - With opt-in Pull configured ([`ChannelServer::start_with_pull`]), a `hook`
+//!   line may also carry `"pull":{"v":1,"gen":..}`. When its generation and
+//!   the event qualify, the first reply is a `pull_plan`, the hook answers
+//!   `{"op":"pull_complete",..}` on the same connection, and the delivered
+//!   items precede the push frames in the one `inject` reply (see [`pull`]).
 //!
 //! Capacity: an accepted connection is never dropped silently. Beyond the
 //! serving limit connections wait (bounded, then in the kernel listen queue)
@@ -42,6 +47,7 @@ mod attempt;
 #[cfg(target_os = "linux")]
 mod owner_v2;
 mod producer;
+pub mod pull;
 
 use bridge_core::dispatch::{
     AttemptFence, AttemptRecord, Attestation, DispatchTiming, Outcome, lock_storage,
@@ -54,7 +60,7 @@ use sha2::{Digest, Sha256};
 
 use crate::os;
 use crate::registry::{
-    ActorRole, CallerChannel, CorrelationError, HookPayload, PresentedMeta, Registry,
+    ActorRole, CallerChannel, CorrelationError, HookAdmission, HookPayload, PresentedMeta, Registry,
 };
 
 /// Largest request line accepted on the channel, in bytes.
@@ -240,6 +246,26 @@ pub trait DeliverySink: Send + Sync {
         tool_boundary: bool,
     ) -> Result<HookSelection, String>;
 
+    /// Like [`DeliverySink::drain_hook`], but leaves `reserved_wire_bytes` of
+    /// the bounded hook reply to opt-in pull items. A sink without such a
+    /// budget selects nothing then, so every frame stays queued for a later
+    /// hook. System channels accept shadow Pull only, and shadow never
+    /// produces a nonzero reservation; `RemoteDelivery` still forwards a
+    /// reservation when it is given one.
+    fn drain_hook_reserving(
+        &self,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+        reserved_wire_bytes: usize,
+    ) -> Result<HookSelection, String> {
+        if reserved_wire_bytes == 0 {
+            return self.drain_hook(attestation, now_ms, timing, tool_boundary);
+        }
+        Ok(HookSelection::Idle)
+    }
+
     /// Records an outcome only against its original source and fence.
     fn record_outcome(
         &self,
@@ -302,6 +328,41 @@ impl DeliverySink for LocalDelivery {
     ) -> Result<HookSelection, String> {
         let records = with_custody(self.custody.as_ref(), |storage| {
             storage.drain_hook_frames(attestation, now_ms, timing, tool_boundary)
+        })
+        .ok_or_else(|| "custody unavailable".to_string())?
+        .map_err(|error| error.to_string())?;
+        Ok(HookSelection::Frames(
+            records
+                .into_iter()
+                .map(|record| {
+                    let delivery = DeliveryRef {
+                        source_uid: None,
+                        ticket: 0,
+                        fence: record.fence.clone(),
+                    };
+                    (delivery, record)
+                })
+                .collect(),
+        ))
+    }
+
+    /// Commits the local hook frames that fit beside the reserved pull bytes.
+    fn drain_hook_reserving(
+        &self,
+        attestation: &Attestation,
+        now_ms: u64,
+        timing: &DispatchTiming,
+        tool_boundary: bool,
+        reserved_wire_bytes: usize,
+    ) -> Result<HookSelection, String> {
+        let records = with_custody(self.custody.as_ref(), |storage| {
+            storage.drain_hook_frames_reserving(
+                attestation,
+                now_ms,
+                timing,
+                tool_boundary,
+                reserved_wire_bytes,
+            )
         })
         .ok_or_else(|| "custody unavailable".to_string())?
         .map_err(|error| error.to_string())?;
@@ -408,6 +469,13 @@ pub(crate) enum ChannelRequest {
         /// SHA-256 of the exact stdout bytes printed.
         digest: String,
     },
+    /// The results of a `pull_plan`, sent once on the plan's connection.
+    PullComplete {
+        /// The plan's `event_key`.
+        event_key: String,
+        /// At most one result per planned producer.
+        results: Vec<pull::PullResult>,
+    },
 }
 
 /// One response line on the channel.
@@ -488,6 +556,8 @@ struct ChannelState {
     delivery: Arc<dyn DeliverySink>,
     /// Drain timing (lease and hand-off windows).
     timing: DispatchTiming,
+    /// Opt-in Pull; `None` (off) unless started with a pull configuration.
+    pull: Option<Arc<pull::PullState>>,
     /// Cleared to stop.
     running: AtomicBool,
     /// Connections being served.
@@ -515,6 +585,8 @@ pub struct ChannelServer {
     identity: (u64, u64),
     /// Shared state.
     state: Arc<ChannelState>,
+    /// A Pull configuration was given but its run could not be recorded.
+    pull_store_unavailable: bool,
     /// Accept loop.
     accept: Option<JoinHandle<()>>,
     /// Exclusive endpoint lock (`<socket>.lock`), held for the server's whole
@@ -684,8 +756,61 @@ impl ChannelServer {
         custody: Arc<dyn Custody>,
         timing: DispatchTiming,
     ) -> std::io::Result<ChannelServer> {
+        Self::start_with_pull(socket, registry, custody, timing, None)
+    }
+
+    /// Starts like [`ChannelServer::start`] with opt-in Pull: `None` serves every
+    /// hook exactly as `start`; a validated configuration plans pull for hooks
+    /// that offer one of its generations (see [`pull`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`ChannelServer::start`]. A deliver-enabled configuration whose new
+    /// pull run cannot be recorded is not an error: it is logged, and the
+    /// channel serves without Pull (deliver and shadow) for its lifetime.
+    pub fn start_with_pull(
+        socket: &Path,
+        registry: Arc<Mutex<Registry>>,
+        custody: Arc<dyn Custody>,
+        timing: DispatchTiming,
+        pull: Option<pull::PullConfig>,
+    ) -> std::io::Result<ChannelServer> {
         let delivery = Arc::new(LocalDelivery::new(Arc::clone(&custody)));
-        Self::start_with_delivery(socket, registry, custody, timing, delivery)
+        // Pull is optional: a store that cannot record the run must not take
+        // Push down with it.
+        let configured = pull.is_some();
+        let pull = pull.and_then(|config| {
+            pull::PullState::new(config, Arc::clone(&custody))
+                .inspect_err(|_| {
+                    log_event("warn", "pull_store_unavailable", &[("code", "run")]);
+                })
+                .ok()
+        });
+        let unavailable = configured && pull.is_none();
+        let mut server = Self::start_limited(
+            socket,
+            registry,
+            custody,
+            timing,
+            delivery,
+            Limits::DEFAULT,
+            pull.map(Arc::new),
+        )?;
+        server.pull_store_unavailable = unavailable;
+        Ok(server)
+    }
+
+    /// What Pull does on this channel: `off`, `shadow`, `deliver`, or
+    /// `store_unavailable` (configured, but off until the next restart).
+    pub fn pull_state(&self) -> &'static str {
+        if self.pull_store_unavailable {
+            "store_unavailable"
+        } else {
+            self.state
+                .pull
+                .as_deref()
+                .map_or("off", pull::PullState::label)
+        }
     }
 
     /// Starts the channel with an explicit delivery boundary and local producer custody.
@@ -700,7 +825,36 @@ impl ChannelServer {
         timing: DispatchTiming,
         delivery: Arc<dyn DeliverySink>,
     ) -> std::io::Result<ChannelServer> {
-        Self::start_limited(socket, registry, custody, timing, delivery, Limits::DEFAULT)
+        Self::start_limited(
+            socket,
+            registry,
+            custody,
+            timing,
+            delivery,
+            Limits::DEFAULT,
+            None,
+        )
+    }
+
+    /// Starts the account channel with remote delivery and validated shadow state.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_system_shadow(
+        socket: &Path,
+        registry: Arc<Mutex<Registry>>,
+        custody: Arc<dyn Custody>,
+        timing: DispatchTiming,
+        delivery: Arc<dyn DeliverySink>,
+        pull: Arc<pull::PullState>,
+    ) -> std::io::Result<ChannelServer> {
+        Self::start_limited(
+            socket,
+            registry,
+            custody,
+            timing,
+            delivery,
+            Limits::DEFAULT,
+            Some(pull),
+        )
     }
 
     /// Starts the channel with explicit connection limits, so a test can
@@ -729,10 +883,11 @@ impl ChannelServer {
                 max_connections,
                 busy_grace,
             },
+            None,
         )
     }
 
-    /// Shared start logic with the given connection limits.
+    /// Shared start logic with the given connection limits and optional Pull.
     fn start_limited(
         socket: &Path,
         registry: Arc<Mutex<Registry>>,
@@ -740,6 +895,7 @@ impl ChannelServer {
         timing: DispatchTiming,
         delivery: Arc<dyn DeliverySink>,
         limits: Limits,
+        pull: Option<Arc<pull::PullState>>,
     ) -> std::io::Result<ChannelServer> {
         let directory = socket
             .parent()
@@ -773,6 +929,7 @@ impl ChannelServer {
             custody,
             delivery,
             timing,
+            pull,
             running: AtomicBool::new(true),
             active: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
@@ -787,6 +944,7 @@ impl ChannelServer {
             .name("bridge-adapter-channel".into())
             .spawn(move || accept_loop(listener, accept_state))?;
         Ok(ChannelServer {
+            pull_store_unavailable: false,
             socket: socket.to_path_buf(),
             identity: (metadata.dev(), metadata.ino()),
             state,
@@ -876,10 +1034,10 @@ fn accept_loop(listener: UnixListener, state: Arc<ChannelState>) {
         let mut progressed = false;
         // Only this thread raises `active`, so a free slot seen here stays free.
         while state.active.load(Ordering::SeqCst) < state.limits.max_connections
-            && let Some((_, stream)) = waiting.pop_front()
+            && let Some((accepted, stream)) = waiting.pop_front()
         {
             state.pending.fetch_sub(1, Ordering::SeqCst);
-            spawn_connection(stream, &state);
+            spawn_connection(stream, accepted, &state);
             progressed = true;
         }
         while waiting
@@ -922,9 +1080,10 @@ fn accept_loop(listener: UnixListener, state: Arc<ChannelState>) {
     refusals.flush(&state);
 }
 
-/// Serves `stream` on a bounded thread; when no thread can be created the
-/// connection is refused with the typed busy reply instead of being dropped.
-fn spawn_connection(stream: UnixStream, state: &Arc<ChannelState>) {
+/// Serves `stream`, accepted at `accepted`, on a bounded thread; when no
+/// thread can be created the connection is refused with the typed busy reply
+/// instead of being dropped.
+fn spawn_connection(stream: UnixStream, accepted: Instant, state: &Arc<ChannelState>) {
     let Ok(spare) = stream.try_clone() else {
         refuse_busy(stream, state);
         return;
@@ -934,7 +1093,7 @@ fn spawn_connection(stream: UnixStream, state: &Arc<ChannelState>) {
     let spawned = std::thread::Builder::new()
         .name("bridge-adapter-conn".into())
         .spawn(move || {
-            serve(stream, &connection_state);
+            serve(stream, accepted, &connection_state);
             connection_state.active.fetch_sub(1, Ordering::SeqCst);
         });
     if spawned.is_err() {
@@ -1043,7 +1202,7 @@ fn read_line(reader: &mut BufReader<UnixStream>, budget: Duration) -> Option<Str
     let mut bytes = Vec::new();
     loop {
         let remaining = deadline.checked_duration_since(Instant::now())?;
-        reader.get_ref().set_read_timeout(Some(remaining)).ok()?;
+        os::bound_read(reader.get_ref(), remaining).ok()?;
         let chunk = reader.fill_buf().ok()?;
         if chunk.is_empty() {
             return None;
@@ -1082,17 +1241,38 @@ fn client_gone(reader: &mut BufReader<UnixStream>) -> bool {
     gone || reader.get_ref().set_nonblocking(false).is_err()
 }
 
-/// Writes one response line.
-fn write_response(stream: &mut UnixStream, response: &ChannelResponse) -> std::io::Result<()> {
+/// The wire line of one response: its JSON and the newline.
+fn response_line(response: &ChannelResponse) -> std::io::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(response).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    stream.write_all(&line)?;
+    Ok(line)
+}
+
+/// Writes one response line.
+fn write_response(stream: &mut impl Write, response: &ChannelResponse) -> std::io::Result<()> {
+    stream.write_all(&response_line(response)?)?;
     stream.flush()
 }
 
-/// Serves one protected connection. Native observation reads bypass executable
+/// Writes all of `bytes` and flushes. On failure, returns how many bytes the
+/// writer accepted first: zero means no byte reached the peer.
+fn write_counted(writer: &mut impl Write, bytes: &[u8]) -> Result<(), usize> {
+    let mut sent = 0;
+    while sent < bytes.len() {
+        match writer.write(&bytes[sent..]) {
+            Ok(0) => return Err(sent),
+            Ok(count) => sent += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(sent),
+        }
+    }
+    writer.flush().map_err(|_| sent)
+}
+
+/// Serves one protected connection, accepted at `accepted` (a pull plan's
+/// budget counts from there). Native observation reads bypass executable
 /// digest refresh so authorization precedes registry access and reads stay pure.
-fn serve(stream: UnixStream, state: &ChannelState) {
+fn serve(stream: UnixStream, accepted: Instant, state: &ChannelState) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     // A failure here is the server's own (or the peer already left): the typed
@@ -1109,8 +1289,9 @@ fn serve(stream: UnixStream, state: &ChannelState) {
     let Some(line) = read_line(&mut reader, IO_TIMEOUT) else {
         return;
     };
-    if let Some(value) = serde_json::from_str::<serde_json::Value>(&line)
-        .ok()
+    let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
+    if let Some(value) = parsed
+        .as_ref()
         .filter(|value| value.get("api_version").is_some())
     {
         #[cfg(target_os = "linux")]
@@ -1177,7 +1358,16 @@ fn serve(stream: UnixStream, state: &ChannelState) {
             let _ = write_response(&mut writer, &response);
         }
         ChannelRequest::Hook { harness, payload } => {
-            serve_hook(peer, harness, payload, state, &mut reader, &mut writer);
+            let ask = parsed
+                .as_ref()
+                .and_then(|request| pull::ask_of(request, accepted));
+            serve_hook(peer, harness, payload, ask, state, &mut reader, &mut writer);
+        }
+        ChannelRequest::PullComplete { .. } => {
+            let _ = write_response(
+                &mut writer,
+                &CorrelationError::NotEvidence("pull_complete without a plan".into()).into(),
+            );
         }
         ChannelRequest::Flushed { .. } => {
             let _ = write_response(
@@ -1193,6 +1383,7 @@ fn serve_hook(
     peer: os::PeerIdentity,
     harness: Harness,
     payload: serde_json::Value,
+    ask: Option<pull::PullAsk>,
     state: &ChannelState,
     reader: &mut BufReader<UnixStream>,
     writer: &mut UnixStream,
@@ -1224,6 +1415,13 @@ fn serve_hook(
     }
     let now = current_unix_millis();
     let admitted = registry.admit_proven_hook(harness, &payload, now, evidence);
+    let pull_offer = ask.filter(|_| state.pull.is_some()).map(|ask| {
+        let epoch = admitted
+            .as_ref()
+            .ok()
+            .and_then(|admission| registry.inject_epoch(&admission.address));
+        (ask, epoch)
+    });
     drop(registry);
     let admission = match admitted {
         Ok(admission) => admission,
@@ -1233,6 +1431,11 @@ fn serve_hook(
             return;
         }
     };
+    // Every admitted root SessionStart replaces the context, even one whose
+    // hook is refused below.
+    if let Some(pull) = state.pull.as_deref() {
+        pull.observe(&admission);
+    }
     if let Some(attestation) = &admission.renewed
         && state.delivery.observe_binding(attestation, now).is_err()
     {
@@ -1258,49 +1461,113 @@ fn serve_hook(
         let _ = write_response(writer, &ChannelResponse::CallToken { token });
         return;
     }
-    let Some(attestation) = admission.drain else {
-        let _ = write_response(writer, &ChannelResponse::Ok);
-        return;
-    };
-    // Reserve + invoking + frozen manifest commit in one core transaction,
-    // before any payload byte can leave.
-    let drained = state.delivery.drain_hook(
-        &attestation,
-        current_unix_millis(),
-        &state.timing,
-        admission.kind == crate::registry::HookKind::PostToolUse,
+    let step = pull::serve(
+        state, harness, &admission, &payload, pull_offer, reader, writer,
     );
-    let frames = match drained {
-        Ok(HookSelection::Attempt { delivery, record }) => vec![(delivery, *record)],
-        Ok(HookSelection::Frames(frames)) => frames,
-        Ok(HookSelection::Idle) => Vec::new(),
-        Err(_) => {
-            log_event("warn", "drain_refused", &[]);
-            Vec::new()
+    reply_hook(state, peer, harness, &admission, step, reader, writer);
+}
+
+/// Replies to an admitted hook after its pull step: pulled items, then the
+/// push frames drained at a context point with inject granted, in one reply
+/// whose matching flush confirmation decides every frame's outcome and the
+/// pulled cookies. An abandoned standalone plan reserves nothing. An exchanged
+/// system shadow plan can drain Push while the peer and host window allow it. Frames past their
+/// deadline, or whose hook left before any reply byte was written, are
+/// recorded known unsent and stay queued. So are the frames of a pulled reply
+/// that would start after its plan's safe reply time: that hook gets `ok`,
+/// and its pulled items are skipped without a cookie write. The reply is
+/// rendered before these last checks, and its write is counted: frames of a
+/// write that failed before the peer took any byte stay queued the same way,
+/// while a failure after any byte left keeps an unknown outcome.
+fn reply_hook(
+    state: &ChannelState,
+    peer: os::PeerIdentity,
+    harness: Harness,
+    admission: &HookAdmission,
+    step: pull::Step,
+    reader: &mut BufReader<UnixStream>,
+    writer: &mut impl Write,
+) {
+    let (pulled, shadow, shadow_completion) = match step {
+        pull::Step::Plain => (None, None, None),
+        pull::Step::Pulled(pulled) => (Some(pulled), None, None),
+        pull::Step::Shadow(window, completion) => (None, Some(window), completion),
+        pull::Step::Held | pull::Step::Abandoned => {
+            // This exchange cannot hand off queued Push.
+            let _ = write_response(writer, &ChannelResponse::Ok);
+            return;
         }
     };
-    if frames.is_empty() {
-        let _ = write_response(writer, &ChannelResponse::Ok);
-        return;
-    }
-    let now = current_unix_millis();
-    if frames.iter().any(|(_, record)| record.deadline_ms <= now) {
-        for (delivery, _) in frames {
-            let outcome = Outcome::DeferredKnownUnsent {
-                evidence: "hook frame deadline elapsed before reply".into(),
-            };
-            if state
-                .delivery
-                .record_outcome(&delivery, outcome, now)
-                .is_err()
+    let pull_text = pulled.as_ref().map_or("", pull::Pulled::text);
+    let mut frames = match &admission.drain {
+        None => Vec::new(),
+        Some(attestation) => {
+            if !pull::system_drain_allowed(state, admission, attestation.endpoint_epoch()) {
+                let _ = write_response(writer, &ChannelResponse::Ok);
+                return;
+            }
+            // The authority check may wait on the registry. Check the peer
+            // and the full RPC budget again at the actual reservation boundary.
+            if let Some(window) = shadow {
+                if client_gone(reader) {
+                    return;
+                }
+                if !window.can_drain() {
+                    let _ = write_response(writer, &ChannelResponse::Ok);
+                    return;
+                }
+            }
+            // A reply that is already late (a slow `empty` commit, say) starts
+            // no reservation: nothing is taken, so the frames stay queued.
+            if pulled.as_ref().is_some_and(pull::Pulled::reply_late)
+                || shadow.is_some_and(pull::ShadowWindow::reply_late)
             {
-                log_event("error", "hook_outcome_unrecorded", &[]);
+                log_reply_late(admission);
+                let _ = write_response(writer, &ChannelResponse::Ok);
+                return;
+            }
+            // Reserve + invoking + frozen manifest commit in one core
+            // transaction, before any payload byte can leave. Pulled items
+            // keep their share of the bounded hook reply.
+            let now = current_unix_millis();
+            let tool_boundary = admission.kind == crate::registry::HookKind::PostToolUse;
+            let drained = match pulled.as_ref().map_or(0, pull::Pulled::reserved_wire_bytes) {
+                0 => state
+                    .delivery
+                    .drain_hook(attestation, now, &state.timing, tool_boundary),
+                reserved => state.delivery.drain_hook_reserving(
+                    attestation,
+                    now,
+                    &state.timing,
+                    tool_boundary,
+                    reserved,
+                ),
+            };
+            match drained {
+                Ok(HookSelection::Attempt { delivery, record }) => vec![(delivery, *record)],
+                Ok(HookSelection::Frames(frames)) => frames,
+                Ok(HookSelection::Idle) => Vec::new(),
+                Err(_) => {
+                    log_event("warn", "drain_refused", &[]);
+                    Vec::new()
+                }
             }
         }
+    };
+    let now = current_unix_millis();
+    if frames.iter().any(|(_, record)| record.deadline_ms <= now) {
+        let evidence = "hook frame deadline elapsed before reply";
+        defer_unsent(state, frames.drain(..), evidence, now);
+    }
+    if frames.is_empty() && pull_text.is_empty() {
         let _ = write_response(writer, &ChannelResponse::Ok);
         return;
     }
-    let mut context = String::new();
+    // Rendered first, so only the write follows the last checks.
+    let mut context = pull_text.to_owned();
+    if !context.is_empty() && !frames.is_empty() {
+        context.push_str("\n\n");
+    }
     let mut includes_note = false;
     for (_, record) in &frames {
         let text = record.recipient_text();
@@ -1315,21 +1582,56 @@ fn serve_hook(
     })
     .to_string();
     let digest = sha256_hex(stdout.as_bytes());
-    let replied = write_response(
-        writer,
-        &ChannelResponse::Inject {
-            stdout,
-            digest: digest.clone(),
-        },
-    );
-    // From here a hand-off may exist: only a matching flush confirmation is
-    // positive evidence; everything else is a retained unknown outcome.
-    let confirmation = match replied {
-        Ok(()) => read_line(
+    let line = response_line(&ChannelResponse::Inject {
+        stdout,
+        digest: digest.clone(),
+    });
+    // A hook that left while custody reserved its frames, or while the reply
+    // was rendered, was sent no reply byte, so they stay queued for a later
+    // hook.
+    if client_gone(reader) {
+        let evidence = "hook left before the reply was written";
+        defer_unsent(state, frames, evidence, current_unix_millis());
+        return;
+    }
+    // A slow reservation can push a pulled reply past its plan's safe reply
+    // time, where the host could end the hook before it prints and confirms.
+    // No reply byte has left yet, so the frames stay queued and the pulled
+    // items go unacknowledged.
+    if pulled.as_ref().is_some_and(pull::Pulled::reply_late)
+        || shadow.is_some_and(pull::ShadowWindow::reply_late)
+    {
+        log_reply_late(admission);
+        let evidence = "hook reply time ran out before the reply was written";
+        defer_unsent(state, frames, evidence, current_unix_millis());
+        let _ = write_response(writer, &ChannelResponse::Ok);
+        return;
+    }
+    let sent = match &line {
+        Ok(line) => write_counted(writer, line),
+        Err(_) => Err(0),
+    };
+    // Once any reply byte may have left, a hand-off may exist: only a matching
+    // flush confirmation is positive evidence; everything else is a retained
+    // unknown outcome. A write that failed before the peer took a byte handed
+    // nothing, so its frames stay queued and the pulled items go
+    // unacknowledged.
+    let completion = pulled
+        .as_ref()
+        .and_then(pull::Pulled::completion)
+        .or(shadow_completion.as_ref());
+    let confirmation = match sent {
+        Ok(()) => read_confirmation(
             reader,
             Duration::from_millis(state.timing.handoff_ms.min(30_000)),
-        )
-        .and_then(|line| serde_json::from_str::<ChannelRequest>(&line).ok()),
+            completion,
+        ),
+        Err(0) => {
+            log_unconfirmed(admission, pull_text);
+            let evidence = "hook took no byte of the reply";
+            defer_unsent(state, frames, evidence, current_unix_millis());
+            return;
+        }
         Err(_) => None,
     };
     let outcome = match confirmation {
@@ -1341,8 +1643,9 @@ fn serve_hook(
                 harness.as_str(),
             );
             // The wire digest confirms the rendered bytes. Keep the owner
-            // note and its derived digest out of durable evidence.
-            if !includes_note {
+            // note, pulled items and their derived digest out of durable
+            // evidence.
+            if !includes_note && pull_text.is_empty() {
                 use std::fmt::Write as _;
                 let _ = write!(evidence, " digest {}", &digest[..16]);
             }
@@ -1355,11 +1658,92 @@ fn serve_hook(
             reason: "hook reply possibly handed without a flush confirmation".into(),
         },
     };
+    let confirmed = matches!(outcome, Outcome::HookSubmitted { .. });
+    if !confirmed {
+        log_unconfirmed(admission, pull_text);
+    }
     let now = current_unix_millis();
     for (delivery, _) in frames {
         if state
             .delivery
             .record_outcome(&delivery, outcome.clone(), now)
+            .is_err()
+        {
+            log_event("error", "hook_outcome_unrecorded", &[]);
+        }
+    }
+    // Pull cookies follow only the verified flush of the reply that carried
+    // all their items.
+    if confirmed && let Some(pulled) = pulled {
+        pull::commit_flushed(state, admission, pulled);
+    }
+}
+
+/// Records, without values, a reply abandoned because its safe start passed.
+fn log_reply_late(admission: &HookAdmission) {
+    log_event(
+        "warn",
+        "pull_abandoned",
+        &[
+            ("hook_event", admission.kind.as_str()),
+            ("code", "reply_late"),
+        ],
+    );
+}
+
+/// Records, without values, a reply carrying Pull items that got no matching
+/// flush confirmation, so its cookies stay as they were.
+fn log_unconfirmed(admission: &HookAdmission, pull_text: &str) {
+    if !pull_text.is_empty() {
+        log_event(
+            "warn",
+            "pull_unconfirmed",
+            &[("hook_event", admission.kind.as_str())],
+        );
+    }
+}
+
+/// Reads the hook's flush confirmation under one absolute `budget`. On a
+/// connection whose plan accepted `completion`, it first consumes up to
+/// [`pull::MAX_COMPLETION_REPEATS`] byte-identical repeats of that line; they
+/// never renew the budget, write nothing and change nothing. Any other line,
+/// including one further repeat or a conflicting completion, is decoded as
+/// the confirmation, which then cannot match.
+fn read_confirmation(
+    reader: &mut BufReader<UnixStream>,
+    budget: Duration,
+    completion: Option<&pull::Completion>,
+) -> Option<ChannelRequest> {
+    let deadline = Instant::now() + budget;
+    let mut repeats = 0;
+    loop {
+        let line = read_line(reader, deadline.checked_duration_since(Instant::now())?)?;
+        if repeats < pull::MAX_COMPLETION_REPEATS
+            && completion.is_some_and(|completion| completion.repeated_by(&line))
+        {
+            repeats += 1;
+            continue;
+        }
+        return serde_json::from_str(&line).ok();
+    }
+}
+
+/// Records reserved hook `frames` as known unsent at `now`, with `evidence`
+/// of the local fence that kept every reply byte back, so custody requeues
+/// them for a later hook.
+fn defer_unsent(
+    state: &ChannelState,
+    frames: impl IntoIterator<Item = (DeliveryRef, AttemptRecord)>,
+    evidence: &str,
+    now: u64,
+) {
+    for (delivery, _) in frames {
+        let outcome = Outcome::DeferredKnownUnsent {
+            evidence: evidence.into(),
+        };
+        if state
+            .delivery
+            .record_outcome(&delivery, outcome, now)
             .is_err()
         {
             log_event("error", "hook_outcome_unrecorded", &[]);
@@ -1471,6 +1855,19 @@ mod tests {
             "nothing was consumed and blocking reads still work"
         );
         assert!(client_gone(&mut reader), "a closed client is gone");
+    }
+
+    /// A line the peer sent before it closed is still read, on macOS too, where
+    /// a socket timeout can no longer be set; then the stream has ended.
+    #[test]
+    fn a_line_sent_before_the_peer_closed_is_read() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(server);
+        client.write_all(b"flushed\n").unwrap();
+        drop(client);
+        let budget = Duration::from_secs(5);
+        assert_eq!(read_line(&mut reader, budget).as_deref(), Some("flushed\n"));
+        assert_eq!(read_line(&mut reader, budget), None);
     }
 
     /// A crashed server's socket (bound, listener gone) is removed; a live

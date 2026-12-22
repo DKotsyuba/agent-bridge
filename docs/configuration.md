@@ -50,6 +50,30 @@ unverified native recipient is held rather than guessed; an uncertain hand-off
 is not automatically repeated. Linux Codex `auto` cannot promise an atomic
 idle-only native operation.
 
+Each account's own daemon configuration may optionally include `[pull]` with
+`config = "/ABS/path/pull.toml"`. The account worker, running as the account
+user after UID drop, loads and validates that file itself with the same
+trusted-path, size, ownership, and executable checks as standalone Pull. Without
+`[pull]`, system behavior is unchanged. In system mode only
+`shadow_generations` may be configured; any `deliver_generations` entry
+refuses startup, and there is no system-mode deliver path. Any other refused file,
+including one whose producer executable is no longer trusted, is logged as
+`pull_config_invalid` and leaves Pull off for that account, so Push keeps running
+for every account. The Linux `--system`
+service continues to refuse `[[producer_ingress]]`.
+
+System shadow plans run only on an active account worker connected to the
+coordinator at its current generation, and only for an authenticated, eligible
+hook on that account's channel whose offered `--pull-gen <G>` matches a
+configured shadow generation. They reuse the existing Pull hook wire and
+coordinator IPC. Shadow plans validate replies with bounded in-memory context
+generation and deduplication state, add no Pull items to the hook reply, and
+write no Pull cookies; shadow requests omit `last_delivered`, and mode histories
+and counters are independent and forgotten on restart. Ordinary hook admission
+and normal Push on the same reply can still write their usual state and remain
+subject to existing deadlines. No system-mode deliver or automatic rollout is
+added; configuring `[pull]` neither installs nor activates hooks.
+
 ## Daemon configuration
 
 ```toml
@@ -181,6 +205,16 @@ Use narrower prefixes, recipients, modes and kinds when the deployment allows.
 session address receive replies there; it never grants root identity or any
 product permission. See [Producer integration](producer-integration.md).
 
+`direct_address = true` permits explicit-address publication, but when
+`native_scopes` is nonempty the canonical destination's exact host/harness/store
+prefix must match an entry (or `*`). Omitted and empty `native_scopes` lists
+preserve the prior behavior: only `direct_address` and the recipient, kind, mode
+and policy allowlists apply. Before upgrading, audit grants that combine
+`direct_address = true` with a nonempty `native_scopes`; publications outside
+those scopes are now refused. Exact accepted retries keep their original custody.
+See the [core contract](../crates/bridge-core/docs/producer-core-v1.md#shared-per-boot-authority)
+for the full rule.
+
 For a managed OpenCode recipient, grant message publication explicitly; this
 example uses a direct native address and does not enable standalone root MCP:
 
@@ -195,6 +229,37 @@ policies = ["keep_all"]
 [grant.producer_v1]
 direct_address = true
 ```
+
+### Producer ingress (opt-in)
+
+Off by default. The core socket stays private to the daemon user. A producer
+that runs as another local account can get its own socket, but only from the
+standalone `bridge-native-daemon`. The Linux `--system` service refuses this
+table.
+
+```toml
+[[producer_ingress]]
+socket = "/run/producer-ingress/ingress.sock"  # absolute; inside a provisioned directory
+peer_uid = 1601                                # the only kernel peer UID served; never 0
+socket_gid = 1601                              # group shared with that account; never 0
+publisher = "agent-space"                      # grant with [grant.producer_v1] that credentials must match
+```
+
+- **Directory.** Provision it yourself; Bridge does not create or change it.
+  It must be owned by the daemon user and not writable by group or others.
+  With group `socket_gid` and mode `2710`, the socket inherits that group.
+  Otherwise the daemon user must be a member of that group.
+- **Socket.** It is created with mode `0660`.
+- **Served operations.** Each connection's kernel peer UID is checked before
+  anything is read. Only narrowed `capabilities`, `status` of the publisher's
+  own events, and `publish` are served. A publication must use one canonical
+  address, `message`, `keep_all`, kind `space.message`, no urgency and no
+  delivery scope. The grant must allow all of these, including
+  `direct_address = true`.
+- **Client binding.** Producers bind the daemon's UID with
+  `Client::with_expected_server_uid`.
+
+See the [cross-account ingress contract](../crates/bridge-adapters/docs/producer-ingress-v1.md).
 
 ## Native adapters
 
@@ -549,3 +614,177 @@ See the [helper contract](../crates/bridge-interfaces/README.md#diagnostics-obse
   workspace tests (the deterministic Desktop regressions); nothing is downloaded. Not needed to run Bridge or the SDK.
 - Probe variables (`BRIDGE_BIN_DIR`, `BRIDGE_Q4_PAID`, `CODEX_EXE`, `CLAUDE_EXE`)
   belong to the manual [qualification probes](../crates/bridge-adapters/README.md).
+
+## Opt-in Pull (standalone daemon)
+
+Pull lets a hook ask local producer commands for context at a native hook event; Bridge delivers their items ahead of push frames in the same hook reply. It only adds bounded context text to that existing reply; it is not a tool interface and offers no tool parity. It is off unless the daemon configuration names a pull configuration:
+
+```toml
+[pull]
+config = "/absolute/canonical/path/pull.toml"
+```
+
+- The standalone daemon reads `[pull]` for deliver and shadow plans. Linux `--system` account workers also accept an optional shadow-only `[pull]` after UID drop as described under [Linux system service](#linux-system-service); they refuse any deliver generation and keep `[[producer_ingress]]` refused.
+- The file (at most 256 KiB), every enabled producer's `argv[0]` (a regular executable, and the hook additionally refuses setuid or setgid files before starting it) and every ancestor directory of both must be owned by the daemon user or root and must not be group- or world-writable. Paths must be absolute and canonical (no symbolic links). An invalid or untrusted file stops the daemon before anything is served (`pull_config_invalid`).
+- A hook keeps its current behavior unless its command is `bridge-hook <channel> <harness> --pull-gen <G>` with a decimal `u64` generation `G` listed in `deliver_generations` or `shadow_generations` (system mode accepts only shadow generations). Only Claude Code and Codex offer Pull; a missing or malformed `--pull-gen` value offers nothing (with a stderr notice). Configuring `[pull]` or adding `--pull-gen <G>` neither installs nor activates hooks in working applications; installation remains an explicit separate operator step. See the [Pull v1 contract](../crates/bridge-protocol/docs/pull-v1.md).
+
+```toml
+version = 1
+deliver_generations = [2]
+shadow_generations = [1]
+budget_bytes = 24576
+
+[harness.claude-code]
+events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"]
+host_timeout_ms = { SessionStart = 8000, UserPromptSubmit = 8000, PreToolUse = 5000, PostToolUse = 30000 }
+
+[[producer]]
+name = "example-context"
+order = 10
+events = ["SessionStart", "UserPromptSubmit"]
+fields = ["session_id", "hook_event_name", "source", "cwd"]
+deadline_ms = 2500
+max_bytes = 4096
+argv.claude-code = ["/usr/local/bin/example-producer", "pull"]
+```
+
+| Key | Contract |
+|---|---|
+| `version` | Exactly 1. Unknown keys are refused in every table. |
+| `deliver_generations`, `shadow_generations` | Distinct, disjoint sets of at most 16 hook-set generations. Deliver plans deliver items (standalone only); shadow plans only validate and log replies, deliver no Pull items and write no Pull cookies, while retaining bounded in-memory context generation and deduplication state. |
+| `budget_bytes` | Total item text of one event, 1–24576 (default 24576). Push frames keep the rest of the bounded hook reply. |
+| `[harness.<name>]` | `claude-code` or `codex`; OpenCode has no Pull. `events` lists pull events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`); `host_timeout_ms` gives each listed event's native hook timeout, 1600–600000. The host timeout starts before the daemon accepts the connection: the event ceiling is that timeout minus 1500 ms and at most 60000 ms, and a plan gets only what remains after admission and planning (less than 100 ms of the event ceiling left yields no plan). |
+| `[[producer]]` | `name` (`[a-z][a-z0-9-]{0,63}`, unique); `order` (delivery order, ties by name); `events`; `roles` (default `["root"]`; `"child"` is an explicit opt-in); `fields`; `deadline_ms` (1–60000); `max_bytes` (1–`budget_bytes`); `enabled` (default `true`); `argv.<harness>` (1–32 entries of at most 1024 bytes, run directly by the hook as the hook's own user, never through a shell); `tools.<harness>` (required for tool events, refused otherwise: exact native tool names or `"*"`). |
+
+For each harness and event at most five enabled producers may be configured, and their `max_bytes` may sum to at most `budget_bytes`. At most 16 producers are allowed in total, and at most 64 plans may wait at once per mode (beyond that, hooks are served without Pull for that mode).
+
+Projected fields are a closed set of string selectors: `session_id`, `hook_event_name`, `source`, `cwd`, `transcript_path`, `turn_id`, `tool_name`, `tool_use_id`, `agent_id`, `agent_transcript_path` and `agent_type`; a selector is copied only when its native value is a string. Generic producers never receive `prompt`, `tool_input`, `tool_response` or any other native field; the opt-in `search_v1` and `run_bind_v1` exceptions below project bounded `tool_input` or a compact Run receipt locally. The current hook sends only registry selectors in its initial hook frame: `hook_event_name`, `session_id`, `agent_id`, `tool_use_id`, `tool_name`, `notification_type`, `transcript_path` and `source` with their original JSON values (a malformed known value still fails admission), plus `agent_transcript_path: true` when that native field is present and non-null. Prompts, `cwd`, `turn_id`, `agent_type`, `tool_input`, `tool_response` and the agent transcript path stay local. New plain hooks, plain fallbacks without a Pull offer and Pull offers all send this reduced payload; plain busy retries repeat the frame byte for byte, while Pull busy retries add `spent_ms` to their offer. Earlier hook clients may still send the full parsed native payload; the daemon parses only its bounded `HookPayload` fields and does not retain or log other native values. A hook-token reply carries only the token: the hook builds `updatedInput` from its own local `tool_input` plus that token, so the daemon neither receives nor echoes tool input. For producer projection the daemon sends only selector names—no projected native, tool-input or receipt values—and never stores or logs item text.
+
+Semantics:
+
+- A plan exists only for an admitted hook whose binding grants inject; a `PreToolUse` that receives a Bridge hook token gets none. A payload carrying a non-null `agent_id` or `agent_transcript_path` (either alone, whatever its value) is a child context: it never reaches a root-only producer, and if admission named its actor root it gets no plan at all. Tool events need a native `tool_use_id` and are planned at most once per call per mode while remembered; other events have at most one waiting plan per actor and event per mode. Identical repeated prompts are never treated as duplicates.
+- Items follow producer order, then push frames follow. A producer's items are delivered whole or not at all.
+- Deliver and shadow keep separate bounded in-memory histories: each mode has its own 64 waiting-plan, 1024-address and 4096 remembered-call caps and counters, so a tool call can be planned once per mode, counters can differ between modes, and restart forgets both histories and counters. Deliver cookies are stored in the daemon's database (table `pull_cookies`, schema unchanged) keyed by address, actor and producer: at most 64 per address and 4096 in total, cleared ones included. An address over its bound evicts the oldest child-actor rows before any root row; beyond the overall bound the oldest rows go first. Nothing removes the cookies of an ended session: they stay until a bound evicts them. Context generations are kept in memory for at most 1024 addresses (the least-recently-used one is evicted when exceeded, so its cookies report `same_context: false`). Each start of a daemon with a deliver generation durably opens a new run, so after a restart every stored cookie reports `same_context: false` until a new commit. A start that cannot record the run still serves Push, but with all Pull (deliver and shadow) off until the next restart, and logs `pull_store_unavailable` with code `run`; an invalid Pull configuration still refuses to start. Shadow and system-service modes write neither the table nor the run counter. A cookie that cannot be read plans as absent and one that cannot be written stays unchanged (logged as `pull_store_unavailable`); a reply carrying Pull items without a matching `flushed` is logged as `pull_unconfirmed`. A producer's cookie is the only producer text stored; producers must not put prompt, path or tool content into it. `same_context` is true only while the stored cookie's binding epoch and context generation are current; a root `SessionStart` of any source starts a new generation in each mode. An `ok` reply's cookie is stored only after the hook confirms the flush of the reply that carried all its items, with the reply's digest checked on the authenticated channel, and only while the binding epoch, context generation and stored cookie version still match what the plan read; `Flushed` is only hook submission and never establishes host context observation or processing. An `empty` reply's cookie is stored at once at assembly while those values are unchanged; it remains even if the later reply fails or is unconfirmed. A producer failure or shadow plan stores no cookie for that producer, and an unconfirmed `ok` reply stores no `ok` cookie. Shadow requests omit `last_delivered` and shadow validation writes no cookies, though it keeps its bounded in-memory context generation and deduplication state; ordinary hook admission and Push can still write their usual state. Eviction forgets a cookie and a restart only withdraws `same_context`, so producers deliver again. Downgrading to an earlier schema 11 binary leaves the table unused.
+- Each producer gets one request line and end of input, must write exactly one LF-terminated reply line (no trailing bytes) and exit 0 within its deadline, and has stderr discarded. `serve_stdio` enforces the deadline by exiting with status `124` when it passes.
+- On a retry after a typed busy refusal, a hook adds optional `spent_ms` to its Pull offer: milliseconds on its own monotonic clock from the start of its first attempt to just before the new connection (saturating), retried only while one client operation timeout still permits the backoff. The daemon counts the plan from this connection's accept time plus `spent_ms`, subtracting that sum once from the event ceiling so it can only shrink the plan. An absent value is zero; a malformed or non-`u64` value invalidates the offer, so the hook is served without Pull. The first offer omits `spent_ms`, and older hooks are unchanged.
+- A daemon that does not understand `spent_ms` treats the retry offer as invalid and serves that hook without Pull. Plain hooks—earlier clients sending the full native payload and current reduced-payload hooks alike, including non-Pull fallbacks—repeat their request byte for byte with no `spent_ms`, so earlier refused-attempt time is not subtracted for them; their other behavior is unchanged.
+- A producer's request budget is its configured `deadline_ms` capped by what remains of the event ceiling after admission and planning; the daemon plans nothing with less than 100 ms left. On the hook, the plan's run deadline is counted from where unreported time begins—the first attempt's start, or the end of a retried offer's reported `spent_ms`—not from receipt of the plan. This clamps the runs for time spent connecting and waiting in the kernel listen queue before accept, which the daemon cannot see, without charging `spent_ms` twice; it also conservatively charges the daemon's own accept-to-plan time a second time (usually a few milliseconds, up to the busy grace while connections wait for a slot). At start each producer child's request `deadline_ms` is cut to the whole milliseconds left; the hook runs any plan with at least one whole millisecond left (even a configured plan shorter than the daemon's 100 ms floor), and only when no whole millisecond remains does no child start and every one report timed out at once with zero elapsed, so no cookie is written and the ordinary reply (including queued push frames) still follows. `pull_complete` is due `min(sent + plan deadline, adjusted budget end) + 250 ms`, where `sent` is when the daemon writes the plan and the adjusted budget end is this connection's accept time plus the event ceiling minus `spent_ms` (saturating at the accept time). A completion that arrives later is stale: the daemon may still read it within a further 1000 ms grace period, but it delivers nothing, writes no cookie and gets an ordinary empty `ok` reply. Before any reply is sent, a missing, malformed or foreign completion, or a hook that has already closed its connection, is abandoned the same way. Late or abandoned plans reserve no push frame, so queued push frames wait for a later hook; producer failures never hold back push frames.
+- A reserved push frame whose handoff deadline (`deadline_ms`, the attempt handoff TTL) has already passed when the reply is assembled is deferred as known_unsent with the local reason that the deadline elapsed before reply; the rest of the reply proceeds. Core records known_unsent and applies its ordinary settlement: the owned event generally returns to `unhanded` delivery with the retry delay, subject to existing newer-snapshot, retirement, refund and attempt-budget rules. Event custody expiry is separate: an event past `expires_at_ms` is not made eligible again; maintenance marks provably unsent expired events `expired` and moves possible-effect ones to review, so expiry never permits redelivery.
+- If the hook disconnects after push frames were reserved but before any reply byte is written, every remaining reserved frame is deferred as known_unsent with the local disconnect reason and nothing is written; the reply's `ok` pull cookies are not committed. The final reply is rendered before the last disconnect and `reply_by` checks, then written with counted progress: a write that accepts zero bytes before failing is the same no-progress case—no `inject` payload reaches the peer, remaining reserved frames are deferred known_unsent with the local no-byte reason, and `ok` pull cookies are not committed. Once any reply byte is accepted, a failed, partial or ambiguous write, or a missing or mismatched flush confirmation, is an unknown outcome: frames stay retained and are never resent automatically.
+- Distinct from individual frame deadlines and event expiry, a Pull plan's reply must start by `reply_by` (`budget_end + 250 ms`). After the completion's epoch read, the daemon checks `reply_by` and abandons the plan before reserving push frames if it has passed; this is before assembly, so no pull cookie is committed. After push reservation it checks again before sending any delivery bytes. If that post-reservation check fails, reserved push frames are deferred known_unsent, `ok` pull cookies are not committed, and an `empty` cookie already committed at assembly remains. In both cases no `inject` payload is sent; only an empty `ok` control reply is attempted, so this is distinct from the ambiguous-write outcome above.
+- After replying `inject`, while waiting for `Flushed`, the daemon consumes at most two byte-identical repeats of the accepted `pull_complete` line including its trailing LF on the same connection. Repeats produce no output, no second drain, no cookie change and no confirmation-deadline reset; all share the original absolute confirmation deadline. A third repeat, a foreign or conflicting completion, a mismatched `Flushed`, EOF or timeout leaves submitted frames unconfirmed (`OutcomeUnknown`) and commits no delivered-item cookie; an `empty` update already committed at assembly remains. There is no confirmation slot after `ok`, and a `pull_complete` on a fresh connection with no plan is refused. Wire shapes are unchanged; this is not retry advice or a durable replay path. System mode remains shadow-only.
+
+### Pull result log lines
+
+The daemon writes one `pull_result` line per planned producer with `producer`,
+`hook_event`, `harness`, `mode`, `code`, `ms`, `bytes` and three SHA-256 hex
+fields, so that shadow results can be compared with the context the direct hooks
+injected (see [the shadow report](qualification.md#pull-shadow-comparison-report)):
+
+- `session_digest`: the native root session (Claude Code) or thread (Codex) id;
+- `tool_use_digest`: the call id of a `PreToolUse` or `PostToolUse` event, else `none`;
+- `item_digests`: one digest per reply item text without its trailing
+  whitespace, comma-separated in item order, or `none` without items.
+
+The lines never carry item text, ids or paths. A digest of a short or guessable
+text can be confirmed by someone who already has a candidate.
+
+### Opt-in search_v1 tool projection
+
+A producer opts in with `tool_projection = "search_v1"` to receive bounded `tool_input` for exact search calls of Claude Code (`Bash`, `Grep`) and Codex (its shell, `Bash`). It has no live native-host qualification; verification is synthetic only. In particular, that Codex hooks name the shell tool `Bash` and report `tool_input.command` as one string has not been observed on a real Codex build here: a call with another tool name is not planned, and another `command` shape is not projected. These constraints apply together:
+
+- `tools.<harness>` and `argv.<harness>` name the same harnesses, `claude-code`, `codex` or both.
+- `tools.claude-code` is a nonempty, distinct subset of `["Bash", "Grep"]` and `tools.codex` is exactly `["Bash"]`; `"*"` and other tools are refused.
+- `events = ["PreToolUse"]` exactly. `roles` is `["root"]` (the default), `["child"]` or both.
+- `fields` accepts only the closed generic selector set above (for example `["session_id", "hook_event_name", "cwd", "tool_name", "agent_id", "agent_transcript_path"]`). Reserved tool selectors (`tool_match:*`, `tool_input.*`, `tool_response.*`, bare `tool_input` or `tool_response`) are refused in `fields` for every producer, whatever its kind. The daemon adds `tool_name` to the plan fields when a `search_v1` producer's `fields` omits it.
+- For each harness and search tool at most one enabled `search_v1` producer may cover it, whatever the two producers' `roles`; a second one is refused. Disabled producers are dropped as usual.
+
+```toml
+[[producer]]
+name = "search-context"
+order = 10
+events = ["PreToolUse"]
+roles = ["root", "child"]
+tool_projection = "search_v1"
+tools.claude-code = ["Bash", "Grep"]
+tools.codex = ["Bash"]
+fields = ["session_id", "hook_event_name", "cwd", "tool_name", "agent_id", "agent_transcript_path"]
+deadline_ms = 1500
+max_bytes = 4096
+argv.claude-code = ["/usr/local/bin/example-search-producer"]
+argv.codex = ["/usr/local/bin/example-search-producer"]
+```
+
+`tool_projection` is explicitly opt-in. When it is absent, the producer keeps the existing generic path above unchanged. When it is present, only the exact values `"search_v1"` or `"run_bind_v1"` are valid, each with its own constraints; any other value or invalid combination refuses the pull configuration (`pull_config_invalid`) and never falls back to the generic path.
+
+At plan time the daemon adds the reserved selectors for the payload's current tool only. For a Claude Code root they are `tool_match:Bash` and `tool_input.command`, or `tool_match:Grep`, `tool_input.pattern` and `tool_input.path`; for a Codex actor and for any child they are the same names spelled `search_match:` and `search_input.`. They are daemon-generated and never come from producer configuration. Projection adds no authority: the hook must still be admitted and its binding must grant inject (a `PreToolUse` that receives a Bridge hook token gets no plan). A projection plan also needs a nonblank string `tool_use_id` and a `tool_name` that is one of that harness's tools; missing or blank call ids and other tools get no plan. A root plan additionally needs no child marker (non-null `agent_id` or `agent_transcript_path`). A child is planned only for a producer whose `roles` include `child`, and under the child's own actor, so its cookie is separate from the root's and from other children's. One producer cookie per actor covers both Bash and Grep (cookies are keyed by address, actor and producer, not by tool).
+
+The hook implements projection as follows. It accepts only the exact selector set for the matched tool, requires `tool_name` in the plan fields, and projects `tool_input` locally from its own payload without logging it. The initial hook frame carries only the registry selectors above, not the parsed native payload: `tool_name` and `tool_use_id` reach the daemon, while `tool_input`, `cwd`, `turn_id`, `agent_type` and the agent transcript path stay local; earlier hook clients may still send the full native payload, parsed only into bounded `HookPayload` fields with nothing else retained or logged. The `pull_plan` carries the native projection only as selector names (with each request's `native` empty), and `pull_complete` carries only producer names, timing and each producer's reply or failure—no original native values or projected tool-input values appear in those extra fields; the daemon never stores or logs projected values or item text. Bash projects only a nonblank string `command`; Grep projects a nonblank string `pattern` and, when present, a nonblank string `path`. Each projected value is at most 4096 UTF-8 bytes; the bound is inclusive. Projection is all-or-nothing: a missing, blank, non-string or oversized required value, or any present but invalid `path` for Grep, omits the whole `tool_input` object while the producer still runs with its ordinary selectors, and `pattern` is never projected without a valid `path` when one was given. No other `tool_input` key, whole `tool_input`, `tool_response` or `prompt` is ever projected for `search_v1`; `run_bind_v1` below is the only response projection.
+
+Hooks may be older than the daemon. A hook older than projection support ignores the reserved selectors, and one that knows only the Claude Code root `tool_` spelling ignores the `search_` one. Either runs the producer with its ordinary selectors and no `tool_input`, so a producer must tolerate that absence.
+
+### Opt-in run_bind_v1 receipt projection
+
+A producer opts in with `tool_projection = "run_bind_v1"` to receive one compact Agent Run admission receipt at a root Claude Code or Codex `PostToolUse` of an exact Run start tool. Bridge only projects and delivers context; Run owns binding and confirmation. These constraints apply together:
+
+- `events = ["PostToolUse"]` and `roles = ["root"]` exactly. `tools.<harness>` and `argv.<harness>` must name the same `claude-code` and/or `codex` harnesses (no OpenCode); each `tools` list is a nonempty, distinct subset of `mcp__agent-run__start`, `mcp__agent-run__resume`, `mcp__agent-run__start_batch`, `mcp__agent_run__start`, `mcp__agent_run__resume` and `mcp__agent_run__start_batch` (no `"*"`). Each configured harness must list `PostToolUse` with its `host_timeout_ms` under the limits above (1600–600000 ms; ceiling is timeout minus 1500 ms, at most 60000 ms), and the daemon needs at least 100 ms of ceiling to plan.
+- `fields` is exactly `session_id`, `hook_event_name`, `tool_name`, `tool_use_id` and optionally `turn_id`, each once; no other or reserved field is accepted. At most one enabled projecting (`search_v1` or `run_bind_v1`) producer may cover a harness, event and tool; disabled producers are dropped, and the global producer and budget limits still apply. Any other `tool_projection` value or invalid combination refuses the pull configuration (`pull_config_invalid`) and never falls back to the generic path.
+
+```toml
+version = 1
+deliver_generations = [2]
+
+[harness.codex]
+events = ["PostToolUse"]
+host_timeout_ms = { PostToolUse = 30000 }
+
+[[producer]]
+name = "run-bind"
+order = 10
+events = ["PostToolUse"]
+roles = ["root"]
+tool_projection = "run_bind_v1"
+tools.codex = ["mcp__agent_run__start"]
+fields = ["session_id", "hook_event_name", "tool_name", "tool_use_id", "turn_id"]
+deadline_ms = 1500
+max_bytes = 4096
+argv.codex = ["/usr/local/bin/agent-run", "hook", "bridge-pull", "--transport", "codex_queue"]
+```
+
+The initial hook frame still sends only the registry selectors above—never raw `tool_input`, `tool_response`, MCP text or receipt values. The hook fills the plan's reserved selectors (`tool_match:<tool>` and `tool_response.run_bind_v1`; plan requests start with empty `native`), giving only the one matched producer a compact receipt as `native.tool_response`; other producers receive none of it, and the daemon sends only selector names and never parses, stores or logs the receipt. The hook accepts the plan only for a root admission of that harness and exact tool, with the payload's nonblank `session_id` matching the actor address, no child marker, a nonblank `tool_use_id`, and a `turn_id` that is a string when non-null; otherwise it refuses the plan whole, runs nothing and leaves queued push for a later hook. A hook predating this projection refuses such a plan too, so enable it only for generations that implement it.
+
+Current hook-local recognition (synthetic only) accepts these compact shapes:
+
+- `start`/`resume` structured content holding exactly `{agent_id, sequence}`: a valid 29-byte `ag-YYYYMMDD-HHMMSS-<10 lowercase hex>` id and positive `u32` sequence, from structured content or a raw response object only (text alone is not accepted).
+- `start` blocked start `{accepted: false, agent_run_restart_id}`: positive `i64` id, optional string `message`, nothing else.
+- `start_batch` `{jobs: [...]}` in order from structured `receipt.jobs` (each entry's `index` matches its position) or an exact JSON text mirror; 1–20 jobs, with each inexact entry replaced by `{"invalid_agent_id": true}` at its position.
+
+A machine success result may be a content-block array, an MCP result object (`content`, `structuredContent`, `isError`/`is_error` and optional `_meta` only; unknown envelope keys are refused), or a raw structured object. A Codex JSON-encoded complete MCP result string is also accepted when it decodes as one strict object with `content` or `structuredContent`; bare serialized selector JSON and human text are not. Structured and text mirrors must agree (identical duplicates are accepted); text blocks starting `{` must decode as one strict JSON object of at most 4096 bytes and can supply a batch or blocked-start marker, not a single admission, which requires structured content. Other human text is ignored, and a text JSON object carrying receipt or error fields must match an allowed shape.
+
+MCP results with `isError` or `is_error` present and not literally `false` are failed. Conflicting mirrors and duplicate JSON keys fail closed: within the 64 KiB ordinary input limit, duplicate native hook keys suppress only the projected receipt while the event still proceeds; above 64 KiB, strict decoding rejects the whole event before exchange. Strict text and serialized-envelope decoding also rejects duplicate keys. A failed, uncertain, missing, malformed or conflicting receipt, another tool's shape, or an empty/oversized batch gives no receipt whole (an inexact batch entry is marked at its position); the producer still runs with its ordinary call selectors. The normalized receipt is at most 2048 bytes. Human text, `tool_input`, unrelated response fields and raw MCP content are never projected or logged.
+
+Input limits are layered. Every ordinary hook input is capped at 64 KiB. The read ceiling is 1 MiB only for Claude Code or Codex invoked with a valid `--pull-gen <G>`; an input over 64 KiB is accepted only if it is a strict JSON object with no duplicate keys for a primary Run receipt event: `PostToolUse` of one exact Run start tool with a nonblank string `tool_use_id` and absent or null `agent_id` and `agent_transcript_path`. Inputs over 64 KiB that are ineligible, contain duplicate keys, or exceed 1 MiB fail locally before exchange. Expanded events also preflight the serialized registry-only admission frame, using the largest possible retry `spent_ms` metadata and trailing LF, to at most 64 KiB; ordinary events keep only the 64 KiB input cap and may exceed 64 KiB on the wire when registry fields alone fill the input. Normalization stays bounded: Codex serialized result strings decode up to 1 MiB, JSON text mirrors up to 4096 bytes, batches hold 1–20 jobs, and the normalized receipt is at most 2048 bytes. The provider receives only the unchanged bounded Pull request frame (at most 512 KiB; reply frame at most 256 KiB), and the channel request-line bound remains 128 KiB. Verification is synthetic only: an 80 KiB eligible Run input passed the hook binary and a contradictory batch result was refused; no live host qualification, activation, or full parity is claimed.
+
+The paired `agent-run hook bridge-pull` producer supports only `--transport codex_queue` (default) and `claude_uds`, matching the request harness, and refuses OpenCode and `--quiet`; it answers `empty` for non-root, other events or non-Run tools and `unavailable` for transport, harness, native-field or session mismatch, never falls back to legacy hooks, and keeps its existing status rules (0 after a reply line, 1 when no valid reply could be written with payload-free stderr, 124 missed deadline, 2 usage or local precondition); `shadow` makes no durable writes. The existing `agent-run hook bind --quiet` remains an independent binding-only fallback: it performs the same bindings (including per-job batch outcomes), prints `{}` instead of host context, keeps its stderr diagnostics and exit status (a failed batch job still exits 2), is refused on `hook context` and `hook bridge-pull`, and shares one binding with Pull in either order; it is not a context route.
+
+### Checking Pull before adding `--pull-gen`
+
+`bridge doctor --daemon-config <FILE>` adds `pull.*` checks. They only read and
+connect: no producer is started and nothing is written. Run doctor as the daemon
+user with `--home`, `--state`, `--config` (with `[operator]`, over the same core
+socket) and `--daemon-config`.
+
+| Check | Meaning and action |
+| --- | --- |
+| `pull.config` | `not_configured`: no `[pull]`, Pull is off. `fail`: the daemon's own loader refuses the file (`reason` quotes no value), so the daemon would not start; fix the file. `warn`: valid, but no generation, event or producer can produce a plan. |
+| `pull.producer.<name>` | Events, deadline, byte limit, cookie use and, per harness, whether the command passes the daemon's and the hook's trust rules. `fail`: install it at a canonical path, owned by the daemon user or root, not group- or world-writable and not setuid or setgid. |
+| `pull.budget` | Per harness event: the host timeout, the 1500 ms Bridge reserves and the rest for producers. `warn` when a `deadline_ms` exceeds that rest (the run is cut short) or the rest is smaller than the reserve. Raise the host hook timeout together with `host_timeout_ms`, or lower `deadline_ms`. |
+| `pull.build` | `fail`: `bridge-hook` of the active release and the running daemon are different builds, an unsupported pair; restart the daemon from the active release. `not_verified`: one of them cannot be read, or both are unlabelled `dev` builds. |
+| `pull.state` | What the running daemon reports: `off`, `shadow`, `deliver` or `store_unavailable`. `store_unavailable` is `fail`: repair the store and restart. A state that differs from the file is `warn`: restart the daemon. An older or unreachable daemon is `not_verified`. |
+
+Doctor does not read the host hook configuration, so neither `--pull-gen` nor
+the real host timeouts are checked, and no `ok` establishes live host behavior.
+The checks describe a standalone daemon; a system account accepts only shadow
+generations, which doctor does not check.
+
+## Environment

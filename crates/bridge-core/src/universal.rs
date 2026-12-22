@@ -441,6 +441,12 @@ impl Storage {
     /// mode/policy/metadata, absolute expiry and optional producer lifetime.
     /// Message/keep_all/empty metadata/no expiry are protocol defaults.
     ///
+    /// An explicit address destination requires `direct_address`, the
+    /// unchanged recipient, kind, mode and policy allowlists, and a parsed
+    /// canonical address within the grant's `native_scopes` only when that
+    /// list is nonempty. Omitted and empty `native_scopes` keep the legacy
+    /// direct-address behavior.
+    ///
     /// Existing exact intent recovers its original receipt before new
     /// route/expiry/current-policy admission. Changed intent or legacy-only
     /// identity conflicts; a route key is a scoped reference, never authority.
@@ -519,11 +525,13 @@ impl Storage {
                     if !policy.direct_address {
                         return Err(failure(ErrorClass::Forbidden, "direct_address_not_allowed"));
                     }
-                    let address = crate::NativeAddress::parse(address)
-                        .map_err(|_| failure(ErrorClass::Invalid, "invalid_address"))?
-                        .to_canonical_string();
+                    let parsed = crate::NativeAddress::parse(address)
+                        .map_err(|_| failure(ErrorClass::Invalid, "invalid_address"))?;
+                    if !policy.native_scopes.is_empty() && !grant.allows_native_scope(&parsed) {
+                        return Err(failure(ErrorClass::Forbidden, "publication_not_allowed"));
+                    }
                     FrozenDestination {
-                        address,
+                        address: parsed.to_canonical_string(),
                         route_key: None,
                         caller_scope: None,
                         destination_scope: None,

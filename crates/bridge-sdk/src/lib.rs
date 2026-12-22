@@ -7,6 +7,7 @@ pub mod client;
 pub mod config;
 pub mod native_meta;
 pub mod publication;
+pub mod pull;
 pub mod registration;
 pub mod status;
 mod transport;

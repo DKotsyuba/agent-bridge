@@ -1,0 +1,212 @@
+{
+  "about": "Pull v1 executable fixture; see docs/pull-v1.md#executable-fixture for how invalid cases are built.",
+  "requests": [
+    {
+      "protocol": "bridge.pull.v1",
+      "request_id": "ev-0001:producer-a",
+      "mode": "deliver",
+      "deadline_ms": 2500,
+      "max_bytes": 16384,
+      "event": {"name": "SessionStart", "source": "compact"},
+      "actor": {"address": "local/codex/store-a/session-1", "harness": "codex", "role": "root", "context_gen": 7},
+      "last_delivered": {"cookie": "{\"producer-a\":\"3c3013bc\"}", "same_context": false},
+      "native": {
+        "session_id": "session-1",
+        "hook_event_name": "SessionStart",
+        "source": "compact",
+        "cwd": "/work/project",
+        "transcript_path": "/work/native/rollout-1.jsonl"
+      }
+    },
+    {
+      "protocol": "bridge.pull.v1",
+      "request_id": "ev-0002:producer-b",
+      "mode": "deliver",
+      "deadline_ms": 1500,
+      "max_bytes": 4096,
+      "event": {"name": "UserPromptSubmit"},
+      "actor": {"address": "local/codex/store-a/session-1", "harness": "codex", "role": "root", "context_gen": 8},
+      "last_delivered": {"cookie": "q:9f2a", "same_context": false},
+      "native": {"session_id": "session-1", "hook_event_name": "UserPromptSubmit"}
+    },
+    {
+      "protocol": "bridge.pull.v1",
+      "request_id": "ev-0003:producer-c",
+      "mode": "deliver",
+      "deadline_ms": 5000,
+      "max_bytes": 8192,
+      "event": {"name": "PostToolUse"},
+      "actor": {"address": "local/claude-code/store%2Fb/session-2", "harness": "claude-code", "role": "worker", "context_gen": 0},
+      "native": {
+        "session_id": "session-2",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "mcp__producer_c__start",
+        "tool_use_id": "toolu-1",
+        "tool_input": {"task": "synthetic", "prompt": "nested keys are opaque native values"},
+        "tool_response": [{"type": "text", "text": "{\"agent\":\"ag-1\"}"}],
+        "agent_id": "agent-1"
+      }
+    },
+    {
+      "protocol": "bridge.pull.v1",
+      "request_id": "ev-0004:producer-a",
+      "mode": "shadow",
+      "deadline_ms": 1,
+      "max_bytes": 8,
+      "event": {"name": "SessionStart", "source": "startup", "future_event_field": true},
+      "actor": {"address": "local/opencode/store-c/session-3", "harness": "opencode", "role": "root", "context_gen": 1, "future_actor_field": "x"},
+      "last_delivered": {"cookie": null, "same_context": true, "future_last_field": 1},
+      "native": {},
+      "future_top_level_field": {"any": ["additive"]}
+    }
+  ],
+  "replies": [
+    {
+      "request": 0,
+      "cookie_update": "replace",
+      "reply": {
+        "protocol": "bridge.pull.v1",
+        "request_id": "ev-0001:producer-a",
+        "status": "ok",
+        "items": [
+          {"kind": "memory.brief", "text": "Project brief\n- first line\n\tindented"},
+          {"kind": "memory.restore", "text": "Restore evidence: synthetic"}
+        ],
+        "cookie": "{\"producer-a\":\"3c3013bc\"}",
+        "diag": {"code": "ok", "ms": 412}
+      }
+    },
+    {
+      "request": 0,
+      "cookie_update": "keep",
+      "reply": {
+        "protocol": "bridge.pull.v1",
+        "request_id": "ev-0001:producer-a",
+        "status": "unavailable",
+        "diag": {"code": "service_down", "ms": 2400}
+      }
+    },
+    {
+      "request": 1,
+      "cookie_update": "keep",
+      "reply": {
+        "protocol": "bridge.pull.v1",
+        "request_id": "ev-0002:producer-b",
+        "status": "empty",
+        "diag": {"code": "unchanged", "ms": 31}
+      }
+    },
+    {
+      "request": 1,
+      "cookie_update": "replace",
+      "reply": {
+        "protocol": "bridge.pull.v1",
+        "request_id": "ev-0002:producer-b",
+        "status": "ok",
+        "items": [{"kind": "quota.unavailable", "text": "Quota unavailable since 14:05Z"}],
+        "cookie": "u",
+        "diag": {"code": "ok", "ms": 12}
+      }
+    },
+    {
+      "request": 2,
+      "cookie_update": "keep",
+      "reply": {
+        "protocol": "bridge.pull.v1",
+        "request_id": "ev-0003:producer-c",
+        "status": "ok",
+        "items": [{"kind": "run.bind", "text": "producer-c: agent ag-1 is bound"}],
+        "diag": {"code": "bound", "ms": 840, "bound": 1, "errors": 0}
+      }
+    },
+    {
+      "request": 3,
+      "cookie_update": "clear",
+      "reply": {
+        "protocol": "bridge.pull.v1",
+        "request_id": "ev-0004:producer-a",
+        "status": "empty",
+        "items": [],
+        "cookie": null,
+        "diag": {"code": "reset", "ms": 0, "a": 0, "b": 1, "c": 2, "d_e": 9223372036854775807}
+      }
+    }
+  ],
+  "invalid_requests": [
+    {"field": "frame", "frame": "{\"protocol\":\"bridge.pull.v1\",\"protocol\":\"bridge.pull.v1\"}"},
+    {"field": "frame", "frame": "[]"},
+    {"field": "frame", "frame": ""},
+    {"field": "frame", "duplicate_native_key": true},
+    {"field": "frame", "second_frame": true},
+    {"field": "request", "set": {"protocol": "bridge.pull.v2"}},
+    {"field": "request", "set": {"mode": "probe"}},
+    {"field": "request", "remove": "native"},
+    {"field": "request", "remove": "actor"},
+    {"field": "request", "set": {"native": ["not", "an", "object"]}},
+    {"field": "request", "set": {"deadline_ms": -1}},
+    {"field": "request_id", "set": {"request_id": ""}},
+    {"field": "deadline_ms", "set": {"deadline_ms": 0}},
+    {"field": "deadline_ms", "set": {"deadline_ms": 60001}},
+    {"field": "max_bytes", "set": {"max_bytes": 0}},
+    {"field": "max_bytes", "set": {"max_bytes": 65537}},
+    {"field": "event.name", "set": {"event": {"name": "Session\u0007Start"}}},
+    {"field": "event.source", "set": {"event": {"name": "SessionStart", "source": ""}}},
+    {"field": "actor.address", "set": {"actor": {"address": "local/codex/store%2fa/session-1", "harness": "codex", "role": "root", "context_gen": 7}}},
+    {"field": "address", "set": {"actor": {"address": "local/Codex/store-a/session-1", "harness": "codex", "role": "root", "context_gen": 7}}},
+    {"field": "address", "set": {"actor": {"address": "local/codex/session-1", "harness": "codex", "role": "root", "context_gen": 7}}},
+    {"field": "actor.harness", "set": {"actor": {"address": "local/codex/store-a/session-1", "harness": "opencode", "role": "root", "context_gen": 7}}},
+    {"field": "actor.role", "set": {"actor": {"address": "local/codex/store-a/session-1", "harness": "codex", "role": "", "context_gen": 7}}},
+    {"field": "actor.context_gen", "set": {"actor": {"address": "local/codex/store-a/session-1", "harness": "codex", "role": "root", "context_gen": 9223372036854775808}}},
+    {"field": "cookie", "set": {"last_delivered": {"cookie": "", "same_context": false}}},
+    {"field": "cookie", "set": {"last_delivered": {"cookie": "a\u001bb", "same_context": false}}},
+    {"field": "native", "set": {"native": {"session_id": "session-1", "prompt": "never projected"}}},
+    {"field": "native", "set": {"native": {"bad\nkey": 1}}}
+  ],
+  "base_reply": {
+    "protocol": "bridge.pull.v1",
+    "request_id": "ev-0001:producer-a",
+    "status": "empty",
+    "diag": {"code": "ok", "ms": 1}
+  },
+  "invalid_replies": [
+    {"field": "frame", "frame": "{\"protocol\":\"bridge.pull.v1\",\"request_id\":\"ev-0001:producer-a\",\"status\":\"empty\",\"status\":\"ok\",\"diag\":{\"code\":\"ok\",\"ms\":1}}"},
+    {"field": "frame", "frame": "{\"protocol\":\"bridge.pull.v1\",\"request_id\":\"ev-0001:producer-a\",\"status\":\"empty\",\"diag\":{\"code\":\"ok\",\"ms\":1,\"ms\":2}}"},
+    {"field": "frame", "frame": "{\"protocol\":\"bridge.pull.v1\",\"request_id\":\"ev-0001:producer-a\",\"status\":\"empty\",\"diag\":{\"code\":\"ok\",\"ms\":1}}\n{}"},
+    {"field": "frame", "frame": "{\"protocol\":\"bridge.pull.v1\",\"request_id\":\"ev-0001:producer-a\",\"status\":\"empty\",\"diag\":{\"code\":\"ok\",\"ms\":1}} {}"},
+    {"field": "reply", "set": {"unknown_field": 1}},
+    {"field": "reply", "set": {"items": [{"kind": "memory.brief", "text": "x", "extra": 1}]}},
+    {"field": "reply", "set": {"protocol": "bridge.pull.v2"}},
+    {"field": "reply", "set": {"status": "partial"}},
+    {"field": "reply", "remove": "diag"},
+    {"field": "reply", "remove": "request_id"},
+    {"field": "reply", "set": {"diag": {"code": "ok"}}},
+    {"field": "reply", "set": {"diag": {"code": "ok", "ms": 1.5}}},
+    {"field": "reply", "set": {"diag": {"code": "ok", "ms": 1, "bound": -1}}},
+    {"field": "reply", "set": {"diag": {"code": "ok", "ms": 1, "bound": "1"}}},
+    {"field": "reply", "set": {"cookie": 7}},
+    {"field": "request_id", "set": {"request_id": "ev-9999:producer-a"}},
+    {"field": "status", "set": {"status": "ok", "items": []}},
+    {"field": "status", "set": {"status": "empty", "items": [{"kind": "memory.brief", "text": "x"}]}},
+    {"field": "status", "set": {"status": "unavailable", "items": [{"kind": "memory.brief", "text": "x"}]}},
+    {"field": "status", "set": {"status": "unavailable", "cookie": "next"}},
+    {"field": "status", "set": {"status": "unavailable", "cookie": null}},
+    {"field": "items", "set": {"status": "ok", "items": [{"kind": "a", "text": "1"}, {"kind": "a", "text": "2"}, {"kind": "a", "text": "3"}, {"kind": "a", "text": "4"}, {"kind": "a", "text": "5"}]}},
+    {"field": "items", "request": 3, "set": {"request_id": "ev-0004:producer-a", "status": "ok", "items": [{"kind": "a", "text": "123456789"}]}},
+    {"field": "items.kind", "set": {"status": "ok", "items": [{"kind": "Memory.brief", "text": "x"}]}},
+    {"field": "items.kind", "set": {"status": "ok", "items": [{"kind": "1memory", "text": "x"}]}},
+    {"field": "items.kind", "set": {"status": "ok", "items": [{"kind": "memory brief", "text": "x"}]}},
+    {"field": "items.text", "set": {"status": "ok", "items": [{"kind": "memory.brief", "text": ""}]}},
+    {"field": "items.text", "set": {"status": "ok", "items": [{"kind": "memory.brief", "text": "a\u001b[31mb"}]}},
+    {"field": "items.text", "set": {"status": "ok", "items": [{"kind": "memory.brief", "text": "a\u0085b"}]}},
+    {"field": "items.text", "set": {"status": "ok", "items": [{"kind": "memory.brief", "text": "a\u007fb"}]}},
+    {"field": "items.text", "set": {"status": "ok", "items": [{"kind": "memory.brief", "text": "a\u0000b"}]}},
+    {"field": "cookie", "set": {"cookie": ""}},
+    {"field": "cookie", "set": {"cookie": "a\nb"}},
+    {"field": "diag.code", "set": {"diag": {"code": "OK", "ms": 1}}},
+    {"field": "diag.code", "set": {"diag": {"code": "code1", "ms": 1}}},
+    {"field": "diag.code", "set": {"diag": {"code": "", "ms": 1}}},
+    {"field": "diag", "set": {"diag": {"code": "ok", "ms": 1, "a": 1, "b": 2, "c": 3, "d": 4, "e": 5}}},
+    {"field": "diag", "set": {"diag": {"code": "ok", "ms": 1, "Bad": 1}}},
+    {"field": "diag", "set": {"diag": {"code": "ok", "ms": 1, "a": 9223372036854775808}}}
+  ]
+}

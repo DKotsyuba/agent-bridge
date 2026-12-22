@@ -7,6 +7,9 @@
 //! always exits 0. Before any reply is written, Claude Code and Codex failures
 //! can surface a warning through the host’s JSON output contract. All failures
 //! also report to stderr.
+//! `bridge-hook <channel-socket> <harness> --pull-gen <G>` additionally offers
+//! opt-in Pull with the decimal hook-set generation `G` (Claude Code and Codex
+//! only); a missing or malformed value runs the plain hook with a notice.
 //! `bridge-hook mcp-proxy <private-directory> <server> <absolute-backend> [args]`
 //! instead runs the protected persistent MCP transport and exits nonzero on failure.
 
@@ -14,7 +17,7 @@ use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bridge_adapters::client::{ChannelClient, HookRun, MAX_HOOK_INPUT_BYTES};
+use bridge_adapters::client::{ChannelClient, HookRun, hook_input_read_limit};
 use bridge_core::Harness;
 
 /// Dispatches the protected MCP transport or the bounded fail-open lifecycle hook.
@@ -48,13 +51,14 @@ fn main() -> ExitCode {
         hook_notice("unknown harness");
         return ExitCode::SUCCESS;
     };
+    let pull = pull_generation(args);
     let mut stdout = HookOutput {
         writer: std::io::stdout().lock(),
         attempted: false,
     };
     let mut input = Vec::new();
     if std::io::stdin()
-        .take(MAX_HOOK_INPUT_BYTES as u64 + 1)
+        .take(hook_input_read_limit(harness, pull) as u64 + 1)
         .read_to_end(&mut input)
         .is_err()
     {
@@ -63,7 +67,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let client = ChannelClient::new(socket, Duration::from_secs(5));
-    match client.run_hook(harness, &input, &mut stdout) {
+    let run = match pull {
+        Some(generation) => client.run_hook_with_pull(harness, &input, &mut stdout, generation),
+        None => client.run_hook(harness, &input, &mut stdout),
+    };
+    match run {
         HookRun::Admitted | HookRun::Injected | HookRun::Tokened => {}
         HookRun::Refused(class, _) => {
             let class = match class.as_str() {
@@ -81,6 +89,21 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// The pull generation offered by `--pull-gen <G>` among the arguments after
+/// the harness. Other arguments stay ignored as before; a flag without a
+/// decimal `u64` value offers nothing and leaves a notice.
+fn pull_generation(mut args: impl Iterator<Item = String>) -> Option<u64> {
+    args.find(|arg| arg == "--pull-gen")?;
+    let generation = args
+        .next()
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse::<u64>().ok());
+    if generation.is_none() {
+        hook_notice("ignored a malformed --pull-gen value");
+    }
+    generation
 }
 
 /// Writes a best-effort diagnostic from static text without changing the exit status.
@@ -121,5 +144,35 @@ impl<W: Write> Write for HookOutput<W> {
     /// Flushes the native hook output before the client acknowledges it.
     fn flush(&mut self) -> std::io::Result<()> {
         self.writer.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Command-line parsing of the opt-in pull offer.
+    use super::pull_generation;
+
+    /// Parses the arguments after the harness from words.
+    fn parse(words: &[&str]) -> Option<u64> {
+        pull_generation(words.iter().map(|word| (*word).to_owned()))
+    }
+
+    /// Only an explicit decimal generation offers pull; everything else keeps
+    /// the plain hook.
+    #[test]
+    fn only_an_explicit_decimal_generation_offers_pull() {
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["--other", "1"]), None);
+        assert_eq!(parse(&["--pull-gen", "12"]), Some(12));
+        assert_eq!(parse(&["--other", "--pull-gen", "0"]), Some(0));
+        for bad in [
+            &["--pull-gen"][..],
+            &["--pull-gen", "+1"],
+            &["--pull-gen", "x"],
+            &["--pull-gen", ""],
+            &["--pull-gen", "18446744073709551616"],
+        ] {
+            assert_eq!(parse(bad), None);
+        }
     }
 }

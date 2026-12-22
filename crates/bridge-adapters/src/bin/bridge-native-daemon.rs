@@ -29,20 +29,45 @@
 //! outside the registry lock, so an update that leaves the approved bytes
 //! unchanged qualifies again with no restart; until then the new identity is
 //! refused before any state changes. A different digest is cached once and stays
-//! refused (update its configured digest and restart). SIGTERM/SIGINT stop the
-//! channel, end the background refresh and drain the service.
+//! refused (update its configured digest and restart).
+//!
+//! An optional `[pull]` table (`config = "<absolute canonical path>"`) enables
+//! opt-in Pull on the adapter channel; that file is loaded, validated and its
+//! commands checked before anything starts (see [`bridge_adapters::server::pull`]).
+//!
+//! Optional `[[producer_ingress]]` entries are off when absent. Each serves
+//! one other local account the narrow producer surface of
+//! [`bridge_adapters::ingress`].
+//!
+//! - The entries are validated before anything starts.
+//! - All of them are bound and verified before the service starts. A refused
+//!   entry stops the daemon before the service starts or anything is served,
+//!   and removes every ingress socket bound so far.
+//! - They begin serving together once the channel runs.
+//!
+//! SIGTERM/SIGINT and a failure after the service started take the same stop
+//! path:
+//!
+//! 1. Fence new service work.
+//! 2. Signal every ingress: no new connection, no service access, and idle or
+//!    partial readers closed.
+//! 3. Stop the channel without waiting for the ingresses.
+//! 4. Give the ingresses one shared drain budget.
+//! 5. End the background refresh and drain the service.
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bridge_adapters::claude::{ClaudeLaterCarrier, ClaudeTiming};
 use bridge_adapters::codex::{CodexQueueCarrier, DEFAULT_HELPER_TIMEOUT};
+use bridge_adapters::ingress::{self, ProducerIngress};
 use bridge_adapters::native_config::NativeConfig;
 use bridge_adapters::registry::LEGACY_OWNER_RELAYS_PREFIX;
 use bridge_adapters::server::{ChannelServer, Custody, LateCustody, private_directory};
 use bridge_adapters::{Registry, refresh_executables, stop_executable_refresh};
+use bridge_core::Running;
 use bridge_core::dispatch::DispatchTiming;
 use bridge_core::service::{self};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -51,6 +76,45 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 fn fail(event: &str, detail: &str) -> ExitCode {
     service::log_event("error", event, &[("detail", detail)]);
     ExitCode::FAILURE
+}
+
+/// The single stop path, for a signal and for a failure after the service
+/// started.
+///
+/// 1. Fence new service work at once.
+/// 2. Signal every ingress before waiting for any. Each stops accepting,
+///    releases the service and closes its idle or partial readers.
+/// 3. Stop the channel without waiting for the ingresses.
+/// 4. Finish the ingresses within one drain budget that started at the
+///    signal.
+/// 5. End the background refresh and join the service, which logs
+///    `drain_skipped` only if something still shares it.
+fn stop_serving(
+    running: Arc<Running>,
+    channel: Option<ChannelServer>,
+    ingresses: Vec<ProducerIngress>,
+    registry: &Arc<Mutex<Registry>>,
+) {
+    running.shutdown();
+    for ingress in &ingresses {
+        ingress.signal_stop();
+    }
+    let deadline = Instant::now() + ingress::DRAIN_TIMEOUT;
+    if let Some(channel) = channel {
+        channel.stop();
+    }
+    for ingress in ingresses {
+        ingress.finish_stop(deadline);
+    }
+    stop_executable_refresh(registry);
+    match Arc::try_unwrap(running) {
+        Ok(running) => running.join(),
+        Err(_) => service::log_event(
+            "warn",
+            "drain_skipped",
+            &[("reason", "service still shared")],
+        ),
+    }
 }
 
 /// Counts or disposes exact operator-confirmed retirements using the configured store.
@@ -148,12 +212,33 @@ fn main() -> ExitCode {
         Ok(config) => config,
         Err(detail) => return fail("config_parse_failed", detail),
     };
+    // Checked before anything is bound or started; off when the table is absent.
+    if let Err(detail) = ingress::validate(
+        &config.producer_ingress,
+        &config.core,
+        &config.adapters.channel,
+    ) {
+        return fail("producer_ingress_invalid", detail);
+    }
+    let ingress_entries = config.producer_ingress;
+    let pull_settings = config.pull;
     let Some(directory) = config.adapters.channel.parent() else {
         return fail("channel_invalid", "channel socket has no directory");
     };
     let owner = match private_directory(directory) {
         Ok(owner) => owner,
         Err(error) => return fail("channel_directory_refused", &error.to_string()),
+    };
+    // Opt-in Pull: off without `[pull]`; a named configuration must be trusted
+    // and valid before anything starts.
+    let pull = match pull_settings {
+        None => None,
+        Some(settings) => {
+            match bridge_adapters::server::pull::PullConfig::load(&settings.config, owner) {
+                Ok(pull) => Some(pull),
+                Err(detail) => return fail("pull_config_invalid", detail),
+            }
+        }
     };
     let mut registry = match Registry::new(config.adapters.registry, owner) {
         Ok(registry) => registry,
@@ -223,6 +308,13 @@ fn main() -> ExitCode {
             return fail("signal_registration_failed", "signal handlers unavailable");
         }
     }
+    // Every ingress is bound and verified before the service starts, and none
+    // serves before all are ready; a failure here starts nothing and removes
+    // every ingress socket bound so far.
+    let prepared = match ingress::prepare_all(&ingress_entries) {
+        Ok(prepared) => prepared,
+        Err(error) => return fail("producer_ingress_start_failed", &error.to_string()),
+    };
     let running = match service::start_with_carriers(
         config.core,
         vec![Box::new(codex), Box::new(claude), Box::new(opencode)],
@@ -233,16 +325,35 @@ fn main() -> ExitCode {
     let custody: Arc<dyn Custody> = Arc::clone(&running) as Arc<dyn Custody>;
     late.attach(&custody);
     drop(custody);
-    let channel = match ChannelServer::start(
+    let channel = match ChannelServer::start_with_pull(
         &config.adapters.channel,
         Arc::clone(&registry),
         Arc::clone(&running) as Arc<dyn Custody>,
         DispatchTiming::default(),
+        pull,
     ) {
         Ok(channel) => channel,
         Err(error) => {
-            running.shutdown();
-            return fail("channel_start_failed", &error.to_string());
+            let code = fail("channel_start_failed", &error.to_string());
+            drop(prepared);
+            stop_serving(running, None, Vec::new(), &registry);
+            return code;
+        }
+    };
+    running.set_daemon_info(service::DaemonInfo {
+        build: Some(format!(
+            "{}+{}",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("BRIDGE_BUILD_LABEL").unwrap_or("dev")
+        )),
+        pull: Some(channel.pull_state().into()),
+    });
+    let ingresses = match ProducerIngress::serve_all(prepared, &running) {
+        Ok(ingresses) => ingresses,
+        Err(error) => {
+            let code = fail("producer_ingress_start_failed", &error.to_string());
+            stop_serving(running, Some(channel), Vec::new(), &registry);
+            return code;
         }
     };
     service::log_event("info", "native_daemon_started", &[]);
@@ -257,16 +368,6 @@ fn main() -> ExitCode {
             refresh_executables(&registry);
         }
     }
-    running.shutdown();
-    channel.stop();
-    stop_executable_refresh(&registry);
-    match Arc::try_unwrap(running) {
-        Ok(running) => running.join(),
-        Err(_) => service::log_event(
-            "warn",
-            "drain_skipped",
-            &[("reason", "service still shared")],
-        ),
-    }
+    stop_serving(running, Some(channel), ingresses, &registry);
     ExitCode::SUCCESS
 }

@@ -5,7 +5,8 @@ use std::{path::PathBuf, time::Duration};
 
 /// Immutable shareable endpoint/credential/deadline configuration.
 /// Endpoints must reside in service-owned protected directories. The SDK verifies
-/// the connected peer has the caller's effective UID before writing credentials;
+/// the connected peer has the caller's effective UID, or the UID explicitly bound
+/// with [`crate::Client::with_expected_server_uid`], before writing credentials;
 /// this is not native process attestation. One client may serve many threads.
 #[derive(Debug, Clone)]
 pub struct Config {

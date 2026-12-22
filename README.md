@@ -22,7 +22,7 @@ Requires macOS Apple silicon (supported release target) or Linux x86_64/ARM64
 ([development candidate](docs/linux-native-owner.md); native wake is route-specific;
 Windows unsupported), a C compiler, Bash with `sha256sum` or `shasum`, and
 [rustup](https://rustup.rs) (Rust 1.98.1). Current `main` source differs from published
-`v0.10.3` release archives; crates are not on crates.io.
+`v0.11.0` release archives; crates are not on crates.io.
 
 ```sh
 cargo +1.98.1 fetch --locked

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use bridge_core::dispatch::{
     AttemptRecord, AttemptState, Attestation, DispatchCarrier, DispatchTiming, EffectiveMode,
-    Invoked, Outcome, Selection,
+    InjectDrain, Invoked, MAX_HOOK_RESERVED_WIRE_BYTES, Outcome, Selection,
 };
 use bridge_core::recovery::EvidenceTier;
 use bridge_core::service::{self, current_unix_millis};
@@ -26,6 +26,7 @@ use crate::codex::{CodexQueueCarrier, DEFAULT_HELPER_TIMEOUT};
 use crate::native_config::NativeConfig;
 use crate::owner_only::OwnerOnlyCarrier;
 use crate::registry::{Registry, refresh_executables, stop_executable_refresh};
+use crate::server::pull::{PullConfig, PullState};
 use crate::server::{
     ChannelServer, Custody, DeliveryRef, DeliverySink, HookSelection, private_directory,
 };
@@ -45,6 +46,13 @@ const READY: u8 = 2;
 const ACTIVE: u8 = 3;
 /// No further operations may start.
 const STOPPING: u8 = 4;
+/// Full worker RPC window, including the coordinator's 2.4 s drain window.
+const HOOK_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Only a live coordinator link and activated custody admit new shadow plans.
+fn shadow_active(phase: &AtomicU8, link: &Link) -> bool {
+    phase.load(Ordering::SeqCst) == ACTIVE && !link.is_closed()
+}
 
 /// Maps only known static attestation failures to safe, coarse diagnostics.
 fn attestation_hold_reason(reason: &str) -> &'static str {
@@ -146,6 +154,38 @@ fn verified(binding: &BindingFacts) -> Result<Attestation, &'static str> {
     .map_err(|_| "invalid binding")
 }
 
+/// Applies the source's inject decision to binding facts from the fixed parent.
+///
+/// A reservation above the hook reply bound fails before any selection; a
+/// frame that does not fit beside a valid one stays queued.
+pub(super) fn drain_inject(
+    storage: &mut bridge_core::Storage,
+    binding: &BindingFacts,
+    now_ms: u64,
+    timing: &DispatchTiming,
+    tool_boundary: bool,
+    reserved_wire_bytes: usize,
+) -> Response {
+    if reserved_wire_bytes > MAX_HOOK_RESERVED_WIRE_BYTES {
+        return Response::Failed {};
+    }
+    let Ok(attestation) = verified(binding) else {
+        return Response::Failed {};
+    };
+    match storage.drain_system_inject_reserving(
+        &attestation,
+        now_ms,
+        timing,
+        tool_boundary,
+        binding.recipient_note_bytes,
+        reserved_wire_bytes,
+    ) {
+        Ok(InjectDrain::Frames(records)) => Response::InjectFrames { records },
+        Ok(InjectDrain::Superseded) => Response::InjectSuperseded {},
+        Err(_) => Response::Failed {},
+    }
+}
+
 /// Checks the frozen bytes and that the bounded member list contains distinct identities.
 fn valid_manifest(attempt: &AttemptRecord) -> bool {
     let count = attempt.members.len();
@@ -229,38 +269,22 @@ struct RemoteDelivery {
     link: Link,
 }
 
-impl DeliverySink for RemoteDelivery {
-    /// Waits until the parent has installed the binding in the source stores.
-    fn observe_binding(&self, attestation: &Attestation, now_ms: u64) -> Result<(), String> {
-        match self.link.call(
-            Request::ApplyBinding {
-                binding: facts(attestation, self.recipient_note.as_ref()),
-                now_ms,
-            },
-            Duration::from_secs(5),
-        ) {
-            Ok(Response::Ok {}) => Ok(()),
-            _ => {
-                self.link.close();
-                Err("binding synchronization failed".into())
-            }
-        }
-    }
-
-    /// Requests invoking frames for this exact verified hook target.
-    fn drain_hook(
+impl RemoteDelivery {
+    /// Asks the coordinator for invoking frames of this exact verified target,
+    /// leaving `reserved_wire_bytes` of the hook reply outside custody.
+    fn drain(
         &self,
         attestation: &Attestation,
-        _now_ms: u64,
-        _timing: &DispatchTiming,
         tool_boundary: bool,
+        reserved_wire_bytes: usize,
     ) -> Result<HookSelection, String> {
         match self.link.call(
             Request::HookDrain {
                 binding: facts(attestation, self.recipient_note.as_ref()),
                 tool_boundary,
+                reserved_wire_bytes,
             },
-            Duration::from_secs(3),
+            HOOK_DRAIN_TIMEOUT,
         ) {
             Ok(Response::HookFrames { source_uid, frames })
                 if frames.iter().all(|frame| {
@@ -295,6 +319,54 @@ impl DeliverySink for RemoteDelivery {
                 Err("hook selection failed".into())
             }
         }
+    }
+}
+
+impl DeliverySink for RemoteDelivery {
+    /// Waits until the parent has installed the binding in the source stores.
+    fn observe_binding(&self, attestation: &Attestation, now_ms: u64) -> Result<(), String> {
+        match self.link.call(
+            Request::ApplyBinding {
+                binding: facts(attestation, self.recipient_note.as_ref()),
+                now_ms,
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(Response::Ok {}) => Ok(()),
+            _ => {
+                self.link.close();
+                Err("binding synchronization failed".into())
+            }
+        }
+    }
+
+    /// Requests invoking frames for this exact verified hook target.
+    fn drain_hook(
+        &self,
+        attestation: &Attestation,
+        _now_ms: u64,
+        _timing: &DispatchTiming,
+        tool_boundary: bool,
+    ) -> Result<HookSelection, String> {
+        self.drain(attestation, tool_boundary, 0)
+    }
+
+    /// Requests only frames that fit beside the reserved pull bytes.
+    ///
+    /// A reservation above the hook reply bound leaves no room for any frame,
+    /// so nothing is requested and all custody stays queued.
+    fn drain_hook_reserving(
+        &self,
+        attestation: &Attestation,
+        _now_ms: u64,
+        _timing: &DispatchTiming,
+        tool_boundary: bool,
+        reserved_wire_bytes: usize,
+    ) -> Result<HookSelection, String> {
+        if reserved_wire_bytes > MAX_HOOK_RESERVED_WIRE_BYTES {
+            return Ok(HookSelection::Idle);
+        }
+        self.drain(attestation, tool_boundary, reserved_wire_bytes)
     }
 
     /// Emits the original source, ticket and complete fence; failure is fatal.
@@ -408,7 +480,9 @@ struct Worker {
     /// Serializes creation and destruction of native endpoints.
     lifecycle: Mutex<Lifecycle>,
     /// Current admission and startup phase.
-    phase: AtomicU8,
+    phase: Arc<AtomicU8>,
+    /// Account-local shadow planning state, when configured.
+    pull: Option<Arc<PullState>>,
     /// Whether the parent completed preparation.
     prepared: AtomicBool,
     /// Bounded number of request handlers currently running.
@@ -440,13 +514,24 @@ impl Worker {
             .map_err(|_| "registry unavailable")?
             .set_epoch_floor(epoch)
             .map_err(|_| "epoch floor refused")?;
-        let channel = ChannelServer::start_with_delivery(
-            &self.channel_path,
-            Arc::clone(&self.registry),
-            Arc::clone(&self.running) as Arc<dyn Custody>,
-            DispatchTiming::default(),
-            Arc::clone(&self.delivery),
-        )
+        let custody = Arc::clone(&self.running) as Arc<dyn Custody>;
+        let channel = match &self.pull {
+            None => ChannelServer::start_with_delivery(
+                &self.channel_path,
+                Arc::clone(&self.registry),
+                custody,
+                DispatchTiming::default(),
+                Arc::clone(&self.delivery),
+            ),
+            Some(pull) => ChannelServer::start_system_shadow(
+                &self.channel_path,
+                Arc::clone(&self.registry),
+                custody,
+                DispatchTiming::default(),
+                Arc::clone(&self.delivery),
+                Arc::clone(pull),
+            ),
+        }
         .map_err(|_| "native channel unavailable")?;
         if self.link.is_closed() || self.phase.load(Ordering::SeqCst) == STOPPING {
             return Err("IPC link closed");
@@ -614,8 +699,8 @@ impl Worker {
                     return Response::Failed {};
                 };
                 if matches!(self.phase.load(Ordering::SeqCst), READY | ACTIVE) {
-                    self.running.fence_ingress();
                     self.phase.store(READY, Ordering::SeqCst);
+                    self.running.fence_ingress();
                     Response::Ok {}
                 } else {
                     Response::Failed {}
@@ -681,24 +766,20 @@ impl Worker {
                 now_ms,
                 lease_ms,
                 handoff_ms,
-            } => match verified(&binding) {
-                Ok(attestation) => match self.running.with_storage(|storage| {
-                    storage.drain_hook_frames_with_note_budget(
-                        &attestation,
-                        now_ms,
-                        &DispatchTiming {
-                            lease_ms,
-                            handoff_ms,
-                        },
-                        tool_boundary,
-                        binding.recipient_note_bytes,
-                    )
-                }) {
-                    Ok(records) => Response::InjectFrames { records },
-                    Err(_) => Response::Failed {},
-                },
-                Err(_) => Response::Failed {},
-            },
+                reserved_wire_bytes,
+            } => self.running.with_storage(|storage| {
+                drain_inject(
+                    storage,
+                    &binding,
+                    now_ms,
+                    &DispatchTiming {
+                        lease_ms,
+                        handoff_ms,
+                    },
+                    tool_boundary,
+                    reserved_wire_bytes,
+                )
+            }),
             Request::MarkInvoking {
                 fence,
                 binding,
@@ -944,6 +1025,26 @@ fn prepare_new_database(path: &Path, home: &Path, uid: u32) -> Result<(), &'stat
     }
 }
 
+/// The account's shadow Pull configuration. A file that is refused, also
+/// because a producer executable is no longer trusted, is logged and turns Pull
+/// off: a lost worker would stop Push for every account.
+///
+/// # Errors
+///
+/// The file is valid but asks for deliver generations.
+fn shadow_config(path: &Path, uid: u32) -> Result<Option<PullConfig>, &'static str> {
+    match PullConfig::load(path, uid) {
+        Ok(config) => {
+            config.require_shadow_only()?;
+            Ok(Some(config))
+        }
+        Err(detail) => {
+            service::log_event("warn", "pull_config_invalid", &[("detail", detail)]);
+            Ok(None)
+        }
+    }
+}
+
 /// Runs one UID's service, optionally creating only its explicitly approved new database.
 pub(crate) fn run(
     daemon_config: &Path,
@@ -961,6 +1062,14 @@ pub(crate) fn run(
     let text = fs::read_to_string(daemon_config).map_err(|_| "configuration unreadable")?;
     let mut config = NativeConfig::parse(&text)?;
     drop(text);
+    // The cross-account producer ingress is a standalone-daemon opt-in only.
+    if !config.producer_ingress.is_empty() {
+        return Err("producer ingress is not supported by the system service".into());
+    }
+    let pull_config = match &config.pull {
+        Some(settings) => shadow_config(&settings.config, uid)?,
+        None => None,
+    };
     let recipient_note = config.core.recipient_note.clone();
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("worker home unavailable")?);
     if let Some(path) = new_database {
@@ -1026,6 +1135,17 @@ pub(crate) fn run(
         link: link.clone(),
         recipient_note: recipient_note.clone(),
     });
+    let phase = Arc::new(AtomicU8::new(PREPARED));
+    let pull = pull_config
+        .map(|config| {
+            let phase = Arc::clone(&phase);
+            let link = link.clone();
+            PullState::system_shadow(config, HOOK_DRAIN_TIMEOUT, move || {
+                shadow_active(&phase, &link)
+            })
+            .map(Arc::new)
+        })
+        .transpose()?;
     let claude = ClaudeLaterCarrier::new_with_delivery(
         Arc::clone(&registry),
         Arc::clone(&delivery),
@@ -1069,7 +1189,8 @@ pub(crate) fn run(
             channel: None,
             relay: None,
         }),
-        phase: AtomicU8::new(PREPARED),
+        phase,
+        pull,
         prepared: AtomicBool::new(false),
         active_handlers: AtomicUsize::new(0),
         native_job: Mutex::new(()),
@@ -1196,6 +1317,17 @@ mod tests {
 
     use super::*;
     use bridge_core::dispatch::{AttemptFence, MemberRef};
+
+    /// A missing Pull file turns Pull off instead of refusing the worker.
+    #[test]
+    fn an_unusable_pull_file_turns_pull_off() {
+        let uid = crate::os::process_facts(std::process::id())
+            .unwrap()
+            .uid
+            .unwrap();
+        let missing = shadow_config(Path::new("/nonexistent/pull.toml"), uid);
+        assert!(matches!(missing, Ok(None)));
+    }
 
     /// Static categories survive both filters; arbitrary upstream content never does.
     #[test]
@@ -1439,6 +1571,101 @@ mod tests {
         let _ = fs::remove_file(socket);
         let _ = fs::remove_file(other_socket);
         assert!(matches!(result, Err("relay identity mismatch")));
+    }
+
+    /// The remote sink forwards zero or a bounded reservation in the existing
+    /// hook drain request with the note budget; one above the bound leaves
+    /// every frame queued without asking the coordinator.
+    #[test]
+    fn remote_drain_forwards_bounded_reservation() {
+        use bridge_core::dispatch::{Capabilities, Lifecycle};
+
+        let (local, parent) = UnixStream::pair().unwrap();
+        let (worker_tx, _worker_rx) = mpsc::sync_channel(2);
+        let (parent_tx, parent_rx) = mpsc::sync_channel(2);
+        let parent = Link::new(parent, 1, 2000, parent_tx).unwrap();
+        let note = RecipientNote::new("owner line").unwrap();
+        let sink = RemoteDelivery {
+            recipient_note: Some(note.clone()),
+            link: Link::new(local, 1, 0, worker_tx).unwrap(),
+        };
+        let attestation = Attestation::verified(
+            NativeAddress::new("host", Harness::CLAUDE_CODE, "store", "session").unwrap(),
+            "session",
+            1,
+            Lifecycle::Active,
+            Capabilities {
+                inject: true,
+                message: false,
+            },
+            "proof",
+        )
+        .unwrap();
+        let timing = DispatchTiming::default();
+        let near_limit = MAX_HOOK_RESERVED_WIRE_BYTES - 1;
+        for (reserving, expected) in [(None, 0), (Some(near_limit), near_limit)] {
+            std::thread::scope(|scope| {
+                let drain = scope.spawn(|| match reserving {
+                    None => sink.drain_hook(&attestation, 1, &timing, true),
+                    Some(reserved) => {
+                        sink.drain_hook_reserving(&attestation, 1, &timing, true, reserved)
+                    }
+                });
+                let Incoming::Request {
+                    peer_uid: 2000,
+                    request_id,
+                    request:
+                        Request::HookDrain {
+                            binding,
+                            tool_boundary: true,
+                            reserved_wire_bytes,
+                        },
+                } = parent_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+                else {
+                    panic!("expected one hook drain request");
+                };
+                assert_eq!(reserved_wire_bytes, expected);
+                assert_eq!(binding.recipient_note_bytes, note.framed_bytes());
+                assert_eq!(&binding.address, attestation.address());
+                parent
+                    .respond(
+                        request_id,
+                        Response::HookFrames {
+                            source_uid: 0,
+                            frames: Vec::new(),
+                        },
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    drain.join().unwrap(),
+                    Ok(HookSelection::Frames(frames)) if frames.is_empty()
+                ));
+            });
+        }
+        for invalid in [MAX_HOOK_RESERVED_WIRE_BYTES + 1, usize::MAX] {
+            assert!(matches!(
+                sink.drain_hook_reserving(&attestation, 1, &timing, true, invalid),
+                Ok(HookSelection::Idle)
+            ));
+        }
+        assert!(parent_rx.try_recv().is_err());
+        assert!(!sink.link.is_closed());
+    }
+
+    /// Plans may start only in ACTIVE while the coordinator link is live.
+    #[test]
+    fn shadow_admission_tracks_worker_phase_and_link() {
+        let (local, _peer) = UnixStream::pair().unwrap();
+        let (tx, _rx) = mpsc::sync_channel(2);
+        let link = Link::new(local, 1, 0, tx).unwrap();
+        let phase = AtomicU8::new(PREPARED);
+        for value in [PREPARED, STARTING, READY, ACTIVE, READY, STOPPING] {
+            phase.store(value, Ordering::SeqCst);
+            assert_eq!(shadow_active(&phase, &link), value == ACTIVE);
+        }
+        phase.store(ACTIVE, Ordering::SeqCst);
+        link.close();
+        assert!(!shadow_active(&phase, &link));
     }
 
     /// A corrupted or unbounded manifest cannot reach a hook or message carrier.

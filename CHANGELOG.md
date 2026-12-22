@@ -6,6 +6,173 @@ source, and the crates are not published to crates.io.
 
 ## Unreleased
 
+## [0.11.0] - 2026-12-22
+
+### Fixed
+
+- On macOS, a hook confirmation that was sent just before the hook exited is no
+  longer recorded as `OutcomeUnknown`.
+
+### Changed
+
+- Standalone Pull deliver cookies now survive a daemon restart, in the additive
+  `pull_cookies` table (database schema stays 11). Every start of a
+  deliver-enabled daemon opens a new run, so a stored cookie reports
+  `same_context: false` until a new commit and `context_gen` values are large
+  run-prefixed integers. A root `SessionStart` whose binding fence is refused
+  still starts a new context generation, and an unconfirmed reply with Pull
+  items is logged. A daemon that cannot record the new run keeps serving Push
+  with Pull off.
+
+### Added
+
+- The `pull_result` log line carries `session_digest`, `tool_use_digest` and
+  `item_digests` (SHA-256; never the values or text).
+- `scripts/pull-shadow-report.py` compares shadow Pull results in the daemon log
+  with the context the direct hooks left in Claude Code and Codex session logs
+  and gives a go/no-go verdict per harness, event and producer.
+- `bridge doctor --daemon-config` reports read-only `pull.*` checks: the Pull
+  file by the daemon's own loader, producer command trust, host timeout budget,
+  matching hook and daemon builds and the running daemon's Pull state.
+- The operator `counts` response carries an optional `daemon` object with the
+  daemon's build and Pull state.
+- The standalone native daemon can open an opt-in cross-account producer
+  ingress (`[[producer_ingress]]`). It is off by default, and the Linux system
+  service refuses it. Each entry serves one other local account and one
+  publisher identity.
+  - The kernel peer UID is checked before a byte is read.
+  - Only narrowed capabilities, own-event status and direct-address
+    `message`/`keep_all` publications of kind `space.message` are served.
+  - Every other operation, selector or publication shape is refused without a
+    commit.
+- `Client::with_expected_server_uid` binds SDK exchanges to an explicit Bridge
+  server UID. The server's UID is checked before any byte is written.
+  `Client::new` keeps requiring the caller's own UID.
+- Opt-in Pull v1 (`bridge.pull.v1`) for the standalone native daemon, with
+  optional shadow-only support in the Linux system service. A trusted `[pull]`
+  configuration names up to 16 producers and bounded in-memory state; Claude
+  Code and Codex hooks opt in per command with `bridge-hook <channel> <harness>
+  --pull-gen <G>`; missing or malformed values run the plain hook. Producers
+  answer one bounded stdin/stdout request per event and must write one
+  LF-terminated reply and exit 0 within their deadline (`serve_stdio` exits
+  `124` when it passes). Bridge delivers their items ahead of push frames in the
+  same hook reply and commits `ok` reply cookies only after the hook's verified
+  `flushed` confirmation; `empty` reply cookies commit at assembly while
+  binding, context and cookie version are unchanged and remain if the later
+  reply is unconfirmed; configuring Pull neither installs nor activates hooks.
+  `bridge-protocol` supplies the DTOs, strict codec and std-only helpers,
+  re-exported by `bridge-sdk`. See the
+  [Pull v1 contract](crates/bridge-protocol/docs/pull-v1.md) and
+  [configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
+- Linux system-service Pull shadow mode: an account worker loads its optional
+  `[pull]` configuration after dropping to the account UID with the same trust
+  checks; it accepts only `shadow_generations` and refuses any
+  `deliver_generations` entry at startup, while absent `[pull]` is unchanged.
+  Any other refused file is logged and leaves Pull off for that account.
+  `[[producer_ingress]]` remains refused. Shadow plans run only on an active,
+  coordinator-connected worker for an authenticated, eligible hook whose
+  `--pull-gen` is paired to a configured shadow generation, using the existing
+  hook wire and coordinator IPC. They deliver no shadow items and change no
+  cookies, while normal Push remains subject to its deadlines. No system
+  deliver or automatic rollout is added; configuring Pull neither installs nor
+  activates hooks. See
+  [Linux system service](docs/configuration.md#linux-system-service).
+- Pull `tool_projection = "search_v1"` lets an opt-in `PreToolUse` producer
+  receive bounded `tool_input` for configured Claude Code Bash and/or Grep
+  tools and Codex's shell (`Bash`), for root actors, children or both. One
+  enabled producer per harness and tool, one cookie per actor across tools,
+  daemon-added reserved tool selectors for the current tool only, and reserved
+  selectors refused in configured `fields`. The hook projects only a nonblank
+  `command`, or `pattern` with optional `path`, up to 4096 UTF-8 bytes each and
+  all-or-nothing; an older hook runs the producer without `tool_input`. The
+  Codex tool name and `command` shape are not verified on a real Codex. The initial hook
+  frame carries only registry selectors, while plans and `pull_complete` extra
+  fields carry no projected values and the daemon never stores or logs item
+  text. No live native-host qualification has been run; checks are synthetic.
+  See
+  [opt-in search_v1 tool projection](docs/configuration.md#opt-in-search_v1-tool-projection).
+- Pull `tool_projection = "run_bind_v1"` lets an opt-in root Claude Code or
+  Codex `PostToolUse` producer of exact Agent Run start tools receive one
+  compact admission receipt (`{agent_id, sequence}`, blocked start, or ordered
+  batch jobs) as `native.tool_response`. The hook projects only from its own
+  payload, including a Codex JSON-encoded complete MCP success result with
+  `content` or `structuredContent` (not human text or bare serialized selector
+  JSON); the initial hook frame and daemon carry no raw tool data or receipt,
+  and only the matched producer sees it. Failed, uncertain or malformed
+  receipts are omitted while the producer still runs with ordinary call
+  selectors; conflicting mirrors and duplicate keys fail closed (within 64 KiB
+  native duplicate keys suppress only the receipt, while above 64 KiB strict
+  decoding rejects the whole event; strict text/envelope decoding rejects
+  duplicates), and a plan mismatch or older hook refuses the plan whole.
+  Existing `agent-run hook bind --quiet` remains an independent binding-only
+  fallback sharing one binding with Pull in either order. Ordinary hook input
+  stays capped at 64 KiB; only an opted-in Claude Code or Codex valid
+  `--pull-gen` primary Run receipt event (`PostToolUse`, exact Run tool,
+  nonblank call id, no child marker) may read up to 1 MiB as strict
+  duplicate-free JSON. Expanded events also preflight their registry-only
+  admission frame (largest retry metadata plus LF) to 64 KiB, while ordinary
+  events may exceed 64 KiB on the wire. Codex serialized results decode up to
+  1 MiB, text mirrors 4096 bytes, batches 1–20, normalized receipts 2048 bytes;
+  provider Pull bounds are unchanged. Synthetic checks passed for an 80 KiB
+  eligible Run input and contradictory batch refusal; no live qualification,
+  activation, or full parity is claimed. See
+  [run_bind_v1 receipt projection](docs/configuration.md#opt-in-run_bind_v1-receipt-projection).
+
+### Fixed
+
+- The daemon's `pull_result`, `pull_abandoned` and `pull_unconfirmed` log lines
+  carry their own name in `event` again: the native hook event, which replaced
+  it, is now `hook_event`, and no log field can replace a line's `ts_ms`,
+  `level` or `event`.
+- Pull completion handling accepts at most two byte-identical repeats of an
+  accepted `pull_complete` line including its trailing LF on the same
+  connection, only after replying `inject` while waiting for `Flushed`.
+  Repeats produce no output, no second drain, no cookie change and no
+  confirmation-deadline reset and share the original absolute deadline. A third repeat, foreign or
+  conflicting completion, mismatched `Flushed`, EOF or timeout leaves submitted
+  frames unconfirmed (`OutcomeUnknown`) with no delivered-item cookie commit
+  (previously committed `empty` updates remain). `ok` has no confirmation slot;
+  a fresh connection carrying `pull_complete` with no plan is refused. Wire
+  shapes are unchanged; there is no retry advice, durable replay or system-mode
+  deliver (system remains shadow-only).
+- Hook admission frames send only registry selectors: `hook_event_name`,
+  `session_id`, `agent_id`, `tool_use_id`, `tool_name`, `notification_type`,
+  `transcript_path` and `source` with their original JSON values (a malformed
+  known value still fails admission), plus `agent_transcript_path: true` for a
+  present non-null native value. Prompts, `cwd`, `turn_id`, `agent_type`,
+  `tool_input`, `tool_response` and the agent transcript path stay local; new
+  plain hooks, plain fallbacks, Pull offers and plain retries send this
+  reduced payload, while Pull retries also add `spent_ms`. Earlier hook clients
+  may still send the full native payload; the daemon parses only its bounded
+  `HookPayload` fields and never retains or logs other native values, and a
+  hook-token reply builds `updatedInput` from the hook's local `tool_input`
+  without sending it to the daemon.
+- Explicit-address producer v1 publications are now bounded by the grant's
+  nonempty `native_scopes` prefix allowlist; omitted and empty lists keep the
+  prior behavior. Audit grants that combine `direct_address = true` with
+  nonempty `native_scopes` before upgrading. See the
+  [wire v1 contract](crates/bridge-protocol/docs/wire-v1.md#publish).
+- A hook retried after a typed busy refusal carries optional `spent_ms`
+  (milliseconds on its monotonic clock since the first attempt) in its Pull
+  offer, and the daemon deducts it from the event ceiling without changing first
+  offers, earlier hook clients or plain hooks. A reserved push frame past its
+  handoff deadline, or left by a disconnecting hook before any reply byte, is
+  deferred known_unsent through core's normal retry and expiry rules; expiry
+  never permits redelivery. A Pull reply delayed past its safe reply time after
+  push reservation sends no delivery payload, defers reserved frames, attempts
+  only an empty `ok` control reply, skips `ok` pull cookies, and keeps an
+  `empty` cookie committed at assembly. A Pull hook clamps producer runs from
+  the unreported start of its offer (capturing kernel listen wait without
+  charging `spent_ms` twice, while re-charging accept-to-plan time
+  conservatively), cuts each producer child's budget to whole milliseconds
+  left, and starts none only when no whole millisecond remains; the daemon's
+  100 ms floor applies to planning only. Reply writes count accepted bytes: zero
+  progress defers reserved push frames as known_unsent and skips `ok` pull
+  cookies, while any partial or ambiguous write stays unknown; in-memory cookie
+  limits are LRU 1024 addresses, 64 oldest-evicted cookies per address, and
+  4096 remembered tool calls. See
+  [Pull configuration](docs/configuration.md#opt-in-pull-standalone-daemon).
+
 ## [0.10.3] - 2026-12-06
 
 ### Fixed

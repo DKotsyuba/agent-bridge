@@ -4242,6 +4242,64 @@ impl Registry {
         })
     }
 
+    /// The binding epoch of `address` while its binding grants inject and is
+    /// observable: the fence under which this address's own actors may pull.
+    /// Capture it with successful hook admission and recheck before planning.
+    pub(crate) fn inject_epoch(&self, address: &NativeAddress) -> Option<u64> {
+        self.bindings
+            .get(&address.to_canonical_string())
+            .filter(|binding| {
+                binding.capabilities.inject
+                    && !binding.retired
+                    && !binding.pending
+                    && matches!(binding.lifecycle, Lifecycle::Active | Lifecycle::Inactive)
+            })
+            .map(|binding| binding.epoch)
+    }
+
+    /// Returns only the inject epoch captured during this hook's admission,
+    /// while that exact binding still qualifies.
+    pub(crate) fn current_inject_epoch(
+        &self,
+        address: &NativeAddress,
+        admitted_epoch: Option<u64>,
+    ) -> Option<u64> {
+        admitted_epoch.filter(|epoch| self.inject_epoch(address) == Some(*epoch))
+    }
+
+    /// Installs a synthetic active inject binding to exercise epoch fencing.
+    #[cfg(test)]
+    pub(crate) fn fixture_install_inject_binding(&mut self, address: &NativeAddress, epoch: u64) {
+        let binding = Binding {
+            managed_incarnation: None,
+            address: address.clone(),
+            harness: (42, 7),
+            epoch,
+            capabilities: Capabilities {
+                inject: true,
+                message: false,
+            },
+            qualified: Capabilities {
+                inject: true,
+                message: false,
+            },
+            version: POLICY_LABEL.into(),
+            lifecycle: Lifecycle::Active,
+            transcript: None,
+            store: PathBuf::new(),
+            executable: PathBuf::new(),
+            birth: None,
+            discovered: None,
+            retired: false,
+            desktop_idle_message: false,
+            desktop_idle_transcript: None,
+            wake: None,
+            pending: false,
+            role: None,
+        };
+        self.bindings.insert(address.to_canonical_string(), binding);
+    }
+
     /// Stores one call record, evicting the oldest beyond the bound.
     fn record_call(&mut self, call: String, record: CallRecord) {
         self.calls.entry(call.clone()).or_default().push(record);
@@ -6462,6 +6520,38 @@ mod tests {
             pending: false,
             role: None,
         }
+    }
+
+    /// An admitted Pull fence rejects a newer epoch and same-epoch holds.
+    #[test]
+    fn pull_fence_refuses_waiting_and_revoked_routes() {
+        let mut registry = claude_registry();
+        let address = NativeAddress::new("h", Harness::CLAUDE_CODE, "ns", "pull").unwrap();
+        registry.fixture_install_inject_binding(&address, 5);
+        let key = address.to_canonical_string();
+        let mut binding = registry.bindings[&key].clone();
+        let admitted = registry.inject_epoch(&address);
+        assert_eq!(admitted, Some(5));
+        assert_eq!(registry.current_inject_epoch(&address, admitted), admitted);
+        assert_eq!(registry.current_inject_epoch(&address, None), None);
+        for lifecycle in [Lifecycle::AwaitingInput, Lifecycle::Unknown] {
+            binding.lifecycle = lifecycle;
+            registry.bindings.insert(key.clone(), binding.clone());
+            assert_eq!(registry.current_inject_epoch(&address, admitted), None);
+        }
+        binding.lifecycle = Lifecycle::Inactive;
+        binding.capabilities.inject = false;
+        registry.bindings.insert(key.clone(), binding.clone());
+        assert_eq!(registry.current_inject_epoch(&address, admitted), None);
+        binding.capabilities.inject = true;
+        binding.retired = true;
+        registry.bindings.insert(key.clone(), binding.clone());
+        assert_eq!(registry.current_inject_epoch(&address, admitted), None);
+        binding.retired = false;
+        binding.epoch += 1;
+        registry.bindings.insert(key, binding);
+        assert_eq!(registry.inject_epoch(&address), Some(6));
+        assert_eq!(registry.current_inject_epoch(&address, admitted), None);
     }
 
     /// Observation reads preserve the whole registry and journal, and a final

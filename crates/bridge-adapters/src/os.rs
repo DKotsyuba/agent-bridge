@@ -168,6 +168,33 @@ pub struct PeerIdentity {
 /// blocking std form unchanged. Errors when the platform reports no PID or
 /// the socket is not connected; callers must refuse the connection.
 pub fn peer_identity(stream: &UnixStream) -> std::io::Result<PeerIdentity> {
+    let credentials = peer_credentials(stream)?;
+    let pid = credentials
+        .pid()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| std::io::Error::other("the kernel reported no peer pid"))?;
+    Ok(PeerIdentity {
+        pid,
+        uid: credentials.uid(),
+    })
+}
+
+/// Reads only the kernel-reported effective UID of a connected stream's peer.
+///
+/// Unlike [`peer_identity`] no peer PID is required, so a peer in a PID
+/// namespace this process cannot see still yields its UID. Reads no byte from
+/// the stream and returns it in blocking mode; any error means the caller must
+/// refuse the connection.
+pub fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    peer_credentials(stream).map(|credentials| credentials.uid())
+}
+
+/// Reads the connected peer's kernel credentials through a private
+/// current-thread tokio reactor, used only to call the stable `peer_cred` API.
+/// The clone shares the open file description, so the caller's stream is put
+/// back into blocking mode before returning.
+fn peer_credentials(stream: &UnixStream) -> std::io::Result<tokio::net::unix::UCred> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()?;
@@ -179,18 +206,8 @@ pub fn peer_identity(stream: &UnixStream) -> std::io::Result<PeerIdentity> {
         drop(tokio_stream.into_std()?);
         credentials
     })?;
-    // The clone shares the open file description; restore blocking mode
-    // for the caller's std stream.
     stream.set_nonblocking(false)?;
-    let pid = credentials
-        .pid()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .filter(|pid| *pid > 0)
-        .ok_or_else(|| std::io::Error::other("the kernel reported no peer pid"))?;
-    Ok(PeerIdentity {
-        pid,
-        uid: credentials.uid(),
-    })
+    Ok(credentials)
 }
 
 /// OS facts about one process, read at one instant.
@@ -685,6 +702,24 @@ pub fn process_env_shifted(pid: u32, name: &str) -> Option<OsString> {
     }
     let arguments = process_strings(pid, Strings::Cmdline)?;
     find_entry(arguments.get(1..).unwrap_or_default(), name)
+}
+
+/// Bounds the next read of `stream` by `budget`, which must not be zero.
+///
+/// macOS refuses a socket timeout once the peer has closed, although bytes it
+/// sent before may still be unread. Nothing more can arrive then, so the stream
+/// becomes nonblocking for good: reads return those bytes and then end of
+/// stream without waiting.
+pub(crate) fn bound_read(stream: &UnixStream, budget: std::time::Duration) -> std::io::Result<()> {
+    if budget.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    match stream.set_read_timeout(Some(budget)) {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            stream.set_nonblocking(true)
+        }
+        result => result,
+    }
 }
 
 #[cfg(test)]

@@ -78,7 +78,7 @@ The protocol provides deterministic SHA-256 normalized publication `intent_hash`
 
 `Limits`: `registration_request_bytes`, `core_request_bytes`, `response_bytes`, `payload_bytes`, `metadata_entries`, `rendered_manifest_bytes`, `open_routes`, `assertions` (nonnegative capacities; byte limits positive).
 
-`ProducerConstraints`: `allowed_modes`, `allowed_policies`, `allowed_kinds`, `reply_policies`, `direct_address` boolean, `native_scopes` bounded opaque configuration strings. These facts disclose only this authenticated producer's configured permissions. They do not authorize operations themselves.
+`ProducerConstraints`: `allowed_modes`, `allowed_policies`, `allowed_kinds`, `reply_policies`, `direct_address` boolean, `native_scopes` bounded opaque configuration strings. These facts disclose only this authenticated producer's configured permissions. They do not authorize operations themselves. When `native_scopes` is nonempty it additionally bounds explicit-address publication to addresses within its exact host/harness/store prefixes; omitted and empty lists preserve the prior direct-address behavior.
 
 `NativeContract`: `host`, `build_label`, `build_digest` (lowercase 64-hex SHA-256), `paths`. `HostPathCapability`: `path` (`direct_mcp` or `nested_inner_mcp`), `supported` boolean, `reason` optional bounded machine reason. Configured support is not a substitute for a qualification receipt. Baseline nested support is false until independent matching inner-call records are qualified; no outer `functions.exec` proof is shared across calls. The native adapter currently advertises an empty `native_contracts` list: no configured host build is disclosed and no native build digest is advertised, so no `NativeContract` entry appears.
 
@@ -113,6 +113,8 @@ Request and operation fingerprints are distinct: request fixes requested constra
 ## publish
 
 `PublishParams`: `destination: Destination`, `event_id`, `kind`, `payload: Payload`, `mode` default `message`, `policy` default `keep_all`, `metadata` default empty map, `expires_at_ms` optional, `ttl_ms` optional with `publication_ttl` (mutually exclusive with absolute expiry and frozen at acceptance), `delivery_scope_key` optional (requires feature). Producer authentication/ownership precedes lookup. Exact accepted v1 intent recovery precedes current new-event route/expiry/grant admission; changed intent conflicts. Legacy-only colliding identity is `legacy_event_identity` rather than v1 adoption.
+
+An explicit `Destination::Address` publication requires `direct_address = true` and the recipient, kind, mode and policy allowlists. When the grant declares a nonempty `native_scopes` list, the parsed canonical address must also lie within its exact host/harness/store prefix allowlist. Omitted and empty `native_scopes` lists are indistinguishable and keep the prior direct-address behavior. Exact accepted intent retries are not re-evaluated against tightened policy.
 
 `PublishResult`: `receipt: EventReceipt`, `replayed: bool`.
 

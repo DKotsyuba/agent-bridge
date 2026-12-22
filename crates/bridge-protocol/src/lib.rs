@@ -5,6 +5,7 @@ mod dto;
 mod fingerprint;
 pub mod managed_owner;
 pub mod peer_proof;
+pub mod pull;
 mod validate;
 mod values;
 mod wire;

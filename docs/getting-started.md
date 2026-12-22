@@ -1,9 +1,9 @@
 # Getting started
 
 This guide builds and installs Bridge from current `main` source (Cargo version
-`0.10.3`, storage schema 11) on macOS Apple silicon or Linux x86_64/ARM64.
-Published `v0.10.3` release archives differ from `main`; do not assume
-unreleased changes on `main` are present in a prebuilt `0.10.3` archive.
+`0.11.0`, storage schema 11) on macOS Apple silicon or Linux x86_64/ARM64.
+Published `v0.11.0` release archives differ from `main`; do not assume
+unreleased changes on `main` are present in a prebuilt `0.11.0` archive.
 Native send/receive availability depends on the platform and exact harness route
 in the [qualification matrix](qualification.md). The installer downloads nothing
 and extracts no archive; it trusts only the `SHA256SUMS` digest you pass it. A
@@ -80,13 +80,13 @@ cargo +1.98.1 xtask package
 
 This builds every binary in release mode (offline, locked) and writes a verified
 bundle, including exactly the OpenCode plugin's `index.js` and `package.json`,
-to `dist/agent-bridge-0.10.3+<label>`, where the label is the 12-digit Git
+to `dist/agent-bridge-0.11.0+<label>`, where the label is the 12-digit Git
 commit (`-dirty` when the tree has changes; pass `--label NAME` outside a Git
 checkout). It prints the manifest (`core_schema: 11`) and `sums_sha256`. Install
 with that digest, passed exactly as printed:
 
 ```sh
-./install.sh --bundle "$PWD/dist/agent-bridge-0.10.3+<label>" --sums-sha256 <sums_sha256> \
+./install.sh --bundle "$PWD/dist/agent-bridge-0.11.0+<label>" --sums-sha256 <sums_sha256> \
   --home "$HOME/.agent-bridge" --bin-dir "$HOME/.local/bin"
 ```
 

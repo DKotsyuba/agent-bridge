@@ -270,6 +270,115 @@ linkage, endpoint renewal and issuer boot loss. Existing native message/inject
 regression remains covered. Controlled implementation mutations must fail these
 public checks and restoration must pass again.
 
+## Opt-in Pull hook exchange
+
+`bridge-hook <channel> <harness> --pull-gen <G>` offers [Pull v1](../../bridge-protocol/docs/pull-v1.md)
+with the decimal hook-set generation `G`; without the flag, or with a missing or
+malformed value, the hook line and every reply are handled exactly as before. Only
+Claude Code and Codex offer Pull. The hook first verifies the channel as for every
+hook (private directory, listener of the same user). A daemon without Pull, or
+without a plan for the event, answers the offer like any hook; a hook token still
+answers an unplanned `PreToolUse` only. Daemon configuration is described in
+[Opt-in Pull](../../../docs/configuration.md#opt-in-pull-standalone-daemon).
+
+When the daemon answers with a `pull_plan`, the hook checks it against its own
+event before it starts anything and refuses the whole plan (nothing runs, nothing
+is sent, the connection closes) unless: it names one to five distinct producers
+within the plan deadline (1–60000 ms); each request is valid, carries an empty
+`native`, the `request_id` `<event_key>:<producer>`, the payload's own pull event
+(`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`; tool events
+need their `tool_use_id`) and source, this harness, and the same mode and actor
+as the others; a child-marked payload is planned only for the `child` role; search
+tool selectors (`tool_match:`/`tool_input.` for a Claude Code root,
+`search_match:`/`search_input.` for Codex and children) match this harness,
+role, tool and call, as described in
+[the search projection rules](../../../docs/configuration.md#opt-in-search_v1-tool-projection); and
+each command has 1–32 arguments of at most 1024 bytes. A plan the hook did not
+offer for is never run. The hook then copies only the planned string selectors
+from its own payload into each request; `prompt` and raw `tool_input` or
+`tool_response` are never copied. The only additions are the opt-in reserved
+projections below, each for one matched producer.
+
+Producers run in parallel, at most five, directly (never through a shell), as the
+hook's user with its environment and working directory, each in its own process
+group with stderr discarded. `argv[0]` must again pass the daemon's trust check
+(absolute, canonical, owned by the user or root, not group- or world-writable,
+neither setuid nor setgid) immediately before it starts. Each producer gets one
+request line and end of input and must write one reply line and exit
+successfully within its request deadline; the hook counts the plan deadline
+from the unreported start of its offer—the first attempt's start, or the end of
+a retried offer's reported `spent_ms`—cuts each request deadline to the whole
+milliseconds left, and starts no producer only when no whole millisecond
+remains, reporting every producer timed out at once with zero elapsed; the
+daemon's 100 ms floor bounds planning, not the plan. A run whose reply is not
+complete and whose producer has
+not exited by then, or whose output is oversized, is killed with its whole process
+group and reaped; only a reply valid for its own request from a successful exit is
+reported, every other run as a closed failure class. The hook then sends its `pull_complete` with one result per planned
+producer on the same connection and handles the following `ok`, `inject` (print,
+flush, `flushed`) or refusal exactly as an ordinary hook reply. A plan is never
+retried, and one producer's request or reply never reaches another producer.
+
+After replying `inject`, while waiting for `Flushed`, the daemon consumes at
+most two byte-identical repeats of the accepted `pull_complete` line including
+its trailing LF on the same connection. Repeats produce no output, no second
+drain, no cookie change and no confirmation-deadline reset; all share the
+original absolute confirmation deadline. A third repeat, a foreign or
+conflicting completion, a mismatched `Flushed`, EOF or timeout leaves submitted
+frames unconfirmed (`OutcomeUnknown`) and commits no delivered-item cookie; an
+`empty` update already committed at assembly remains. There is no confirmation
+slot after `ok`, and a `pull_complete` on a fresh connection with no plan is
+refused. Wire shapes are unchanged; this is not retry advice or a durable replay
+path. System mode remains shadow-only.
+
+### Run receipt projection (`run_bind_v1`)
+
+A root Claude Code or Codex `PostToolUse` producer configured with
+`tool_projection = "run_bind_v1"` receives one compact Agent Run admission
+receipt as `native.tool_response`; the exact opt-in tools, fields, TOML and
+currently recognized receipt shapes are in
+[the configuration rules](../../../docs/configuration.md#opt-in-run_bind_v1-receipt-projection).
+The initial hook frame carries only registry selectors and never raw
+`tool_input`, `tool_response`, MCP text or receipt values. The hook alone
+projects the receipt from its own payload and sends it only to the one matched
+producer; the plan names only `tool_match:<tool>` and
+`tool_response.run_bind_v1`, the daemon never parses, stores or logs the
+receipt, and other producers receive none of it. Machine success wrappers
+include direct content-block arrays, MCP result objects, raw structured
+objects, and Codex JSON-encoded complete MCP result strings with `content` or
+`structuredContent`; human text is ignored and agreeing mirrors are accepted.
+Conflicting mirrors, failed or uncertain envelopes, and malformed, empty or
+oversized batches give no receipt whole while the event proceeds and the
+matched producer runs with its ordinary call selectors (an inexact
+`start_batch` entry is marked at its position). Duplicate handling differs by
+size: within the ordinary 64 KiB input limit, duplicate native hook keys
+suppress only the projected receipt and the matched producer still runs with
+its ordinary call selectors; above 64 KiB, duplicate native keys are rejected
+by strict decoding before exchange, so the event is refused and nothing runs.
+A plan with wrong fields, tool, host, role, child marker, session or call id
+is refused whole, and a hook predating the projection refuses it too, so
+nothing runs and queued push waits.
+
+Input limits are layered: ordinary native hook input is capped at 64 KiB. Only
+an opted-in Claude Code or Codex hook with a valid `--pull-gen <G>` has a
+1 MiB read ceiling, and input over 64 KiB is accepted only as a strict
+duplicate-free JSON object for a primary Run receipt event (`PostToolUse`, one
+exact Run start tool, nonblank string `tool_use_id`, absent/null child
+markers). Expanded events additionally preflight their serialized
+registry-only admission frame, with the largest retry `spent_ms` metadata and
+trailing LF, to at most 64 KiB; ordinary events keep only the 64 KiB input cap
+and may exceed 64 KiB on the wire when registry fields alone fill the input.
+Codex serialized result strings decode up to 1 MiB, text mirrors parse up to
+4096 bytes, batches hold 1–20 jobs, and the normalized receipt is at most 2048
+bytes; provider Pull request/reply bounds are unchanged (request at most
+512 KiB, reply at most 256 KiB). Bridge alone delivers proactive context; Run
+owns binding and confirmation. The existing `agent-run hook bind --quiet`
+remains an independent binding-only fallback (no context output, `{}` on
+stdout, existing failure status) and shares one binding with Pull in either
+order; `agent-run hook bridge-pull` refuses OpenCode and `--quiet`. Synthetic
+checks passed for an 80 KiB eligible Run input and contradictory batch refusal;
+no live qualification, activation, or full parity is claimed.
+
 ## Native-owner busy delivery fences
 
 The owner-routed Codex, Claude Code and OpenCode message carriers hold a

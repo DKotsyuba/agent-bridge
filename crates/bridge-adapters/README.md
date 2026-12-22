@@ -371,7 +371,9 @@ Install `bridge-hook <channel> claude-code` (or `codex`) as the command of the
 `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
 `PermissionRequest`, `Notification`, `Stop`, `SubagentStop` and `SessionEnd`
 hooks. Installation into working applications is a separate, explicitly
-authorized step; nothing here installs anything.
+authorized step; nothing here installs anything. Appending `--pull-gen <G>`
+opts that hook into Pull with the hook-set generation `G`; without it the hook
+behaves as before. See [the Pull hook exchange](docs/producer-native-v1.md#opt-in-pull-hook-exchange).
 
 For managed OpenCode 2.0.28 or 2.2.5, use the first-party lifecycle plugin instead of
 installing Codex/Claude hook settings. The installed entrypoint is
@@ -621,3 +623,8 @@ producer onboarding, declaration of generic backend audiences, exact
 reserve/commit/finalize and retry rules, supported host grammar and the
 runtime-configured owned MCP qualification probe. No consumer migration or
 installed-service change is performed by this source feature.
+
+The standalone native daemon can also open an opt-in
+[cross-account producer ingress](docs/producer-ingress-v1.md) (`[[producer_ingress]]`).
+It serves one other local account and one publisher identity, and is off by
+default. The Linux system service refuses it.

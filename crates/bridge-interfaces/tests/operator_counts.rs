@@ -821,6 +821,7 @@ fn notify_prunes_only_on_a_closed_row_of_the_same_incident() {
                         incidents: vec![open_incident(1)],
                     },
                     _ => Response::Counts {
+                        daemon: None,
                         counts: serde_json::from_value(json!({
                             "unhanded": 0, "reserved": 0, "invoking": 0, "held": 0,
                             "review": 1, "accepted": 0, "hook_submitted": 0, "refused": 0,

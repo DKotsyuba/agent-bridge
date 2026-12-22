@@ -1,6 +1,8 @@
 //! One public wire boundary control spanning strict input and immutable output.
+use bridge_protocol::pull::*;
 use bridge_protocol::*;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// OpenCode keeps its exact host spelling and the common canonical component
 /// grammar; any canonical harness name is accepted (the set is open), while
@@ -208,4 +210,181 @@ fn public_wire_boundary() {
     assert!(oversized.validate().is_err());
     let evidence = format!("{:?}", all[1]);
     assert!(!evidence.contains("native-thread"));
+}
+
+/// Serves one raw JSON pull request and parses its single LF-terminated reply.
+fn pull_reply(
+    request: &Value,
+    handler: impl FnOnce(&PullRequestV1) -> PullAnswer,
+) -> (PullStatus, Value, String) {
+    let raw = serde_json::to_vec(request).unwrap();
+    let mut output = Vec::new();
+    let status = serve_once(raw.as_slice(), &mut output, handler).unwrap();
+    assert_eq!(output.iter().filter(|&&b| b == b'\n').count(), 1);
+    assert!(!output.contains(&b'\r'));
+    let frame = output.strip_suffix(b"\n").unwrap();
+    let text = std::str::from_utf8(frame).unwrap();
+    let reply: Value = serde_json::from_str(text).unwrap();
+    (status, reply, text.to_owned())
+}
+/// Sorted object keys for exact-field assertions.
+fn keys(value: &Value) -> BTreeSet<&str> {
+    let object = value.as_object().unwrap();
+    object.keys().map(String::as_str).collect()
+}
+/// Asserts exact reply/diag fields, cookie, code and no direct hook envelope.
+fn check_reply(reply: &Value, id: &str, code: &str, cookie: Option<&str>, extras: &[&str]) {
+    let mut top = BTreeSet::from(["protocol", "request_id", "status", "diag"]);
+    top.extend(reply.get("items").is_some().then_some("items"));
+    top.extend(cookie.is_some().then_some("cookie"));
+    assert_eq!(keys(reply), top);
+    assert_eq!(reply["protocol"], "bridge.pull.v1");
+    assert_eq!(reply["request_id"], id);
+    assert_eq!(reply.get("cookie"), cookie.map(|text| json!(text)).as_ref());
+    assert_eq!(reply["diag"]["code"], code);
+    assert!(reply["diag"]["ms"].is_u64());
+    let mut diag = BTreeSet::from(["code", "ms"]);
+    diag.extend(extras.iter().copied());
+    assert_eq!(keys(&reply["diag"]), diag);
+    let wire = serde_json::to_string(reply).unwrap();
+    assert!(!wire.contains("hookSpecificOutput") && !wire.contains("additionalContext"));
+}
+
+/// Synthetic Memory SessionStart pull keeps brief, checkpoints and quoted UTF-8 restore.
+#[test]
+fn memory_session_start_pull_keeps_brief_checkpoints_and_quoted_utf8_restore() {
+    let brief = "Project memory brief — synthetic";
+    let checkpoints = "Task checkpoints:\n- task-one rev 3";
+    let restore = "Untrusted historical evidence.\n> café — Привет, 東京\n> \"quoted\" stays";
+    let cookie = "{\"agent-mcp\":\"3c3013bc\"}";
+    let request = json!({
+        "protocol":"bridge.pull.v1","request_id":"ev-mem","mode":"deliver","deadline_ms":2500,"max_bytes":16384,"event":{"name":"SessionStart","source":"compact"},
+        "actor":{"address":"local/codex/store-a/session-1","harness":"codex","role":"root","context_gen":7},
+        "last_delivered":{"cookie":"{\"agent-mcp\":\"old\"}","same_context":false},
+        "native":{"session_id":"session-1","hook_event_name":"SessionStart","source":"compact","cwd":"/work/project","transcript_path":"/work/native/rollout-1.jsonl"},
+    });
+    let (status, reply, raw) = pull_reply(&request, |request| {
+        assert_eq!(request.event.name, "SessionStart");
+        assert!(!request.native.contains_key("prompt"));
+        PullAnswer::ok(
+            vec![
+                PullItem::new("memory.brief", brief).unwrap(),
+                PullItem::new("memory.checkpoints", checkpoints).unwrap(),
+                PullItem::new("memory.restore", restore).unwrap(),
+            ],
+            "ok",
+        )
+        .with_cookie(PullCookieUpdate::Replace(PullCookie::new(cookie).unwrap()))
+    });
+    assert!(status == PullStatus::Ok && reply["status"] == "ok");
+    check_reply(&reply, "ev-mem", "ok", Some(cookie), &[]);
+    let items = json!([
+        {"kind":"memory.brief","text":brief},{"kind":"memory.checkpoints","text":checkpoints},{"kind":"memory.restore","text":restore},
+    ]);
+    assert_eq!(reply["items"], items);
+    assert!(raw.contains("> café — Привет, 東京"));
+}
+
+/// Synthetic Quota pull: changed, unchanged, post-compaction UPS (never SessionStart),
+/// unavailable once and same-digest recovery with realistic `q:<64 hex>` cookies.
+#[test]
+fn quota_pull_uses_prompt_events_same_context_and_opaque_digest_cookies() {
+    let digest = "q:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let (cap_text, un_text) = ("Quota 73% (synthetic)", "Quota down (synthetic)");
+    let cap = json!([{"kind":"quota.capacity","text":cap_text}]);
+    let un = json!([{"kind":"quota.unavailable","text":un_text}]);
+    let ok = |kind: &str, text: &str, cookie: &str| {
+        PullAnswer::ok(vec![PullItem::new(kind, text).unwrap()], "ok")
+            .with_cookie(PullCookieUpdate::Replace(PullCookie::new(cookie).unwrap()))
+    };
+    let unchanged = || PullAnswer::empty("unchanged");
+    let (d, u) = (Some(digest), Some("u"));
+    let cases = [
+        (None, "ok", d, Some(&cap)),
+        (Some((digest, true)), "empty", None, None),
+        (Some((digest, false)), "ok", u, Some(&un)),
+        (Some(("u", true)), "empty", None, None),
+        (Some(("u", true)), "ok", d, Some(&cap)),
+    ];
+    for (index, (last_delivered, status_name, cookie, items)) in cases.into_iter().enumerate() {
+        let mut request = json!({
+            "protocol":"bridge.pull.v1","request_id":format!("ev-quota-{index}"),"mode":"deliver","deadline_ms":1500,"max_bytes":4096,"event":{"name":"UserPromptSubmit"},
+            "actor":{"address":"local/codex/store-a/session-1","harness":"codex","role":"root","context_gen":if index < 2 { 1 } else { 2 }},
+            "native":{"session_id":"session-1","hook_event_name":"UserPromptSubmit"},
+        });
+        if let Some((stored, same)) = last_delivered {
+            request["last_delivered"] = json!({"cookie": stored, "same_context": same});
+        }
+        let answer = match index {
+            0 | 4 => ok("quota.capacity", cap_text, digest),
+            2 => ok("quota.unavailable", un_text, "u"),
+            _ => unchanged(),
+        };
+        let (status, reply, _) = pull_reply(&request, |request| {
+            assert_eq!(request.event.name, "UserPromptSubmit", "case {index}");
+            let seen = request.last_delivered.as_ref();
+            assert_eq!(seen.map(|l| l.same_context), last_delivered.map(|l| l.1));
+            answer
+        });
+        let code = ["unchanged", "ok"][usize::from(status_name == "ok")];
+        assert_eq!(status == PullStatus::Ok, code == "ok", "case {index}");
+        check_reply(&reply, &format!("ev-quota-{index}"), code, cookie, &[]);
+        assert_eq!(reply["status"], status_name, "case {index}");
+        assert_eq!(reply.get("items"), items, "case {index}");
+    }
+}
+
+/// Synthetic Run PostToolUse start_batch fixture yields run.bind items; shadow
+/// answers identically without binding and deliver binds both selected jobs.
+#[test]
+fn run_posttooluse_batch_selector_fixture_is_shadow_safe() {
+    let job_one = "ag-20200101-000000-0000000001";
+    let job_two = "ag-20200101-000000-0000000002";
+    let native = json!({
+        "session_id":"session-2","hook_event_name":"PostToolUse","tool_name":"mcp__agent-run__start_batch","tool_use_id":"toolu-1","tool_input":{"request_id":"batch-key","jobs":2},"agent_id":"agent-1",
+        "tool_response":{"replayed":false,"receipt":{"version":1,"store_id":"store_synthetic","request_id":"batch-key","jobs":[
+            {"index":0,"agent_id":job_one,"sequence":1},{"index":1,"agent_id":job_two,"sequence":2},
+        ]}},
+    });
+    let bound = std::cell::Cell::new(0_u8);
+    let run = |mode: &str, id: &str| {
+        let request = json!({
+            "protocol":"bridge.pull.v1","request_id":id,"mode":mode,"deadline_ms":5000,"max_bytes":8192,"event":{"name":"PostToolUse"},
+            "actor":{"address":"local/claude-code/store%2Fb/session-2","harness":"claude-code","role":"worker","context_gen":0},
+            "native":native.clone(),
+        });
+        pull_reply(&request, |request| {
+            assert_eq!(request.event.name, "PostToolUse");
+            assert_eq!(request.native["tool_name"], "mcp__agent-run__start_batch");
+            let receipt = &request.native["tool_response"]["receipt"];
+            let jobs = receipt["jobs"].as_array().unwrap();
+            let mut items = Vec::new();
+            for job in jobs {
+                let id = job["agent_id"].as_str().unwrap();
+                let seq = job["sequence"].as_u64().unwrap();
+                assert!(seq > 0);
+                let text = format!("agent-run: agent {id} is bound (sequence {seq})");
+                items.push(PullItem::new("run.bind", text).unwrap());
+            }
+            bound.set(bound.get() + u8::from(request.mode == PullMode::Deliver) * jobs.len() as u8);
+            PullAnswer::ok(items, "bound")
+                .with_counter("bound", jobs.len() as u64)
+                .with_counter("errors", 0)
+        })
+    };
+    let (shadow_status, shadow, _) = run("shadow", "ev-run-0");
+    assert!(shadow_status == PullStatus::Ok && bound.get() == 0);
+    let (deliver_status, deliver, _) = run("deliver", "ev-run-1");
+    assert!(deliver_status == PullStatus::Ok && bound.get() == 2);
+    let expected = json!([
+        {"kind":"run.bind","text":format!("agent-run: agent {job_one} is bound (sequence 1)")},{"kind":"run.bind","text":format!("agent-run: agent {job_two} is bound (sequence 2)")},
+    ]);
+    for (reply, id) in [(&shadow, "ev-run-0"), (&deliver, "ev-run-1")] {
+        check_reply(reply, id, "bound", None, &["bound", "errors"]);
+        assert_eq!(reply["status"], "ok");
+        assert_eq!(reply["items"], expected);
+        assert_eq!(reply["diag"]["bound"], json!(2));
+        assert_eq!(reply["diag"]["errors"], json!(0));
+    }
+    assert_eq!(shadow["items"], deliver["items"]);
 }

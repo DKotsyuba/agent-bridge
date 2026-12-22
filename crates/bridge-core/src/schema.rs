@@ -145,7 +145,18 @@ CREATE TABLE IF NOT EXISTS managed_owner_effects (
 CREATE INDEX IF NOT EXISTS managed_owner_effects_producer_idx ON managed_owner_effects(producer);
 INSERT OR IGNORE INTO counters (name, value) VALUES
     ('acceptance_seq', 0), ('attempt_seq', 0), ('incident_seq', 0),
-    ('evidence_seq', 0), ('audit_seq', 0), ('retained_events', 0), ('managed_completion_seq', 0);
+    ('evidence_seq', 0), ('audit_seq', 0), ('retained_events', 0), ('managed_completion_seq', 0),
+    ('pull_run', 0);
+CREATE TABLE IF NOT EXISTS pull_cookies (
+    address TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    producer TEXT NOT NULL,
+    cookie TEXT CHECK (cookie IS NULL OR length(CAST(cookie AS BLOB)) BETWEEN 1 AND 2048),
+    endpoint_epoch INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    version INTEGER NOT NULL UNIQUE,
+    PRIMARY KEY (address, actor, producer)
+);
 CREATE TABLE IF NOT EXISTS events (
     publisher_id TEXT NOT NULL,
     event_id TEXT NOT NULL,

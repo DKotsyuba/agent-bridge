@@ -6018,3 +6018,3176 @@ fn urgent_messages_reach_claude_and_codex_at_post_tool_use() {
         harness.stop();
     }
 }
+
+/// Starts the real native daemon with one trusted Pull configuration for
+/// `harness` under `dir`, returning its guard, channel socket and daemon log.
+fn start_real_pull_daemon(
+    dir: &TempDir,
+    harness: Harness,
+    pull_text: &str,
+) -> (ChildGuard, std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let pull_config = dir.0.join("pull.toml");
+    std::fs::write(&pull_config, pull_text).unwrap();
+    std::fs::set_permissions(&pull_config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let channel_dir = dir.0.join("ch");
+    bridge_adapters::server::private_directory(&channel_dir).unwrap();
+    let channel = channel_dir.join("c.sock");
+    let core = dir.0.join("core.sock");
+    let config_path = dir.0.join("bridge.toml");
+    let (harness_name, namespace) = if harness == Harness::CODEX {
+        ("Codex", "codex-lab")
+    } else {
+        ("ClaudeCode", "claude-lab")
+    };
+    let config = format!(
+        r#"database = "{db}"
+socket = "{core}"
+[limits]
+max_admitted_events = 10
+[pull]
+config = "{pull_config}"
+[adapters]
+channel = "{channel}"
+host_id = "{HOST}"
+[[adapters.harnesses]]
+harness = "{harness_name}"
+namespace = "{namespace}"
+inject = true
+message = true
+executable_markers = ["bridge-fixture"]
+"#,
+        db = dir.0.join("b.db").display(),
+        core = core.display(),
+        channel = channel.display(),
+        pull_config = pull_config.display(),
+    );
+    std::fs::write(&config_path, config).unwrap();
+    let daemon_log = dir.0.join("daemon.log");
+    let daemon = spawn_native_daemon(
+        &config_path,
+        std::process::Stdio::from(std::fs::File::create(&daemon_log).unwrap()),
+    );
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    assert!(
+        eventually(10_000, || {
+            log().contains("native_daemon_started") && channel.exists() && core.exists()
+        }),
+        "{}",
+        log()
+    );
+    (daemon, channel, daemon_log)
+}
+
+/// Writes the owned hook wrapper that clears `unset` variables, selects the
+/// synthetic HOME/state and runs real `bridge-hook` with Pull generation 12.
+fn write_pull_hook_wrapper(
+    root: &std::path::Path,
+    home: &std::path::Path,
+    state: &std::path::Path,
+    unset: &[&str],
+) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let hook_pull = root.join("hook-pull");
+    let variables: String = unset.iter().map(|key| format!("{key} ")).collect();
+    let script = format!(
+        "#!/bin/sh\nunset {variables}\nexport HOME={} XDG_STATE_HOME={}\nexec {} \"$1\" \"$2\" --pull-gen 12\n",
+        quote(&home.to_string_lossy()),
+        quote(&state.to_string_lossy()),
+        quote(&hook_exe().to_string_lossy()),
+    );
+    std::fs::write(&hook_pull, script).unwrap();
+    std::fs::set_permissions(&hook_pull, std::fs::Permissions::from_mode(0o700)).unwrap();
+    hook_pull
+}
+
+/// Runs the owned real `bridge-hook` wrapper through the fixture harness.
+fn run_pull_hook(
+    harness: &mut Harnessed,
+    hook_pull: &std::path::Path,
+    channel: &std::path::Path,
+    harness_kind: Harness,
+    payload: serde_json::Value,
+) -> serde_json::Value {
+    harness.cmd(json!({
+        "cmd": "hook",
+        "bin": hook_pull,
+        "socket": channel,
+        "harness": harness_kind.as_str(),
+        "payload": payload
+    }))
+}
+
+/// Replaces the lab's real channel with one that serves raw legacy hooks,
+/// optionally configured with opt-in Pull; retries the endpoint lock briefly
+/// while a concurrently forked fixture child still holds an inherited copy.
+fn start_pull_channel(lab: &mut Lab, config: Option<&str>) {
+    let custody = Arc::clone(&lab.storage) as Arc<dyn Custody>;
+    start_pull_channel_over(lab, config, custody);
+}
+
+/// [`start_pull_channel`] with the channel's custody replaced by `custody`.
+fn start_pull_channel_over(lab: &mut Lab, config: Option<&str>, custody: Arc<dyn Custody>) {
+    lab.channel.take().unwrap().stop();
+    let pull = config.map(|text| {
+        let uid = bridge_adapters::os::process_facts(std::process::id())
+            .and_then(|facts| facts.uid)
+            .expect("own uid");
+        bridge_adapters::server::pull::PullConfig::parse(text, uid).expect("valid pull config")
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let channel = loop {
+        match bridge_adapters::server::ChannelServer::start_with_pull(
+            &lab.socket,
+            Arc::clone(&lab.registry),
+            Arc::clone(&custody),
+            DispatchTiming::default(),
+            pull.clone(),
+        ) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => break other.expect("channel starts"),
+        }
+    };
+    lab.channel = Some(channel);
+}
+
+/// Trusted Pull configuration for the raw channel peer regressions: generation
+/// 12 delivers, generation 11 shadows, and one synthetic `memory` producer runs
+/// the given executable.
+fn pull_peer_config(producer_exe: &str) -> String {
+    format!(
+        r#"version = 1
+deliver_generations = [12]
+shadow_generations = [11]
+budget_bytes = 8192
+[harness.claude-code]
+events = ["SessionStart", "UserPromptSubmit"]
+host_timeout_ms = {{ SessionStart = 4000, UserPromptSubmit = 4000 }}
+[[producer]]
+name = "memory"
+order = 10
+events = ["SessionStart", "UserPromptSubmit"]
+fields = ["session_id", "hook_event_name"]
+deadline_ms = 1000
+max_bytes = 4096
+argv.claude-code = ["{producer_exe}", "memory"]
+"#
+    )
+}
+
+/// Copies the current test binary as the marked raw peer executable and writes
+/// the shell wrapper the fixture harness runs to re-execute
+/// [`pull_raw_channel_peer`] against the test's channel socket.
+fn pull_peer_hook(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let peer_bin = dir.join("bridge-fixture-pull-peer");
+    std::fs::copy(std::env::current_exe().unwrap(), &peer_bin).unwrap();
+    std::fs::set_permissions(&peer_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let peer_hook = dir.join("bridge-fixture-pull-hook");
+    let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    std::fs::write(
+        &peer_hook,
+        format!(
+            "#!/bin/sh\nBRIDGE_TEST_PULL_SOCKET=\"$1\" BRIDGE_TEST_PULL_HARNESS=\"$2\" exec {} --exact {} --nocapture\n",
+            shell_quote(peer_bin.to_string_lossy().as_ref()),
+            shell_quote(&exact_test("pull_raw_channel_peer")),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&peer_hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    peer_hook
+}
+
+/// Runs the owned marked harness's raw channel peer once for `scenario` and
+/// returns its recorded first/second replies and flush confirmation.
+fn pull_exchange(
+    harness: &mut Harnessed,
+    lab: &Lab,
+    peer_hook: &std::path::Path,
+    scenario: serde_json::Value,
+) -> serde_json::Value {
+    let scenario_path = lab.socket.with_extension("pull-scenario");
+    let result_path = lab.socket.with_extension("pull-result");
+    std::fs::write(&scenario_path, scenario.to_string()).unwrap();
+    let _ = std::fs::remove_file(&result_path);
+    let reply = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": peer_hook,
+        "socket": &lab.socket,
+        "harness": Harness::CLAUDE_CODE,
+        "payload": {},
+    }));
+    assert_eq!(reply["status"], 0, "{reply}");
+    assert!(
+        eventually(10_000, || lab
+            .channel
+            .as_ref()
+            .is_some_and(|channel| channel.load() == (0, 0))),
+        "the channel exchange did not finish: {reply}"
+    );
+    serde_json::from_slice(&std::fs::read(&result_path).expect("raw pull peer wrote its result"))
+        .expect("raw pull peer result JSON")
+}
+
+/// Owned raw wire peer for the pull regression tests: inert in ordinary test
+/// runs, and when re-executed by the marked fixture harness under the test's
+/// scenario file it drives one hook/plan/complete/flushed exchange, optionally
+/// sending byte-identical completion repeats or a conflicting completion in the
+/// confirmation slot before the matching flush, and records the exact replies
+/// without a model or native session.
+#[test]
+fn pull_raw_channel_peer() {
+    let Some(socket) = std::env::var_os("BRIDGE_TEST_PULL_SOCKET") else {
+        return;
+    };
+    let socket = std::path::PathBuf::from(socket);
+    let harness = std::env::var("BRIDGE_TEST_PULL_HARNESS").expect("harness name");
+    let scenario: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(socket.with_extension("pull-scenario")).expect("scenario file"),
+    )
+    .expect("scenario JSON");
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(&socket).expect("connect channel");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut request = json!({
+        "op": "hook",
+        "harness": harness,
+        "payload": scenario["payload"],
+    });
+    if let Some(generation) = scenario.get("offer").and_then(serde_json::Value::as_u64) {
+        request["pull"] = json!({"v": 1, "gen": generation});
+    }
+    writeln!(stream, "{request}").expect("request write");
+    stream.flush().expect("request flush");
+    let mut reader = BufReader::new(stream.try_clone().expect("reader clone"));
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("response read");
+    let first: serde_json::Value = serde_json::from_str(&line).expect("response JSON");
+    let mut second = serde_json::Value::Null;
+    let mut flushed = false;
+    let mut extra = Vec::new();
+    if first["result"] == "pull_plan" && scenario["complete"].as_bool().unwrap_or(true) {
+        let pulls = first["pulls"].as_array().expect("plan pulls");
+        assert_eq!(pulls.len(), 1, "expected one synthetic producer: {first}");
+        let pull = &pulls[0];
+        let items: Vec<serde_json::Value> = scenario["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|text| json!({"kind": "memory.brief", "text": text}))
+            .collect();
+        let mut reply = json!({
+            "protocol": "bridge.pull.v1",
+            "request_id": pull["request"]["request_id"],
+            "status": scenario["status"].as_str().unwrap_or("ok"),
+            "items": items,
+            "diag": {"code": "ok", "ms": 1},
+        });
+        if let Some(cookie) = scenario.get("cookie") {
+            reply["cookie"] = cookie.clone();
+        }
+        let complete = json!({
+            "op": "pull_complete",
+            "event_key": first["event_key"],
+            "results": [{"producer": pull["producer"], "ms": 1, "reply": reply}],
+        });
+        let complete_line = complete.to_string();
+        writeln!(stream, "{complete_line}").expect("complete write");
+        stream.flush().expect("complete flush");
+        line.clear();
+        reader.read_line(&mut line).expect("reply read");
+        second = serde_json::from_str(&line).expect("reply JSON");
+        if scenario["hold"].as_bool().unwrap_or(false) {
+            std::fs::write(socket.with_extension("pull-held"), second.to_string())
+                .expect("held marker");
+            line.clear();
+            let _ = reader.read_line(&mut line);
+        }
+        if second["result"] == "inject" && scenario["flush"].as_bool().unwrap_or(false) {
+            // Byte-identical repeats on the same connection occupy the
+            // confirmation slot before the hook's matching `flushed`.
+            for _ in 0..scenario["repeats"].as_u64().unwrap_or(0) {
+                let _ = writeln!(stream, "{complete_line}").and_then(|()| stream.flush());
+            }
+            // A conflicting completion changes the reply bytes while naming the
+            // same event and producer.
+            if scenario["conflict"].as_bool().unwrap_or(false) {
+                let mut conflict = complete.clone();
+                conflict["results"][0]["reply"]["cookie"] = json!("conflicting-cookie");
+                let _ = writeln!(stream, "{conflict}").and_then(|()| stream.flush());
+            }
+            let sent = writeln!(
+                stream,
+                "{}",
+                json!({"op": "flushed", "digest": second["digest"]})
+            )
+            .and_then(|()| stream.flush());
+            flushed = sent.is_ok();
+            // The server closes only after recording the outcome and cookie,
+            // and sends no reply to repeated or conflicting completions.
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if !line.trim().is_empty() {
+                            extra.push(line.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A daemon without Pull replies at once; confirm that push reply.
+    if first["result"] == "inject" && scenario["flush"].as_bool().unwrap_or(false) {
+        writeln!(
+            stream,
+            "{}",
+            json!({"op": "flushed", "digest": first["digest"]})
+        )
+        .and_then(|()| stream.flush())
+        .expect("flushed write");
+        flushed = true;
+        line.clear();
+        let _ = reader.read_line(&mut line);
+    }
+    let result = json!({
+        "first": first,
+        "second": second,
+        "flushed": flushed,
+        "extra": extra,
+    });
+    std::fs::write(socket.with_extension("pull-result"), result.to_string()).expect("result write");
+}
+
+/// Real channel Pull regression: a synthetic SessionStart memory item and its
+/// cookie become visible after a verified flush and report `same_context` on
+/// the next prompt; shadow plans omit `last_delivered`, unconfirmed replies and
+/// abandoned plans leave the stored cookie untouched; a pull item and a real
+/// push frame share one flushed envelope with the exact separator; a no-offer
+/// hook and a daemon without Pull stay on the ordinary channel reply.
+#[test]
+fn pull_channel_commits_session_start_cookie_only_after_verified_flush() {
+    let mut lab = Lab::new("pull");
+    let producer_exe = std::fs::canonicalize("/usr/bin/env")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    start_pull_channel(&mut lab, Some(&pull_peer_config(&producer_exe)));
+    let peer_hook = pull_peer_hook(&lab.dir.0);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    let session = "ses-pull";
+    let address = lab.claude_address(session).to_canonical_string();
+    let payload =
+        |event: &str| json!({"hook_event_name": event, "session_id": session, "cwd": "/ignored"});
+    let mut exchange =
+        |scenario: serde_json::Value| pull_exchange(&mut harness, &lab, &peer_hook, scenario);
+
+    // SessionStart delivery: the memory item is printed and only the matching
+    // flushed confirmation commits its cookie.
+    let delivered = exchange(json!({
+        "payload": payload("SessionStart"),
+        "offer": 12,
+        "complete": true,
+        "status": "ok",
+        "items": ["remembered brief"],
+        "cookie": "m1",
+        "flush": true,
+    }));
+    assert_eq!(delivered["first"]["result"], "pull_plan", "{delivered}");
+    let pulls = delivered["first"]["pulls"].as_array().unwrap();
+    assert_eq!(pulls.len(), 1, "{delivered}");
+    assert_eq!(pulls[0]["producer"], "memory");
+    assert_eq!(pulls[0]["fields"], json!(["session_id", "hook_event_name"]));
+    assert_eq!(pulls[0]["argv"], json!([producer_exe.as_str(), "memory"]));
+    let request = &pulls[0]["request"];
+    assert_eq!(request["protocol"], "bridge.pull.v1");
+    assert_eq!(request["mode"], "deliver");
+    assert_eq!(request["event"]["name"], "SessionStart");
+    assert_eq!(request["actor"]["address"], address);
+    assert_eq!(request["actor"]["harness"], "claude-code");
+    assert_eq!(request["actor"]["role"], "root");
+    assert!(request.get("last_delivered").is_none(), "{request}");
+    let generation = request["actor"]["context_gen"].clone();
+    assert_eq!(delivered["second"]["result"], "inject", "{delivered}");
+    assert_eq!(delivered["flushed"], true, "{delivered}");
+    let stdout: serde_json::Value =
+        serde_json::from_str(delivered["second"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        stdout["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    assert_eq!(
+        stdout["hookSpecificOutput"]["additionalContext"],
+        "remembered brief"
+    );
+
+    // The next prompt reports the committed cookie in the same context.
+    let same = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(same["first"]["result"], "pull_plan", "{same}");
+    let request = &same["first"]["pulls"][0]["request"];
+    assert_eq!(request["event"]["name"], "UserPromptSubmit");
+    assert_eq!(request["mode"], "deliver");
+    assert_eq!(request["actor"]["context_gen"], generation);
+    assert_eq!(request["last_delivered"]["cookie"], "m1");
+    assert_eq!(request["last_delivered"]["same_context"], true);
+    assert_eq!(same["second"]["result"], "ok", "{same}");
+    assert_eq!(same["flushed"], false);
+
+    // A shadow plan uses its separate history: it discloses no deliver
+    // `last_delivered`, delivers nothing and cannot replace the stored cookie.
+    let shadow = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 11,
+        "complete": true,
+        "status": "ok",
+        "items": ["shadow text"],
+        "cookie": "shadow-cookie",
+    }));
+    assert_eq!(shadow["first"]["result"], "pull_plan", "{shadow}");
+    let request = &shadow["first"]["pulls"][0]["request"];
+    assert_eq!(request["mode"], "shadow");
+    assert!(
+        request.get("last_delivered").is_none(),
+        "shadow plan must omit the deliver last_delivered: {request}"
+    );
+    assert_eq!(shadow["second"]["result"], "ok", "{shadow}");
+    assert_eq!(shadow["flushed"], false);
+    // The deliver probe independently confirms the cookie survived the shadow
+    // exchange in the same context.
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(probe["first"]["pulls"][0]["request"]["mode"], "deliver");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+
+    // An item delivered without the matching flush stores nothing.
+    let unflushed = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "ok",
+        "items": ["unflushed text"],
+        "cookie": "unflushed-cookie",
+        "flush": false,
+    }));
+    assert_eq!(unflushed["first"]["result"], "pull_plan", "{unflushed}");
+    assert_eq!(unflushed["second"]["result"], "inject", "{unflushed}");
+    assert_eq!(unflushed["flushed"], false);
+    let stdout: serde_json::Value =
+        serde_json::from_str(unflushed["second"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        stdout["hookSpecificOutput"]["additionalContext"],
+        "unflushed text"
+    );
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+
+    // A plan the hook never completes is abandoned and stores nothing.
+    let abandoned = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": false,
+    }));
+    assert_eq!(abandoned["first"]["result"], "pull_plan", "{abandoned}");
+    assert_eq!(
+        abandoned["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(abandoned["second"], serde_json::Value::Null);
+    assert_eq!(abandoned["flushed"], false);
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+
+    // Positive no-offer control: the same hook without an offer keeps the
+    // ordinary channel reply and leaves the cookie in place.
+    let plain = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+    }));
+    assert_eq!(plain["first"]["result"], "ok", "{plain}");
+    assert_eq!(plain["second"], serde_json::Value::Null);
+    assert_eq!(plain["flushed"], false);
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+
+    // Positive combined control: one hook reply carries the pull item ahead of
+    // a real push frame in one envelope, with the exact blank-line separator;
+    // its matching flush settles the push attempt and commits the new cookie.
+    let event = "evt-combined";
+    let target = lab.claude_address(session);
+    lab.publish(event, &target, Mode::Inject, "combined push payload");
+    assert!(lab.attempt(event).is_none());
+    let combined = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "ok",
+        "items": ["combined pull item"],
+        "cookie": "combined-cookie",
+        "flush": true,
+    }));
+    assert_eq!(combined["first"]["result"], "pull_plan", "{combined}");
+    assert_eq!(
+        combined["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(combined["second"]["result"], "inject", "{combined}");
+    assert_eq!(combined["flushed"], true, "{combined}");
+    let raw = combined["second"]["stdout"].as_str().unwrap();
+    assert!(!raw.contains('\n'), "one JSON envelope line: {raw}");
+    let stdout: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(stdout.as_object().unwrap().len(), 1, "{stdout}");
+    assert_eq!(
+        stdout["hookSpecificOutput"].as_object().unwrap().len(),
+        2,
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    let attempt = lab.attempt(event).expect("push frame attempt");
+    let push = attempt.recipient_text();
+    assert!(push.contains("combined push payload"), "{push}");
+    let expected = format!("combined pull item\n\n{push}");
+    assert_eq!(
+        stdout["hookSpecificOutput"]["additionalContext"],
+        expected.as_str()
+    );
+    assert_eq!(attempt.state, AttemptState::HookSubmitted);
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "combined-cookie"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+    assert_eq!(probe["second"]["result"], "ok", "{probe}");
+
+    // Positive old-daemon control: without a Pull configuration the same
+    // offered hook is served as an ordinary hook and receives no plan.
+    start_pull_channel(&mut lab, None);
+    let old = pull_exchange(
+        &mut harness,
+        &lab,
+        &peer_hook,
+        json!({
+            "payload": payload("UserPromptSubmit"),
+            "offer": 12,
+            "complete": true,
+            "status": "ok",
+            "items": ["never delivered"],
+            "cookie": "old-cookie",
+        }),
+    );
+    assert_eq!(old["first"]["result"], "ok", "{old}");
+    assert_eq!(old["second"], serde_json::Value::Null);
+    assert_eq!(old["flushed"], false);
+    harness.stop();
+}
+
+/// Same-connection Pull completion replay: after one accepted completion, two
+/// byte-identical repeats before the matching flush are consumed with no second
+/// reply, Push drain, or cookie effect; a conflicting completion or a third
+/// repeat is rejected as an unknown hand-off, leaves the previous cookie, and
+/// is never retried.
+#[test]
+fn pull_complete_repeats_do_not_repeat_effects_and_conflicts_are_rejected() {
+    let mut lab = Lab::new("pr");
+    let producer_exe = std::fs::canonicalize("/usr/bin/env")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    start_pull_channel(&mut lab, Some(&pull_peer_config(&producer_exe)));
+    let peer_hook = pull_peer_hook(&lab.dir.0);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    let session = "ses-pull-replay";
+    let address = lab.claude_address(session).to_canonical_string();
+    let payload =
+        |event: &str| json!({"hook_event_name": event, "session_id": session, "cwd": "/ignored"});
+    let mut exchange =
+        |scenario: serde_json::Value| pull_exchange(&mut harness, &lab, &peer_hook, scenario);
+
+    // Establish the session binding and the first committed cookie.
+    let started = exchange(json!({
+        "payload": payload("SessionStart"),
+        "offer": 12,
+        "complete": true,
+        "status": "ok",
+        "items": ["initial brief"],
+        "cookie": "m1",
+        "flush": true,
+    }));
+    assert_eq!(started["first"]["result"], "pull_plan", "{started}");
+    assert_eq!(
+        started["first"]["pulls"][0]["request"]["actor"]["address"],
+        address
+    );
+    assert_eq!(started["second"]["result"], "inject", "{started}");
+    assert_eq!(started["flushed"], true, "{started}");
+
+    // Positive: the accepted completion is followed by two byte-identical
+    // repeats on the same connection before the matching flush.
+    let event = "evt-replay";
+    let target = lab.claude_address(session);
+    lab.publish(event, &target, Mode::Inject, "replay push payload");
+    assert!(lab.attempt(event).is_none());
+    let replay = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "ok",
+        "items": ["replay pull item"],
+        "cookie": "replay-cookie",
+        "repeats": 2,
+        "flush": true,
+    }));
+    assert_eq!(replay["first"]["result"], "pull_plan", "{replay}");
+    assert_eq!(
+        replay["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "m1"
+    );
+    assert_eq!(replay["second"]["result"], "inject", "{replay}");
+    assert_eq!(replay["flushed"], true, "{replay}");
+    assert_eq!(replay["extra"], json!([]), "{replay}");
+    let raw = replay["second"]["stdout"].as_str().unwrap();
+    assert!(!raw.contains('\n'), "one JSON envelope line: {raw}");
+    let stdout: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(stdout.as_object().unwrap().len(), 1, "{stdout}");
+    assert_eq!(
+        stdout["hookSpecificOutput"].as_object().unwrap().len(),
+        2,
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    let attempt = lab.attempt(event).expect("push frame attempt");
+    let push = attempt.recipient_text();
+    assert!(push.contains("replay push payload"), "{push}");
+    let expected = format!("replay pull item\n\n{push}");
+    let context = stdout["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert_eq!(context, expected.as_str());
+    assert_eq!(context.matches("replay push payload").count(), 1);
+    assert_eq!(attempt.state, AttemptState::HookSubmitted);
+    let evidence = lab
+        .storage
+        .lock()
+        .unwrap()
+        .delivery_evidence(PUBLISHER, event)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        evidence.delivery,
+        bridge_core::recovery::DeliveryState::HookSubmitted
+    );
+    assert_eq!(evidence.attempts_made, 1);
+    let emitted: Vec<_> = evidence
+        .tiers
+        .iter()
+        .filter(|entry| entry.tier == bridge_core::recovery::EvidenceTier::HookEmitted)
+        .map(|entry| entry.attempt_seq)
+        .collect();
+    assert_eq!(emitted, [attempt.fence.attempt_seq]);
+
+    // The next prompt reports the cookie committed by that one matching flush.
+    let probe = exchange(json!({
+        "payload": payload("UserPromptSubmit"),
+        "offer": 12,
+        "complete": true,
+        "status": "empty",
+    }));
+    assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+        "replay-cookie"
+    );
+    assert_eq!(
+        probe["first"]["pulls"][0]["request"]["last_delivered"]["same_context"],
+        true
+    );
+    assert_eq!(probe["second"]["result"], "ok", "{probe}");
+    assert_eq!(probe["flushed"], false);
+    assert_eq!(lab.attempt(event).unwrap().fence, attempt.fence);
+    assert_eq!(
+        lab.storage
+            .lock()
+            .unwrap()
+            .delivery_evidence(PUBLISHER, event)
+            .unwrap()
+            .unwrap()
+            .attempts_made,
+        1
+    );
+
+    // Negative: a conflicting completion and a third byte-identical repeat are
+    // both rejected as confirmations: one envelope, unknown hand-off, no cookie
+    // commit, and no retry of the uncertain Push effect.
+    for (event, conflict, repeats, cookie, push_payload) in [
+        (
+            "evt-conflict",
+            true,
+            0,
+            "conflict-cookie",
+            "conflict push payload",
+        ),
+        (
+            "evt-third-repeat",
+            false,
+            3,
+            "third-cookie",
+            "third push payload",
+        ),
+    ] {
+        lab.publish(event, &target, Mode::Inject, push_payload);
+        assert!(lab.attempt(event).is_none());
+        let rejected = exchange(json!({
+            "payload": payload("UserPromptSubmit"),
+            "offer": 12,
+            "complete": true,
+            "status": "ok",
+            "items": ["rejected pull item"],
+            "cookie": cookie,
+            "conflict": conflict,
+            "repeats": repeats,
+            "flush": true,
+        }));
+        assert_eq!(rejected["first"]["result"], "pull_plan", "{rejected}");
+        assert_eq!(
+            rejected["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+            "replay-cookie"
+        );
+        assert_eq!(rejected["second"]["result"], "inject", "{rejected}");
+        assert_eq!(rejected["extra"], json!([]), "{rejected}");
+        let raw = rejected["second"]["stdout"].as_str().unwrap();
+        assert!(!raw.contains('\n'), "one JSON envelope line: {raw}");
+        let stdout: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(stdout.as_object().unwrap().len(), 1, "{stdout}");
+        let attempt = lab.attempt(event).expect("push frame attempt");
+        let push = attempt.recipient_text();
+        let expected = format!("rejected pull item\n\n{push}");
+        let context = stdout["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert_eq!(context, expected.as_str());
+        assert_eq!(context.matches(push_payload).count(), 1);
+        assert!(eventually(10_000, || lab.attempt(event).is_some_and(
+            |attempt| attempt.state == AttemptState::OutcomeUnknown
+        )));
+        let evidence = lab
+            .storage
+            .lock()
+            .unwrap()
+            .delivery_evidence(PUBLISHER, event)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            evidence.delivery,
+            bridge_core::recovery::DeliveryState::Review
+        );
+        assert_eq!(evidence.attempts_made, 1);
+        let probe = exchange(json!({
+            "payload": payload("UserPromptSubmit"),
+            "offer": 12,
+            "complete": true,
+            "status": "empty",
+        }));
+        assert_eq!(probe["first"]["result"], "pull_plan", "{probe}");
+        assert_eq!(
+            probe["first"]["pulls"][0]["request"]["last_delivered"]["cookie"],
+            "replay-cookie"
+        );
+        assert_eq!(probe["second"]["result"], "ok", "{probe}");
+        assert_eq!(lab.attempt(event).unwrap().fence, attempt.fence);
+        assert_eq!(
+            lab.attempt(event).unwrap().state,
+            AttemptState::OutcomeUnknown
+        );
+    }
+    harness.stop();
+}
+
+/// Real `bridge-hook --pull-gen` with a real daemon and synthetic executable
+/// producer: the first hook receives the producer item in a combined flushed
+/// reply and the next hook deduplicates through `same_context`; a plain hook
+/// keeps ordinary push behavior, a disabled producer and a daemon without Pull
+/// never run the producer.
+#[test]
+fn real_daemon_pull_gen_runs_synthetic_producer_and_dedups_after_flush() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("pd");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = dir.0.join("store");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&store)
+        .unwrap();
+    let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let write_exec = |path: &std::path::Path, text: &str| {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let producer_log = dir.0.join("producer.log");
+    let disabled_marker = dir.0.join("disabled-ran");
+    let producer = dir.0.join("synthetic-producer");
+    write_exec(
+        &producer,
+        &r#"#!/bin/sh
+IFS= read -r line || exit 1
+printf '%s\n' "$line" >> @LOG@
+rest=${line#*'"request_id":"'}
+id=${rest%%'"'*}
+case "$line" in
+  *'"last_delivered":'*'"same_context":true'*)
+    printf '{"protocol":"bridge.pull.v1","request_id":"%s","status":"empty","diag":{"code":"ok","ms":1}}\n' "$id"
+    ;;
+  *)
+    printf '{"protocol":"bridge.pull.v1","request_id":"%s","status":"ok","items":[{"kind":"memory.brief","text":"synthetic memory context"}],"cookie":"synthetic-cookie","diag":{"code":"ok","ms":1}}\n' "$id"
+    ;;
+esac
+"#
+        .replace("@LOG@", &shell_quote(&producer_log.to_string_lossy())),
+    );
+    let disabled = dir.0.join("synthetic-disabled");
+    write_exec(
+        &disabled,
+        &format!(
+            "#!/bin/sh\nprintf 'ran\\n' > {}\n",
+            shell_quote(&disabled_marker.to_string_lossy())
+        ),
+    );
+    let pull_config = dir.0.join("pull.toml");
+    let pull_text = format!(
+        r#"version = 1
+deliver_generations = [12]
+budget_bytes = 8192
+[harness.claude-code]
+events = ["UserPromptSubmit"]
+host_timeout_ms = {{ UserPromptSubmit = 4000 }}
+[[producer]]
+name = "memory"
+order = 10
+events = ["UserPromptSubmit"]
+fields = ["session_id", "hook_event_name"]
+deadline_ms = 1000
+max_bytes = 4096
+argv.claude-code = ["{producer}"]
+[[producer]]
+name = "disabled-memory"
+order = 20
+events = ["UserPromptSubmit"]
+fields = ["session_id"]
+deadline_ms = 1000
+max_bytes = 4096
+enabled = false
+argv.claude-code = ["{disabled}"]
+"#,
+        producer = producer.display(),
+        disabled = disabled.display(),
+    );
+    std::fs::write(&pull_config, pull_text).unwrap();
+    std::fs::set_permissions(&pull_config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let session = "ses-real-pull";
+    let address = NativeAddress::new(HOST, Harness::CLAUDE_CODE, "claude-lab", session)
+        .unwrap()
+        .to_canonical_string();
+    let token = "synthetic-pull-daemon-token-0001";
+    let token_file = dir.0.join("publisher.token");
+    std::fs::write(&token_file, token).unwrap();
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let channel_dir = dir.0.join("ch");
+    bridge_adapters::server::private_directory(&channel_dir).unwrap();
+    let channel = channel_dir.join("c.sock");
+    let core = dir.0.join("core.sock");
+    let config_path = dir.0.join("bridge.toml");
+    let config = format!(
+        r#"database = "{db}"
+socket = "{core}"
+[limits]
+max_admitted_events = 100
+[[grant]]
+token = "{token}"
+publisher = "synthetic-pull"
+recipients = ["{address}"]
+kinds = ["bridge.probe"]
+modes = ["inject"]
+policies = ["keep_all"]
+[pull]
+config = "{pull_config}"
+[adapters]
+channel = "{channel}"
+host_id = "{HOST}"
+[[adapters.harnesses]]
+harness = "ClaudeCode"
+namespace = "claude-lab"
+inject = true
+message = true
+executable_markers = ["bridge-fixture"]
+"#,
+        db = dir.0.join("b.db").display(),
+        core = core.display(),
+        channel = channel.display(),
+        pull_config = pull_config.display(),
+    );
+    std::fs::write(&config_path, config).unwrap();
+    let daemon_log = dir.0.join("daemon.log");
+    let mut daemon = spawn_native_daemon(
+        &config_path,
+        std::process::Stdio::from(std::fs::File::create(&daemon_log).unwrap()),
+    );
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    assert!(
+        eventually(10_000, || {
+            log().contains("native_daemon_started") && channel.exists() && core.exists()
+        }),
+        "{}",
+        log()
+    );
+    let hook_pull = dir.0.join("hook-pull");
+    write_exec(
+        &hook_pull,
+        &format!(
+            "#!/bin/sh\nexec {} \"$1\" \"$2\" --pull-gen 12\n",
+            shell_quote(&hook_exe().to_string_lossy())
+        ),
+    );
+    let publish = |event_id: &str, payload: &str| {
+        let output = std::process::Command::new(fixture_exe())
+            .args([
+                "publish",
+                core.to_str().unwrap(),
+                token_file.to_str().unwrap(),
+                &address,
+                "inject",
+                event_id,
+                payload,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "publish failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(response.get("Published").is_some(), "{response}");
+    };
+    let push_submitted = |event_id: &str| {
+        let output = std::process::Command::new(fixture_exe())
+            .args([
+                "status",
+                core.to_str().unwrap(),
+                token_file.to_str().unwrap(),
+                event_id,
+            ])
+            .output()
+            .unwrap();
+        output.status.success()
+            && serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .ok()
+                .is_some_and(|value| value["Status"]["delivery"]["delivery"] == "hook_submitted")
+    };
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &store);
+    let started = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        hook("SessionStart", session),
+    );
+    assert_eq!(started["status"], 0, "{started}");
+    assert_eq!(started["stdout"], "", "{started}");
+
+    publish("evt-real-push", "synthetic push payload");
+    let first = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": hook("UserPromptSubmit", session),
+    }));
+    assert_eq!(first["status"], 0, "{first}");
+    let first_out: serde_json::Value =
+        serde_json::from_str(first["stdout"].as_str().unwrap().trim()).unwrap();
+    let context = first_out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        context.starts_with("synthetic memory context\n\n"),
+        "{context}"
+    );
+    assert!(context.contains("synthetic push payload"), "{context}");
+    assert!(!context.contains("disabled"), "{context}");
+    assert!(
+        eventually(10_000, || push_submitted("evt-real-push")),
+        "{}",
+        log()
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let second = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": hook("UserPromptSubmit", session),
+    }));
+    assert_eq!(second["status"], 0, "{second}");
+    assert_eq!(second["stdout"], "", "deduplicated after flush: {second}");
+    let requests: Vec<serde_json::Value> = std::fs::read_to_string(&producer_log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    for request in &requests {
+        assert_eq!(request["protocol"], "bridge.pull.v1");
+        assert_eq!(request["mode"], "deliver");
+        assert_eq!(request["event"]["name"], "UserPromptSubmit");
+        assert_eq!(request["actor"]["address"], address);
+        assert_eq!(request["actor"]["harness"], "claude-code");
+        assert_eq!(request["actor"]["role"], "root");
+        assert_eq!(request["native"]["session_id"], session);
+        assert_eq!(request["native"]["hook_event_name"], "UserPromptSubmit");
+    }
+    assert!(requests[0].get("last_delivered").is_none(), "{requests:?}");
+    assert_eq!(requests[1]["last_delivered"]["cookie"], "synthetic-cookie");
+    assert_eq!(requests[1]["last_delivered"]["same_context"], true);
+    assert_eq!(
+        requests[0]["actor"]["context_gen"],
+        requests[1]["actor"]["context_gen"]
+    );
+
+    publish("evt-plain-push", "plain push payload");
+    let plain = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        hook("UserPromptSubmit", session),
+    );
+    assert_eq!(plain["status"], 0, "{plain}");
+    let plain_out: serde_json::Value =
+        serde_json::from_str(plain["stdout"].as_str().unwrap().trim()).unwrap();
+    let plain_context = plain_out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        plain_context.contains("plain push payload"),
+        "{plain_context}"
+    );
+    assert!(
+        !plain_context.contains("synthetic memory context"),
+        "{plain_context}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&producer_log)
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    assert!(
+        eventually(10_000, || push_submitted("evt-plain-push")),
+        "{}",
+        log()
+    );
+    assert!(!disabled_marker.exists(), "a disabled producer ran");
+
+    std::process::Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(daemon.wait().unwrap().success(), "{}", log());
+
+    let channel_dir2 = dir.0.join("ch2");
+    bridge_adapters::server::private_directory(&channel_dir2).unwrap();
+    let channel2 = channel_dir2.join("c.sock");
+    let core2 = dir.0.join("core2.sock");
+    let config_path2 = dir.0.join("bridge2.toml");
+    let config2 = format!(
+        r#"database = "{db}"
+socket = "{core}"
+[limits]
+max_admitted_events = 10
+[adapters]
+channel = "{channel}"
+host_id = "{HOST}"
+[[adapters.harnesses]]
+harness = "ClaudeCode"
+namespace = "claude-lab"
+inject = true
+message = true
+executable_markers = ["bridge-fixture"]
+"#,
+        db = dir.0.join("b2.db").display(),
+        core = core2.display(),
+        channel = channel2.display(),
+    );
+    std::fs::write(&config_path2, config2).unwrap();
+    let daemon_log2 = dir.0.join("daemon2.log");
+    let mut daemon2 = spawn_native_daemon(
+        &config_path2,
+        std::process::Stdio::from(std::fs::File::create(&daemon_log2).unwrap()),
+    );
+    let log2 = || std::fs::read_to_string(&daemon_log2).unwrap_or_default();
+    assert!(
+        eventually(10_000, || {
+            log2().contains("native_daemon_started") && channel2.exists() && core2.exists()
+        }),
+        "{}",
+        log2()
+    );
+    let started2 = harness.hook(
+        &channel2,
+        Harness::CLAUDE_CODE,
+        hook("SessionStart", session),
+    );
+    assert_eq!(started2["status"], 0, "{started2}");
+    let disabled_path = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": hook_pull,
+        "socket": &channel2,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": hook("UserPromptSubmit", session),
+    }));
+    assert_eq!(disabled_path["status"], 0, "{disabled_path}");
+    assert_eq!(disabled_path["stdout"], "", "{disabled_path}");
+    assert_eq!(
+        std::fs::read_to_string(&producer_log)
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    assert!(!disabled_marker.exists(), "a disabled producer ran");
+    std::process::Command::new("kill")
+        .args(["-TERM", &daemon2.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(daemon2.wait().unwrap().success(), "{}", log2());
+    harness.stop();
+}
+
+/// Opt-in cross-binary acceptance: the real Memory CLI answers a primary
+/// `SessionStart` through Bridge Pull, its synthetic task marker matches the
+/// legacy isolated brief exactly, and neither a plain hook nor a request without
+/// `native.cwd` falls back to direct or producer-directory context.
+#[test]
+#[ignore = "requires explicit BRIDGE_TEST_MEMORY absolute candidate path"]
+fn real_memory_cli_primary_session_start_matches_legacy_brief() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    const IDENTITY: [&str; 8] = [
+        "AGENT_RUN_LAUNCH_ID",
+        "AGENT_RUN_AGENT_ID",
+        "AGENT_RUN_EXECUTION_ID",
+        "AGENT_BRIDGE_SESSION_ID",
+        "BRIDGE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+        "AGENT_MEMORY_CONFIG",
+    ];
+    const TASK_MARKER: &str = "Synthetic Bridge pull acceptance task";
+
+    let memory = std::env::var_os("BRIDGE_TEST_MEMORY")
+        .expect("BRIDGE_TEST_MEMORY absolute candidate path required for ignored test");
+    let memory = std::path::PathBuf::from(memory);
+    assert!(memory.is_absolute(), "BRIDGE_TEST_MEMORY must be absolute");
+    let memory = memory.canonicalize().expect("BRIDGE_TEST_MEMORY exists");
+
+    let dir = TempDir::new("pm");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let private = |name: &str| {
+        let path = dir.0.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        path
+    };
+    let synthetic_home = private("home");
+    let setup_state = private("setup-state");
+    let bridge_state = private("bridge-state");
+    let legacy_state = private("legacy-state");
+    let legacy_search_state = private("legacy-search-state");
+    let legacy_grep_state = private("legacy-grep-state");
+    let socket_dir = private("memory-socket");
+    let store = private("store");
+    let workspace = private("atlas");
+    let service = dir.0.join("service.toml");
+    std::fs::write(&service, "").unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .current_dir(&workspace)
+            .args([
+                "-c",
+                "user.name=Memory Test",
+                "-c",
+                "user.email=memory@example.test",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .status()
+            .expect("git starts");
+        assert!(status.success(), "git {args:?} must succeed");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let memory_cmd = |cwd: &std::path::Path, state: &std::path::Path| {
+        let mut command = Command::new(&memory);
+        command
+            .current_dir(cwd)
+            .arg("--service-config")
+            .arg(&service)
+            .env("HOME", &synthetic_home)
+            .env("XDG_STATE_HOME", state)
+            .env("AGENT_MEMORY_HERMETIC", "1");
+        for key in IDENTITY {
+            command.env_remove(key);
+        }
+        command
+    };
+    let memory_hook =
+        |state: &std::path::Path, args: &[&str], input: &serde_json::Value| -> serde_json::Value {
+            let mut command = memory_cmd(&workspace, state);
+            command
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command.spawn().expect("legacy Memory hook starts");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "legacy Memory hook failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stderr.is_empty());
+            serde_json::from_slice(&output.stdout).expect("legacy Memory hook JSON")
+        };
+
+    let init = memory_cmd(&workspace, &setup_state)
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "memory init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    std::fs::create_dir(workspace.join("src")).unwrap();
+    std::fs::write(
+        workspace.join("src/lib.rs"),
+        "pub fn evaluate() {}\npub const LIMIT: u32 = 8;\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "Add fixture"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let build = memory_cmd(&workspace, &setup_state)
+        .args(["build", "--bm25"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "memory build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let socket = socket_dir.join("s");
+    let mut resident_command = memory_cmd(&workspace, &setup_state);
+    resident_command
+        .args(["serve", "--refresh-seconds", "1", "--socket"])
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let resident = ChildGuard::spawn(resident_command);
+    assert!(
+        eventually(10_000, || socket.exists()),
+        "Memory resident socket did not appear"
+    );
+    let mut mcp_command = memory_cmd(&workspace, &setup_state);
+    mcp_command
+        .args(["mcp", "--structured", "--socket"])
+        .arg(&socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut mcp = ChildGuard::spawn(mcp_command);
+    let added = {
+        let mut input = mcp.stdin.take().expect("MCP stdin");
+        let mut output = BufReader::new(mcp.stdout.take().expect("MCP stdout"));
+        let mut id = 0_u64;
+        let mut send =
+            |method: &str, params: serde_json::Value, reply: bool| -> serde_json::Value {
+                let request = if reply {
+                    id += 1;
+                    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+                } else {
+                    json!({"jsonrpc":"2.0","method":method,"params":params})
+                };
+                writeln!(input, "{request}").unwrap();
+                input.flush().unwrap();
+                if !reply {
+                    return serde_json::Value::Null;
+                }
+                let mut line = String::new();
+                output.read_line(&mut line).unwrap();
+                let response: serde_json::Value =
+                    serde_json::from_str(&line).expect("MCP response JSON");
+                assert_eq!(response["id"], id, "{response}");
+                response
+            };
+        let initialized = send(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "bridge-pull-acceptance", "version": "1"}
+            }),
+            true,
+        );
+        assert!(initialized.get("result").is_some(), "{initialized}");
+        send("notifications/initialized", json!({}), false);
+        send(
+            "tools/call",
+            json!({
+                "name": "memory_note_add",
+                "arguments": {
+                    "category": "task",
+                    "title": TASK_MARKER,
+                    "body": "Synthetic task marker for the Bridge Pull acceptance.",
+                    "fields": {"status": "in_progress"}
+                }
+            }),
+            true,
+        )
+    };
+    assert_ne!(added["result"]["isError"], true, "{added}");
+    assert_eq!(
+        added["result"]["structuredContent"]["action"], "added",
+        "{added}"
+    );
+    drop(mcp);
+    drop(resident);
+
+    let session = "ses-memory-pull";
+    let grep_session = "ses-memory-grep-first";
+    let cwd = workspace.to_string_lossy().into_owned();
+    let legacy_envelope = memory_hook(
+        &legacy_state,
+        &["hook", "context", "--host", "claude"],
+        &json!({
+            "cwd": cwd,
+            "session_id": session,
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "prompt": "synthetic prompt with no model"
+        }),
+    );
+    assert_eq!(
+        legacy_envelope["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    let legacy_context = legacy_envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("legacy brief context");
+    assert!(legacy_context.contains(TASK_MARKER), "{legacy_context}");
+    let legacy_search_envelope = memory_hook(
+        &legacy_search_state,
+        &["hook", "search", "--host", "claude"],
+        &json!({
+            "cwd": cwd,
+            "session_id": session,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "rg -n 'fn evaluate' src"}
+        }),
+    );
+    assert_eq!(
+        legacy_search_envelope["hookSpecificOutput"]["hookEventName"],
+        "PreToolUse"
+    );
+    let legacy_hint = legacy_search_envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("legacy search hint")
+        .to_owned();
+    assert!(legacy_hint.starts_with("Memory · atlas:"), "{legacy_hint}");
+    assert!(legacy_hint.contains("memory_search"), "{legacy_hint}");
+    let legacy_grep_envelope = memory_hook(
+        &legacy_grep_state,
+        &["hook", "search", "--host", "claude"],
+        &json!({
+            "cwd": cwd,
+            "session_id": grep_session,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Grep",
+            "tool_input": {"pattern": "LIMIT", "path": "src/lib.rs", "output_mode": "content"}
+        }),
+    );
+    assert_eq!(
+        legacy_grep_envelope["hookSpecificOutput"]["hookEventName"],
+        "PreToolUse"
+    );
+    let legacy_grep_hint = legacy_grep_envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("legacy Grep search hint")
+        .to_owned();
+    assert!(
+        legacy_grep_hint.starts_with("Memory · atlas:"),
+        "{legacy_grep_hint}"
+    );
+    assert!(
+        legacy_grep_hint.contains("memory_search"),
+        "{legacy_grep_hint}"
+    );
+    assert!(
+        legacy_grep_hint.contains("memory_show"),
+        "{legacy_grep_hint}"
+    );
+
+    let pull_config = dir.0.join("pull.toml");
+    let pull_text = format!(
+        r#"version = 1
+deliver_generations = [12]
+budget_bytes = 16384
+[harness.claude-code]
+events = ["SessionStart", "PreToolUse"]
+host_timeout_ms = {{ SessionStart = 6500, PreToolUse = 6500 }}
+[[producer]]
+name = "memory"
+order = 10
+events = ["SessionStart"]
+fields = ["session_id", "hook_event_name", "cwd", "source"]
+deadline_ms = 2500
+max_bytes = 16384
+argv.claude-code = ["{memory}", "--service-config", "{service}", "hook", "bridge-pull", "--host", "claude"]
+[[producer]]
+name = "search"
+order = 20
+events = ["PreToolUse"]
+roles = ["root"]
+tool_projection = "search_v1"
+tools.claude-code = ["Bash", "Grep"]
+fields = ["session_id", "hook_event_name", "cwd", "tool_name", "agent_id", "agent_transcript_path"]
+deadline_ms = 2500
+max_bytes = 16384
+argv.claude-code = ["{memory}", "--service-config", "{service}", "hook", "bridge-pull", "--host", "claude"]
+"#,
+        memory = memory.display(),
+        service = service.display(),
+    );
+    std::fs::write(&pull_config, pull_text).unwrap();
+    std::fs::set_permissions(&pull_config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let channel_dir = dir.0.join("ch");
+    bridge_adapters::server::private_directory(&channel_dir).unwrap();
+    let channel = channel_dir.join("c.sock");
+    let core = dir.0.join("core.sock");
+    let config_path = dir.0.join("bridge.toml");
+    let config = format!(
+        r#"database = "{db}"
+socket = "{core}"
+[limits]
+max_admitted_events = 10
+[pull]
+config = "{pull_config}"
+[adapters]
+channel = "{channel}"
+host_id = "{HOST}"
+[[adapters.harnesses]]
+harness = "ClaudeCode"
+namespace = "claude-lab"
+inject = true
+message = true
+executable_markers = ["bridge-fixture"]
+"#,
+        db = dir.0.join("b.db").display(),
+        core = core.display(),
+        channel = channel.display(),
+        pull_config = pull_config.display(),
+    );
+    std::fs::write(&config_path, config).unwrap();
+    let daemon_log = dir.0.join("daemon.log");
+    let mut daemon = spawn_native_daemon(
+        &config_path,
+        Stdio::from(std::fs::File::create(&daemon_log).unwrap()),
+    );
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    assert!(
+        eventually(10_000, || {
+            log().contains("native_daemon_started") && channel.exists() && core.exists()
+        }),
+        "{}",
+        log()
+    );
+    let hook_pull = dir.0.join("hook-pull");
+    let unset: String = IDENTITY
+        .iter()
+        .map(|key| format!("{key} "))
+        .collect::<String>();
+    let script = format!(
+        "#!/bin/sh\nunset {unset}\nexport HOME={} XDG_STATE_HOME={} AGENT_MEMORY_HERMETIC=1\nexec {} \"$1\" \"$2\" --pull-gen 12\n",
+        shell_quote(&synthetic_home.to_string_lossy()),
+        shell_quote(&bridge_state.to_string_lossy()),
+        shell_quote(&hook_exe().to_string_lossy()),
+    );
+    std::fs::write(&hook_pull, script).unwrap();
+    std::fs::set_permissions(&hook_pull, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &store);
+    let first = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": {
+            "hook_event_name": "SessionStart",
+            "session_id": session,
+            "cwd": cwd,
+            "source": "startup"
+        }
+    }));
+    assert_eq!(first["status"], 0, "{first}");
+    let first_stdout = first["stdout"].as_str().unwrap().trim_end();
+    assert!(!first_stdout.contains('\n'), "one envelope: {first_stdout}");
+    let primary: serde_json::Value = serde_json::from_str(first_stdout).unwrap();
+    assert_eq!(primary.as_object().unwrap().len(), 1, "{primary}");
+    assert_eq!(
+        primary["hookSpecificOutput"]["hookEventName"], "SessionStart",
+        "{primary}"
+    );
+    let context = primary["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("primary brief context");
+    assert!(context.contains(TASK_MARKER), "{context}");
+    assert!(
+        context.contains("Project memory brief — atlas"),
+        "{context}"
+    );
+    assert_eq!(context, legacy_context, "primary pull differs from legacy");
+
+    let plain = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "ses-plain-no-fallback",
+            "cwd": cwd,
+            "source": "startup"
+        }),
+    );
+    assert_eq!(plain["status"], 0, "{plain}");
+    assert_eq!(plain["stdout"], "", "no direct fallback: {plain}");
+
+    let no_cwd = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": {
+            "hook_event_name": "SessionStart",
+            "session_id": "ses-no-cwd-fallback",
+            "source": "startup"
+        }
+    }));
+    assert_eq!(no_cwd["status"], 0, "{no_cwd}");
+    assert_eq!(no_cwd["stdout"], "", "no cwd fallback: {no_cwd}");
+    assert!(
+        eventually(5_000, || log().contains("\"code\":\"unavailable\"")),
+        "{}",
+        log()
+    );
+
+    let nudge_payload = |tool: &str, call: &str, input: serde_json::Value| {
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": session,
+            "cwd": cwd,
+            "tool_use_id": call,
+            "tool_name": tool,
+            "tool_input": input
+        })
+    };
+    let grep_command = json!({"command": "rg -n 'fn evaluate' src"});
+    let first_nudge = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": nudge_payload("Bash", "call-bash-nudge", grep_command.clone())
+    }));
+    assert_eq!(first_nudge["status"], 0, "{first_nudge}");
+    let nudge_stdout = first_nudge["stdout"].as_str().unwrap().trim_end();
+    assert!(!nudge_stdout.contains('\n'), "one envelope: {nudge_stdout}");
+    let nudge_envelope: serde_json::Value = serde_json::from_str(nudge_stdout).unwrap();
+    assert_eq!(
+        nudge_envelope.as_object().unwrap().len(),
+        1,
+        "{nudge_envelope}"
+    );
+    assert_eq!(
+        nudge_envelope["hookSpecificOutput"]["hookEventName"], "PreToolUse",
+        "{nudge_envelope}"
+    );
+    let hint = nudge_envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("projected hint");
+    assert!(hint.contains("Memory · atlas:"), "{hint}");
+    assert!(hint.contains("memory_search"), "{hint}");
+    assert_eq!(
+        hint, legacy_hint,
+        "projected hint differs from legacy search"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let repeat = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": nudge_payload(
+            "Grep",
+            "call-grep-nudge",
+            json!({"pattern": "LIMIT", "path": "src/lib.rs", "output_mode": "content"})
+        )
+    }));
+    assert_eq!(repeat["status"], 0, "{repeat}");
+    assert_eq!(
+        repeat["stdout"], "",
+        "other tool must stay suppressed: {repeat}"
+    );
+    let pull_codes = || -> Vec<String> {
+        log()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|value| {
+                value["event"] == "PreToolUse"
+                    && value["producer"] == "search"
+                    && value.get("code").is_some()
+            })
+            .filter_map(|value| value["code"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert!(
+        eventually(5_000, || {
+            pull_codes().iter().map(String::as_str).collect::<Vec<_>>() == ["ok", "empty"]
+        }),
+        "{}",
+        log()
+    );
+
+    let grep_bound = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": grep_session,
+            "cwd": cwd,
+            "source": "startup"
+        }),
+    );
+    assert_eq!(grep_bound["status"], 0, "{grep_bound}");
+    assert_eq!(grep_bound["stdout"], "", "{grep_bound}");
+    let first_grep = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": {
+            "hook_event_name": "PreToolUse",
+            "session_id": grep_session,
+            "cwd": cwd,
+            "tool_use_id": "call-grep-first",
+            "tool_name": "Grep",
+            "tool_input": {"pattern": "LIMIT", "path": "src/lib.rs", "output_mode": "content"}
+        }
+    }));
+    assert_eq!(first_grep["status"], 0, "{first_grep}");
+    let grep_stdout = first_grep["stdout"].as_str().unwrap().trim_end();
+    assert!(!grep_stdout.contains('\n'), "one envelope: {grep_stdout}");
+    let grep_envelope: serde_json::Value = serde_json::from_str(grep_stdout).unwrap();
+    assert_eq!(
+        grep_envelope.as_object().unwrap().len(),
+        1,
+        "{grep_envelope}"
+    );
+    assert_eq!(
+        grep_envelope["hookSpecificOutput"]["hookEventName"], "PreToolUse",
+        "{grep_envelope}"
+    );
+    let grep_hint = grep_envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("projected Grep hint");
+    assert!(grep_hint.contains("Memory · atlas:"), "{grep_hint}");
+    assert!(grep_hint.contains("memory_search"), "{grep_hint}");
+    assert_eq!(
+        grep_hint, legacy_grep_hint,
+        "projected Grep hint differs from legacy search"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let grep_repeat = harness.cmd(json!({
+        "cmd": "hook",
+        "bin": &hook_pull,
+        "socket": &channel,
+        "harness": Harness::CLAUDE_CODE.as_str(),
+        "payload": {
+            "hook_event_name": "PreToolUse",
+            "session_id": grep_session,
+            "cwd": cwd,
+            "tool_use_id": "call-bash-after-grep",
+            "tool_name": "Bash",
+            "tool_input": grep_command.clone()
+        }
+    }));
+    assert_eq!(grep_repeat["status"], 0, "{grep_repeat}");
+    assert_eq!(
+        grep_repeat["stdout"], "",
+        "Bash must stay suppressed after Grep: {grep_repeat}"
+    );
+    assert!(
+        eventually(5_000, || {
+            pull_codes().iter().map(String::as_str).collect::<Vec<_>>()
+                == ["ok", "empty", "ok", "empty"]
+        }),
+        "{}",
+        log()
+    );
+
+    let negative_session = "ses-memory-negative";
+    let bound = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": negative_session,
+            "cwd": cwd,
+            "source": "startup"
+        }),
+    );
+    assert_eq!(bound["status"], 0, "{bound}");
+    assert_eq!(bound["stdout"], "", "{bound}");
+    let negative_payload = |extra: serde_json::Value| {
+        let mut payload = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": negative_session,
+            "cwd": cwd,
+            "tool_use_id": "call-negative",
+            "tool_name": "Bash",
+            "tool_input": grep_command.clone()
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        payload
+    };
+    for extra in [
+        json!({"tool_use_id": "call-missing", "tool_input": {}}),
+        json!({"tool_use_id": "call-invalid", "tool_input": {"command": 7}}),
+        json!({"tool_use_id": "   "}),
+        json!({"tool_use_id": "call-child", "agent_id": "child-1"}),
+        json!({"tool_use_id": "call-child-transcript", "agent_transcript_path": "/synthetic/child.jsonl"}),
+    ] {
+        let reply = harness.cmd(json!({
+            "cmd": "hook",
+            "bin": &hook_pull,
+            "socket": &channel,
+            "harness": Harness::CLAUDE_CODE.as_str(),
+            "payload": negative_payload(extra)
+        }));
+        assert_eq!(reply["status"], 0, "{reply}");
+        let stdout = reply["stdout"].as_str().unwrap_or_default().trim();
+        if !stdout.is_empty() {
+            let value: serde_json::Value =
+                serde_json::from_str(stdout).unwrap_or(serde_json::Value::Null);
+            assert!(
+                value.get("hookSpecificOutput").is_none(),
+                "unexpected hook output: {reply}"
+            );
+        }
+        assert!(!stdout.contains("Memory · atlas:"), "{reply}");
+        assert!(!stdout.contains("memory_search"), "{reply}");
+    }
+
+    std::process::Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(daemon.wait().unwrap().success(), "{}", log());
+    harness.stop();
+}
+
+/// Opt-in cross-binary acceptance: the real agent-quota hook bridge-pull
+/// answers primary `UserPromptSubmit` through real Bridge Pull with an isolated
+/// synthetic quota socket, then proves flushed suppression, changed-quota
+/// delivery, one outage notice, and recovery.
+#[test]
+#[ignore = "requires explicit BRIDGE_TEST_QUOTA absolute candidate path"]
+fn real_quota_cli_prompt_submit_delivers_suppresses_outage_and_recovers() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+
+    const IDENTITY: [&str; 9] = [
+        "AGENT_RUN_LAUNCH_ID",
+        "AGENT_RUN_AGENT_ID",
+        "AGENT_RUN_EXECUTION_ID",
+        "AGENT_BRIDGE_SESSION_ID",
+        "BRIDGE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+        "AGENT_QUOTA_SOCKET",
+        "AGENT_QUOTA_HOME",
+    ];
+    const SESSION: &str = "ses-quota-pull";
+
+    let quota = std::env::var_os("BRIDGE_TEST_QUOTA")
+        .expect("BRIDGE_TEST_QUOTA absolute candidate path required for ignored test");
+    let quota = std::path::PathBuf::from(quota);
+    assert!(quota.is_absolute(), "BRIDGE_TEST_QUOTA must be absolute");
+    let quota = quota.canonicalize().expect("BRIDGE_TEST_QUOTA exists");
+
+    let dir = TempDir::new("pq");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let private = |name: &str| {
+        let path = dir.0.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        path
+    };
+    let synthetic_home = private("home");
+    let quota_state = private("quota-state");
+    let store = private("store");
+    let socket = dir.0.join("q.sock");
+    let pace_reply = |remaining: f64| {
+        let window = json!({
+            "window": "five_hour", "label": "5h", "scope": "shared",
+            "pace_state": "steady", "reason_code": "on_pace",
+            "remaining_percent": remaining, "effective_remaining_percent": remaining,
+            "reserve_adjusted": false, "last_remaining_percent": remaining,
+            "reset_at": 2000.0, "observed_at": 990.0, "valid_until": 1900.0,
+            "period_seconds": 18000.0, "period_basis": "standard", "time_share": 0.1,
+            "even_remaining_percent": 10.0, "pace_ratio": remaining / 10.0,
+            "surplus_pp": remaining - 10.0, "burn_percent_per_hour": null,
+            "projected_left_pp": null, "projection_status": "insufficient_history",
+            "decision_basis": "balance_only", "runout_at": null, "base_score": 1.0
+        });
+        json!({
+            "version": 1,
+            "result": {
+                "schema_version": 1, "pace_policy_version": 1,
+                "source_epoch": "e", "revision": 1, "config_revision": "c",
+                "priority_revision": 0, "evaluated_at": 1000.0, "reevaluate_at": 1300.0,
+                "coverage": {"state": "complete", "incomplete": false},
+                "providers": [{
+                    "provider": "codex", "score": 1.0, "pace_state": "steady",
+                    "eligibility": "eligible",
+                    "models": [{
+                        "model": "gpt", "native_model": "gpt", "pace_state": "steady",
+                        "eligibility": "eligible", "reason_code": "on_pace",
+                        "base_score": 1.0, "effective_multiplier": 1.0,
+                        "effective_score": 1.0, "binding_window": window.clone(),
+                        "valid_until": 1300.0, "reserve": null, "priority_expires_at": null,
+                        "evidence": "fresh", "newest_observed_at": 990.0,
+                        "windows": [window]
+                    }]
+                }]
+            }
+        })
+    };
+    let bind_quota = || {
+        let listener = UnixListener::bind(&socket).expect("synthetic quota bind");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        listener
+    };
+    let serve_quota = |listener: UnixListener, replies: Vec<serde_json::Value>| {
+        std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().expect("synthetic quota accept");
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().expect("quota stream clone"))
+                    .read_line(&mut line)
+                    .expect("synthetic quota request read");
+                let request: serde_json::Value =
+                    serde_json::from_str(&line).expect("synthetic quota request JSON");
+                assert_eq!(request["version"], 1, "{request}");
+                assert_eq!(request["method"], "pace_capacity", "{request}");
+                writeln!(stream, "{reply}").expect("synthetic quota reply write");
+                stream.flush().expect("synthetic quota reply flush");
+            }
+        })
+    };
+    let join_quota = |handle: std::thread::JoinHandle<()>| {
+        if let Err(panic) = handle.join() {
+            std::panic::resume_unwind(panic);
+        }
+    };
+    let pull_text = format!(
+        r#"version = 1
+deliver_generations = [12]
+budget_bytes = 8192
+[harness.claude-code]
+events = ["UserPromptSubmit"]
+host_timeout_ms = {{ UserPromptSubmit = 4000 }}
+[[producer]]
+name = "quota"
+order = 10
+events = ["UserPromptSubmit"]
+roles = ["root"]
+fields = ["session_id", "hook_event_name"]
+deadline_ms = 1000
+max_bytes = 4096
+argv.claude-code = ["{quota}", "hook", "bridge-pull", "--host", "claude", "--socket", "{socket}"]
+"#,
+        quota = quota.display(),
+        socket = socket.display(),
+    );
+    let (mut daemon, channel, daemon_log) =
+        start_real_pull_daemon(&dir, Harness::CLAUDE_CODE, &pull_text);
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    let hook_pull = write_pull_hook_wrapper(&dir.0, &synthetic_home, &quota_state, &IDENTITY);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &store);
+    let bound = harness.hook(
+        &channel,
+        Harness::CLAUDE_CODE,
+        hook("SessionStart", SESSION),
+    );
+    assert_eq!(bound["status"], 0, "{bound}");
+    assert_eq!(bound["stdout"], "", "{bound}");
+    let mut pull = |payload: serde_json::Value| {
+        harness.cmd(json!({
+            "cmd": "hook",
+            "bin": &hook_pull,
+            "socket": &channel,
+            "harness": Harness::CLAUDE_CODE.as_str(),
+            "payload": payload
+        }))
+    };
+    let context = |reply: &serde_json::Value| -> String {
+        assert_eq!(reply["status"], 0, "{reply}");
+        let stdout = reply["stdout"].as_str().unwrap_or_default().trim_end();
+        assert!(!stdout.contains('\n'), "one envelope: {stdout}");
+        let envelope: serde_json::Value =
+            serde_json::from_str(stdout).expect("quota hook envelope JSON");
+        assert_eq!(envelope.as_object().unwrap().len(), 1, "{envelope}");
+        assert_eq!(
+            envelope["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit",
+            "{envelope}"
+        );
+        envelope["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("quota context")
+            .to_owned()
+    };
+
+    let server = serve_quota(
+        bind_quota(),
+        vec![
+            pace_reply(63.0),
+            pace_reply(63.0),
+            pace_reply(70.0),
+            pace_reply(70.0),
+        ],
+    );
+    let first = pull(hook("UserPromptSubmit", SESSION));
+    let first_context = context(&first);
+    assert!(first_context.contains("steady 5h 63%"), "{first_context}");
+    std::thread::sleep(Duration::from_millis(100));
+    let suppressed = pull(hook("UserPromptSubmit", SESSION));
+    assert_eq!(suppressed["status"], 0, "{suppressed}");
+    assert_eq!(
+        suppressed["stdout"], "",
+        "suppressed after verified flush: {suppressed}"
+    );
+    let changed = pull(hook("UserPromptSubmit", SESSION));
+    let changed_context = context(&changed);
+    assert!(
+        changed_context.contains("steady 5h 70%"),
+        "{changed_context}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let changed_suppressed = pull(hook("UserPromptSubmit", SESSION));
+    assert_eq!(changed_suppressed["status"], 0, "{changed_suppressed}");
+    assert_eq!(
+        changed_suppressed["stdout"], "",
+        "changed quota repeats suppressed: {changed_suppressed}"
+    );
+    join_quota(server);
+    std::fs::remove_file(&socket).unwrap();
+
+    let outage = pull(hook("UserPromptSubmit", SESSION));
+    let outage_context = context(&outage);
+    assert!(
+        outage_context.starts_with("Quota unavailable since "),
+        "{outage_context}"
+    );
+    assert!(
+        outage_context.ends_with('Z') && !outage_context.contains('\n'),
+        "{outage_context}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let outage_suppressed = pull(hook("UserPromptSubmit", SESSION));
+    assert_eq!(outage_suppressed["status"], 0, "{outage_suppressed}");
+    assert_eq!(
+        outage_suppressed["stdout"], "",
+        "outage repeats suppressed: {outage_suppressed}"
+    );
+
+    let server = serve_quota(bind_quota(), vec![pace_reply(70.0)]);
+    let recovered = pull(hook("UserPromptSubmit", SESSION));
+    let recovered_context = context(&recovered);
+    assert!(
+        recovered_context.contains("steady 5h 70%"),
+        "{recovered_context}"
+    );
+    join_quota(server);
+    let pull_codes = || -> Vec<String> {
+        log()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|value| {
+                value["event"] == "UserPromptSubmit"
+                    && value["producer"] == "quota"
+                    && value.get("code").is_some()
+            })
+            .filter_map(|value| value["code"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert!(
+        eventually(5_000, || {
+            pull_codes().iter().map(String::as_str).collect::<Vec<_>>()
+                == ["ok", "empty", "ok", "empty", "ok", "empty", "ok"]
+        }),
+        "{}",
+        log()
+    );
+    std::process::Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(daemon.wait().unwrap().success(), "{}", log());
+    harness.stop();
+}
+
+/// Run-owned opt-in cross-binary acceptance: real `agent-run --home` answers
+/// active root `UserPromptSubmit` context through real Bridge Pull, the first
+/// context names the active agent and is suppressed after verified flush, a
+/// root context reset re-emits it, and the pass marker prints only on success.
+#[test]
+#[ignore = "requires Run-owned BRIDGE_TEST_RUN synthetic active-agent fixture"]
+fn real_run_cli_context_via_pull() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const IDENTITY: [&str; 12] = [
+        "AGENT_RUN_HOME",
+        "AGENT_RUN_CONTEXT_TEST_BINARY",
+        "AGENT_RUN_LAUNCH_ID",
+        "AGENT_RUN_AGENT_ID",
+        "AGENT_RUN_EXECUTION_ID",
+        "AGENT_RUN_WORKER_TOKEN",
+        "AGENT_RUN_SYSTEM_WRITER_SOCKET",
+        "AGENT_RUN_SYSTEM_OPERATOR_SOCKET",
+        "AGENT_BRIDGE_SESSION_ID",
+        "BRIDGE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+    ];
+    let run = std::env::var_os("BRIDGE_TEST_RUN")
+        .expect("BRIDGE_TEST_RUN absolute candidate path required for ignored test");
+    let run = std::path::PathBuf::from(run);
+    assert!(run.is_absolute(), "BRIDGE_TEST_RUN must be absolute");
+    let run = run.canonicalize().expect("BRIDGE_TEST_RUN exists");
+    let run_home = std::env::var_os("BRIDGE_TEST_RUN_HOME")
+        .expect("BRIDGE_TEST_RUN_HOME absolute synthetic home required");
+    let run_home = std::path::PathBuf::from(run_home);
+    assert!(
+        run_home.is_absolute(),
+        "BRIDGE_TEST_RUN_HOME must be absolute"
+    );
+    let run_home = run_home
+        .canonicalize()
+        .expect("BRIDGE_TEST_RUN_HOME exists");
+    assert!(
+        run_home.is_dir(),
+        "BRIDGE_TEST_RUN_HOME must be a directory"
+    );
+    let session =
+        std::env::var("BRIDGE_TEST_RUN_SESSION").expect("BRIDGE_TEST_RUN_SESSION required");
+    assert!(
+        !session.trim().is_empty(),
+        "BRIDGE_TEST_RUN_SESSION must be nonempty"
+    );
+    let agent = std::env::var("BRIDGE_TEST_RUN_AGENT").expect("BRIDGE_TEST_RUN_AGENT required");
+    assert!(
+        !agent.trim().is_empty(),
+        "BRIDGE_TEST_RUN_AGENT must be nonempty"
+    );
+    let harness_name =
+        std::env::var("BRIDGE_TEST_RUN_HARNESS").expect("BRIDGE_TEST_RUN_HARNESS required");
+    let (harness_kind, transport) = match harness_name.as_str() {
+        "claude-code" => (Harness::CLAUDE_CODE, "claude_uds"),
+        "codex" => (Harness::CODEX, "codex_queue"),
+        other => panic!("BRIDGE_TEST_RUN_HARNESS must be claude-code or codex, got {other}"),
+    };
+
+    let dir = TempDir::new("pr");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let private = |name: &str| {
+        let path = dir.0.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        path
+    };
+    let synthetic_home = private("home");
+    let run_state = private("run-state");
+    let store = private("store");
+    let harness_key = harness_kind.as_str();
+    let pull_text = format!(
+        r#"version = 1
+deliver_generations = [12]
+budget_bytes = 16384
+[harness.{harness_key}]
+events = ["UserPromptSubmit"]
+host_timeout_ms = {{ UserPromptSubmit = 6500 }}
+[[producer]]
+name = "run"
+order = 10
+events = ["UserPromptSubmit"]
+roles = ["root"]
+fields = ["session_id", "hook_event_name"]
+deadline_ms = 2500
+max_bytes = 16384
+argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--transport", "{transport}"]
+"#,
+        run = run.display(),
+        home = run_home.display(),
+    );
+    let (mut daemon, channel, daemon_log) = start_real_pull_daemon(&dir, harness_kind, &pull_text);
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    let hook_pull = write_pull_hook_wrapper(&dir.0, &synthetic_home, &run_state, &IDENTITY);
+    let mut harness = Harnessed::start(harness_kind, &store);
+    let bound = harness.hook(
+        &channel,
+        harness_kind,
+        hook("SessionStart", session.as_str()),
+    );
+    assert_eq!(bound["status"], 0, "{bound}");
+    assert_eq!(bound["stdout"], "", "{bound}");
+    let context = |reply: &serde_json::Value| -> String {
+        assert_eq!(reply["status"], 0, "{reply}");
+        let stdout = reply["stdout"].as_str().unwrap_or_default().trim_end();
+        assert!(!stdout.contains('\n'), "one envelope: {stdout}");
+        let envelope: serde_json::Value =
+            serde_json::from_str(stdout).expect("Run hook envelope JSON");
+        assert_eq!(envelope.as_object().unwrap().len(), 1, "{envelope}");
+        assert_eq!(
+            envelope["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit",
+            "{envelope}"
+        );
+        envelope["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("Run context")
+            .to_owned()
+    };
+
+    let first = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        hook("UserPromptSubmit", session.as_str()),
+    );
+    let first_context = context(&first);
+    assert!(
+        first_context.contains("Active agents (1)"),
+        "{first_context}"
+    );
+    assert!(first_context.contains(&agent), "{first_context}");
+    std::thread::sleep(Duration::from_millis(100));
+    let suppressed = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        hook("UserPromptSubmit", session.as_str()),
+    );
+    assert_eq!(suppressed["status"], 0, "{suppressed}");
+    assert_eq!(
+        suppressed["stdout"], "",
+        "unchanged context suppressed after verified flush: {suppressed}"
+    );
+    let reset = harness.hook(
+        &channel,
+        harness_kind,
+        hook("SessionStart", session.as_str()),
+    );
+    assert_eq!(reset["status"], 0, "{reset}");
+    assert_eq!(reset["stdout"], "", "{reset}");
+    let reemitted = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        hook("UserPromptSubmit", session.as_str()),
+    );
+    let reemitted_context = context(&reemitted);
+    assert!(
+        reemitted_context.contains("Active agents (1)"),
+        "{reemitted_context}"
+    );
+    assert!(reemitted_context.contains(&agent), "{reemitted_context}");
+    let pull_codes = || -> Vec<String> {
+        log()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|value| {
+                value["event"] == "UserPromptSubmit"
+                    && value["producer"] == "run"
+                    && value.get("code").is_some()
+            })
+            .filter_map(|value| value["code"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert!(
+        eventually(5_000, || {
+            pull_codes().iter().map(String::as_str).collect::<Vec<_>>() == ["ok", "empty", "ok"]
+        }),
+        "{}",
+        log()
+    );
+    std::process::Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(daemon.wait().unwrap().success(), "{}", log());
+    harness.stop();
+    println!("BRIDGE_RUN_CONTEXT_PASS");
+}
+
+/// Run-owned opt-in cross-binary bind acceptance: a failed/uncertain receipt
+/// naming a different unbound agent only in `tool_input` does not bind or
+/// confirm, an ambiguous `BatchOutcomeUnknown` batch receipt with a
+/// contradictory text mirror does not confirm, and a large exact
+/// `mcp__agent-run__start` `structuredContent` `{agent_id,sequence}` receipt
+/// binds the expected unbound agent through PostToolUse without echoing raw
+/// task input, its large marker, or unrelated values.
+#[test]
+#[ignore = "requires Run-owned BRIDGE_TEST_RUN synthetic unbound-agent fixture"]
+fn real_run_bind_via_pull() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const IDENTITY: [&str; 12] = [
+        "AGENT_RUN_HOME",
+        "AGENT_RUN_CONTEXT_TEST_BINARY",
+        "AGENT_RUN_LAUNCH_ID",
+        "AGENT_RUN_AGENT_ID",
+        "AGENT_RUN_EXECUTION_ID",
+        "AGENT_RUN_WORKER_TOKEN",
+        "AGENT_RUN_SYSTEM_WRITER_SOCKET",
+        "AGENT_RUN_SYSTEM_OPERATOR_SOCKET",
+        "AGENT_BRIDGE_SESSION_ID",
+        "BRIDGE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+    ];
+    const ORIGINAL_TASK: &str = "SYNTHETIC_ORIGINAL_TASK_INPUT_SENTINEL_71";
+    const UNRELATED: &str = "SYNTHETIC_UNRELATED_TOOL_RESPONSE_SENTINEL_72";
+    const LARGE_TASK_MARKER: &str = "SYNTHETIC_LARGE_TASK_MARKER_73";
+
+    let absolute_path = |name: &str| -> std::path::PathBuf {
+        let value = std::env::var_os(name)
+            .unwrap_or_else(|| panic!("{name} absolute path required for ignored test"));
+        let path = std::path::PathBuf::from(value);
+        assert!(path.is_absolute(), "{name} must be absolute");
+        path.canonicalize()
+            .unwrap_or_else(|_| panic!("{name} exists"))
+    };
+    let text = |name: &str| -> String {
+        let value = std::env::var(name).unwrap_or_else(|_| panic!("{name} required"));
+        assert!(!value.trim().is_empty(), "{name} must be nonempty");
+        value
+    };
+    let run = absolute_path("BRIDGE_TEST_RUN");
+    let run_home = absolute_path("BRIDGE_TEST_RUN_HOME");
+    assert!(
+        run_home.is_dir(),
+        "BRIDGE_TEST_RUN_HOME must be a directory"
+    );
+    let session = text("BRIDGE_TEST_RUN_SESSION");
+    let agent = text("BRIDGE_TEST_RUN_AGENT");
+    let uncertain_agent = text("BRIDGE_TEST_RUN_UNCERTAIN_AGENT");
+    assert_ne!(
+        agent, uncertain_agent,
+        "uncertain and expected agents must differ"
+    );
+    let harness_name = text("BRIDGE_TEST_RUN_HARNESS");
+    let (harness_kind, transport) = match harness_name.as_str() {
+        "claude-code" => (Harness::CLAUDE_CODE, "claude_uds"),
+        "codex" => (Harness::CODEX, "codex_queue"),
+        other => panic!("BRIDGE_TEST_RUN_HARNESS must be claude-code or codex, got {other}"),
+    };
+    let sequence: u64 = text("BRIDGE_TEST_RUN_SEQUENCE")
+        .parse()
+        .expect("BRIDGE_TEST_RUN_SEQUENCE must be decimal");
+    assert!(sequence > 0, "BRIDGE_TEST_RUN_SEQUENCE must be positive");
+
+    let dir = TempDir::new("rb");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let private = |name: &str| {
+        let path = dir.0.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        path
+    };
+    let synthetic_home = private("home");
+    let run_state = private("run-state");
+    let store = private("store");
+    let harness_key = harness_kind.as_str();
+    let pull_text = format!(
+        r#"version = 1
+deliver_generations = [12]
+budget_bytes = 16384
+[harness.{harness_key}]
+events = ["PostToolUse"]
+host_timeout_ms = {{ PostToolUse = 6500 }}
+[[producer]]
+name = "run-bind"
+order = 10
+events = ["PostToolUse"]
+roles = ["root"]
+tool_projection = "run_bind_v1"
+tools.{harness_key} = ["mcp__agent-run__start", "mcp__agent-run__start_batch"]
+fields = ["session_id", "hook_event_name", "tool_name", "tool_use_id", "turn_id"]
+deadline_ms = 2500
+max_bytes = 16384
+argv.{harness_key} = ["{run}", "--home", "{home}", "hook", "bridge-pull", "--transport", "{transport}"]
+"#,
+        run = run.display(),
+        home = run_home.display(),
+    );
+    let (mut daemon, channel, daemon_log) = start_real_pull_daemon(&dir, harness_kind, &pull_text);
+    let log = || std::fs::read_to_string(&daemon_log).unwrap_or_default();
+    let hook_pull = write_pull_hook_wrapper(&dir.0, &synthetic_home, &run_state, &IDENTITY);
+    let mut harness = Harnessed::start(harness_kind, &store);
+    let bound = harness.hook(
+        &channel,
+        harness_kind,
+        hook("SessionStart", session.as_str()),
+    );
+    assert_eq!(bound["status"], 0, "{bound}");
+    assert_eq!(bound["stdout"], "", "{bound}");
+
+    let no_leaks = |label: &str, reply: &serde_json::Value| {
+        let stdout = reply["stdout"].as_str().unwrap_or_default();
+        let stderr = reply["stderr"].as_str().unwrap_or_default();
+        for value in [
+            ORIGINAL_TASK,
+            UNRELATED,
+            LARGE_TASK_MARKER,
+            uncertain_agent.as_str(),
+        ] {
+            assert!(
+                !stdout.contains(value),
+                "{label} stdout leaked {value}: {reply}"
+            );
+            assert!(
+                !stderr.contains(value),
+                "{label} stderr leaked {value}: {reply}"
+            );
+        }
+    };
+
+    let uncertain_payload = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": session,
+        "turn_id": "turn-bind-uncertain",
+        "tool_use_id": "call-bind-uncertain",
+        "tool_name": "mcp__agent-run__start",
+        "tool_input": {
+            "task": ORIGINAL_TASK,
+            "agent_id": uncertain_agent,
+            "sequence": 1,
+            "unrelated": UNRELATED
+        },
+        "tool_response": {
+            "content": [{"type": "text", "text": UNRELATED}],
+            "isError": true
+        }
+    });
+    let uncertain = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        uncertain_payload,
+    );
+    assert_eq!(uncertain["status"], 0, "{uncertain}");
+    no_leaks("uncertain", &uncertain);
+    let uncertain_stdout = uncertain["stdout"].as_str().unwrap_or_default().trim_end();
+    assert!(
+        !uncertain_stdout.contains("is bound"),
+        "uncertain receipt must not confirm: {uncertain}"
+    );
+    if !uncertain_stdout.is_empty() {
+        let envelope: serde_json::Value =
+            serde_json::from_str(uncertain_stdout).expect("uncertain bind output envelope");
+        assert_eq!(envelope.as_object().unwrap().len(), 1, "{envelope}");
+        assert_eq!(
+            envelope["hookSpecificOutput"]["hookEventName"], "PostToolUse",
+            "{envelope}"
+        );
+        let text = envelope["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("value-free bind_error text");
+        assert!(!text.is_empty(), "{envelope}");
+        assert!(!text.contains("is bound"), "{text}");
+    }
+
+    let mirrored_jobs = json!({
+        "jobs": [{"agent_id": uncertain_agent, "sequence": 1}]
+    })
+    .to_string();
+    let ambiguous_payload = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": session,
+        "turn_id": "turn-bind-ambiguous",
+        "tool_use_id": "call-bind-ambiguous",
+        "tool_name": "mcp__agent-run__start_batch",
+        "tool_input": {
+            "task": ORIGINAL_TASK,
+            "unrelated": UNRELATED
+        },
+        "tool_response": {
+            "content": [{"type": "text", "text": mirrored_jobs}],
+            "structuredContent": {"code": "BatchOutcomeUnknown"}
+        }
+    });
+    let ambiguous = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        ambiguous_payload,
+    );
+    assert_eq!(ambiguous["status"], 0, "{ambiguous}");
+    no_leaks("ambiguous", &ambiguous);
+    let ambiguous_stdout = ambiguous["stdout"].as_str().unwrap_or_default();
+    assert!(
+        !ambiguous_stdout.contains("is bound")
+            && !ambiguous_stdout.contains("will be delivered to this chat"),
+        "ambiguous batch receipt must not confirm: {ambiguous}"
+    );
+
+    let large_task = format!(
+        "{ORIGINAL_TASK} {LARGE_TASK_MARKER} {}",
+        "x".repeat(80 * 1024)
+    );
+    assert!(large_task.len() > 64 * 1024);
+    let valid_payload = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": session,
+        "turn_id": "turn-bind-valid",
+        "tool_use_id": "call-bind-valid",
+        "tool_name": "mcp__agent-run__start",
+        "tool_input": {
+            "task": large_task,
+            "unrelated": UNRELATED
+        },
+        "tool_response": {
+            "content": [{"type": "text", "text": UNRELATED}],
+            "structuredContent": {"agent_id": agent, "sequence": sequence},
+            "isError": false
+        }
+    });
+    assert!(valid_payload.to_string().len() > 64 * 1024);
+    let valid = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        harness_kind,
+        valid_payload,
+    );
+    assert_eq!(valid["status"], 0, "{valid}");
+    no_leaks("valid", &valid);
+    let valid_stdout = valid["stdout"].as_str().unwrap_or_default().trim_end();
+    assert!(
+        !valid_stdout.is_empty(),
+        "valid binding must be delivered via PostToolUse: {valid}"
+    );
+    assert!(!valid_stdout.contains('\n'), "one envelope: {valid_stdout}");
+    let envelope: serde_json::Value =
+        serde_json::from_str(valid_stdout).expect("PostToolUse binding envelope");
+    assert_eq!(envelope.as_object().unwrap().len(), 1, "{envelope}");
+    assert_eq!(
+        envelope["hookSpecificOutput"]["hookEventName"], "PostToolUse",
+        "{envelope}"
+    );
+    let context = envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("binding confirmation text");
+    assert!(!context.is_empty(), "{envelope}");
+    assert!(
+        context.contains("agent-run:") && context.contains("is bound"),
+        "valid binding must confirm: {context}"
+    );
+
+    let daemon_text = log();
+    for value in [
+        ORIGINAL_TASK,
+        UNRELATED,
+        LARGE_TASK_MARKER,
+        uncertain_agent.as_str(),
+    ] {
+        assert!(
+            !daemon_text.contains(value),
+            "daemon log leaked {value}: {daemon_text}"
+        );
+    }
+    daemon.kill_and_wait();
+    harness.stop();
+    println!("BRIDGE_RUN_BIND_PASS");
+}
+
+/// Custody that can be made unavailable, as a store that refuses a write.
+struct Refusable {
+    /// The lab's store.
+    storage: Arc<Mutex<Storage>>,
+    /// While set, no call runs.
+    refuse: std::sync::atomic::AtomicBool,
+}
+
+impl Custody for Refusable {
+    /// Runs on the store unless refusing.
+    fn run(&self, action: &mut dyn FnMut(&mut Storage)) -> bool {
+        !self.refuse.load(Ordering::SeqCst) && self.storage.run(action)
+    }
+}
+
+/// A root `SessionStart` whose binding cannot be recorded is refused its pull,
+/// and still replaces the context generation.
+#[test]
+fn a_refused_session_start_still_replaces_the_pull_context() {
+    let mut lab = Lab::new("pull-fence");
+    let custody = Arc::new(Refusable {
+        storage: Arc::clone(&lab.storage),
+        refuse: false.into(),
+    });
+    let producer_exe = std::fs::canonicalize("/usr/bin/env")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    start_pull_channel_over(
+        &mut lab,
+        Some(&pull_peer_config(&producer_exe)),
+        Arc::clone(&custody) as Arc<dyn Custody>,
+    );
+    let peer_hook = pull_peer_hook(&lab.dir.0);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    let session = "ses-fence";
+    let mut exchange = |event: &str, status: &str| {
+        pull_exchange(
+            &mut harness,
+            &lab,
+            &peer_hook,
+            json!({
+                "payload": {"hook_event_name": event, "session_id": session, "source": "resume"},
+                "offer": 12,
+                "complete": true,
+                "status": status,
+                "cookie": "m1",
+            }),
+        )
+    };
+    let first = exchange("UserPromptSubmit", "empty");
+    let request = &first["first"]["pulls"][0]["request"];
+    let generation = request["actor"]["context_gen"].as_u64().unwrap();
+
+    custody.refuse.store(true, Ordering::SeqCst);
+    let refused = exchange("SessionStart", "empty");
+    assert_eq!(refused["first"]["result"], "ok", "{refused}");
+    custody.refuse.store(false, Ordering::SeqCst);
+
+    let after = exchange("UserPromptSubmit", "empty");
+    let request = &after["first"]["pulls"][0]["request"];
+    assert!(
+        request["actor"]["context_gen"].as_u64().unwrap() > generation,
+        "{after}"
+    );
+    assert_eq!(request["last_delivered"]["same_context"], false, "{after}");
+}
+
+/// A real pull daemon over its own directory that can be killed and started
+/// again on the same database and channel.
+struct RestartLab {
+    /// Root of the daemon's files (removed on drop).
+    dir: TempDir,
+    /// The harness' native store.
+    store: std::path::PathBuf,
+    /// The channel socket.
+    channel: std::path::PathBuf,
+    /// The running daemon.
+    daemon: Option<ChildGuard>,
+}
+
+impl RestartLab {
+    /// Starts the daemon with the Pull configuration `pull_text`.
+    fn start(pull_text: &str) -> RestartLab {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("pr");
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = dir.0.join("store");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&store)
+            .unwrap();
+        let (daemon, channel, _) = start_real_pull_daemon(&dir, Harness::CLAUDE_CODE, pull_text);
+        RestartLab {
+            dir,
+            store,
+            channel,
+            daemon: Some(daemon),
+        }
+    }
+
+    /// SIGKILLs the daemon and reaps it.
+    fn kill(&mut self) {
+        self.daemon.take().expect("running daemon").kill_and_wait();
+    }
+
+    /// Starts the daemon again over the same files.
+    fn restart(&mut self) {
+        let log = self.dir.0.join("restart.log");
+        let daemon = spawn_native_daemon(
+            &self.dir.0.join("bridge.toml"),
+            std::process::Stdio::from(std::fs::File::create(&log).unwrap()),
+        );
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            eventually(10_000, || read().contains("native_daemon_started")),
+            "{}",
+            read()
+        );
+        self.daemon = Some(daemon);
+    }
+
+    /// The stored `memory` cookie of root `session`.
+    fn cookie(&self, session: &str) -> Option<String> {
+        let address = NativeAddress::new(HOST, Harness::CLAUDE_CODE, "claude-lab", session)
+            .unwrap()
+            .to_canonical_string();
+        Storage::open(self.dir.0.join("b.db"), bridge_core::Limits::new(10))
+            .unwrap()
+            .pull_cookies(&address, session)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.producer == "memory")
+            .and_then(|row| row.cookie)
+    }
+
+    /// Writes an executable synthetic producer that logs each request to the
+    /// returned log and answers `ok` with `item` and `cookie`, or `empty` when
+    /// the request reports the same context.
+    fn producer(dir: &std::path::Path, item: &str, cookie: &str) -> [std::path::PathBuf; 2] {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log = dir.join("producer.log");
+        let producer = dir.join("synthetic-producer");
+        let script = r#"#!/bin/sh
+IFS= read -r line || exit 1
+printf '%s\n' "$line" >> '@LOG@'
+rest=${line#*'"request_id":"'}
+id=${rest%%'"'*}
+case "$line" in
+  *'"same_context":true'*)
+    printf '{"protocol":"bridge.pull.v1","request_id":"%s","status":"empty","diag":{"code":"ok","ms":1}}\n' "$id"
+    ;;
+  *)
+    printf '{"protocol":"bridge.pull.v1","request_id":"%s","status":"ok","items":[{"kind":"memory.brief","text":"@ITEM@"}],"cookie":"@COOKIE@","diag":{"code":"ok","ms":1}}\n' "$id"
+    ;;
+esac
+"#
+        .replace("@LOG@", &log.to_string_lossy())
+        .replace("@ITEM@", item)
+        .replace("@COOKIE@", cookie);
+        std::fs::write(&producer, script).unwrap();
+        std::fs::set_permissions(&producer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        [producer, log]
+    }
+}
+
+/// A Pull configuration delivering `producer_exe` as `memory` at
+/// `SessionStart` and `UserPromptSubmit` and as `search` at `PreToolUse`.
+fn restart_pull_config(producer_exe: &str) -> String {
+    let search = format!(
+        r#"[[producer]]
+name = "search"
+order = 20
+events = ["PreToolUse"]
+roles = ["root"]
+tool_projection = "search_v1"
+tools.claude-code = ["Bash"]
+fields = ["session_id", "tool_name", "cwd", "agent_id", "agent_transcript_path"]
+deadline_ms = 1000
+max_bytes = 4096
+argv.claude-code = ["{producer_exe}", "search"]
+"#
+    );
+    let base = pull_peer_config(producer_exe)
+        .replace(
+            r#"events = ["SessionStart", "UserPromptSubmit"]
+host_timeout_ms = { SessionStart = 4000, UserPromptSubmit = 4000 }"#,
+            r#"events = ["SessionStart", "UserPromptSubmit", "PreToolUse"]
+host_timeout_ms = { SessionStart = 4000, UserPromptSubmit = 4000, PreToolUse = 4000 }"#,
+        )
+        .replace(
+            r#"fields = ["session_id", "hook_event_name"]"#,
+            r#"fields = ["session_id", "hook_event_name", "cwd"]"#,
+        );
+    format!("{base}{search}")
+}
+
+/// The producer requests logged so far.
+fn producer_requests(log: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// A cookie delivered before a restart never reads back as the same context:
+/// a compaction while the daemon is down leaves no trace.
+#[test]
+fn a_restarted_daemon_delivers_again_after_a_compaction_it_missed() {
+    let scripts = TempDir::new("pr-bin");
+    let [producer, log] = RestartLab::producer(&scripts.0, "synthetic memory", "kept-cookie");
+    let mut lab = RestartLab::start(&restart_pull_config(&producer.to_string_lossy()));
+    let state = lab.dir.0.join("state");
+    let home = lab.dir.0.join("home");
+    let hook_pull = write_pull_hook_wrapper(&lab.dir.0, &home, &state, &[]);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.store);
+    let session = "ses-restart";
+    let channel = lab.channel.clone();
+    let mut run = |payload: serde_json::Value| {
+        run_pull_hook(
+            &mut harness,
+            &hook_pull,
+            &channel,
+            Harness::CLAUDE_CODE,
+            payload,
+        )
+    };
+    let prompt = || json!({"hook_event_name": "UserPromptSubmit", "session_id": session});
+
+    let first = run(prompt());
+    assert!(
+        first["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic memory"),
+        "{first}"
+    );
+    assert!(eventually(10_000, || lab.cookie(session).as_deref()
+        == Some("kept-cookie")));
+
+    lab.kill();
+    let compact = run(json!({
+        "hook_event_name": "SessionStart",
+        "session_id": session,
+        "source": "compact"
+    }));
+    // The hook only tells the user it failed; no context leaves it.
+    assert!(
+        compact["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("could not complete"),
+        "{compact}"
+    );
+    lab.restart();
+
+    let after = run(prompt());
+    let requests = producer_requests(&log);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[1]["last_delivered"]["cookie"], "kept-cookie");
+    assert_eq!(requests[1]["last_delivered"]["same_context"], false);
+    assert!(
+        requests[1]["actor"]["context_gen"].as_u64() > requests[0]["actor"]["context_gen"].as_u64()
+    );
+    assert!(
+        after["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic memory"),
+        "{after}"
+    );
+}
+
+/// Starts one raw peer exchange in the background and returns the thread that
+/// yields its recorded result.
+fn raw_exchange(
+    mut harness: Harnessed,
+    channel: &std::path::Path,
+    peer_hook: &std::path::Path,
+    scenario: serde_json::Value,
+) -> std::thread::JoinHandle<(Harnessed, serde_json::Value)> {
+    let result_path = channel.with_extension("pull-result");
+    let _ = std::fs::remove_file(&result_path);
+    std::fs::write(
+        channel.with_extension("pull-scenario"),
+        scenario.to_string(),
+    )
+    .unwrap();
+    let (channel, peer_hook) = (channel.to_path_buf(), peer_hook.to_path_buf());
+    std::thread::spawn(move || {
+        let reply = harness.cmd(json!({
+            "cmd": "hook",
+            "bin": peer_hook,
+            "socket": channel,
+            "harness": Harness::CLAUDE_CODE,
+            "payload": {},
+        }));
+        assert_eq!(reply["status"], 0, "{reply}");
+        let result = std::fs::read(result_path).expect("raw pull peer wrote its result");
+        (harness, serde_json::from_slice(&result).unwrap())
+    })
+}
+
+/// A daemon killed after it wrote a reply but before the hook's `flushed`
+/// keeps the earlier cookie.
+#[test]
+fn a_kill_before_flushed_keeps_the_stored_cookie() {
+    let mut lab = RestartLab::start(&pull_peer_config("/usr/bin/env"));
+    let peer_hook = pull_peer_hook(&lab.dir.0);
+    let harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.store);
+    let session = "ses-unflushed";
+    let scenario = |cookie: &str, hold: bool| {
+        json!({
+            "payload": {"hook_event_name": "UserPromptSubmit", "session_id": session},
+            "offer": 12,
+            "complete": true,
+            "status": "ok",
+            "items": ["item"],
+            "cookie": cookie,
+            "flush": !hold,
+            "hold": hold,
+        })
+    };
+    let (harness, delivered) =
+        raw_exchange(harness, &lab.channel, &peer_hook, scenario("old", false))
+            .join()
+            .unwrap();
+    assert_eq!(delivered["flushed"], true, "{delivered}");
+    assert!(eventually(10_000, || lab.cookie(session).as_deref() == Some("old")));
+
+    let held = raw_exchange(harness, &lab.channel, &peer_hook, scenario("new", true));
+    assert!(eventually(10_000, || lab
+        .channel
+        .with_extension("pull-held")
+        .exists()));
+    lab.kill();
+    let (_harness, result) = held.join().unwrap();
+    assert_eq!(result["second"]["result"], "inject", "{result}");
+    assert_eq!(lab.cookie(session).as_deref(), Some("old"));
+}
+
+/// A completion of a plan the killed daemon made is refused by the next one and
+/// changes nothing.
+#[test]
+fn a_completion_from_before_a_restart_is_refused() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut lab = RestartLab::start(&pull_peer_config("/usr/bin/env"));
+    let peer_hook = pull_peer_hook(&lab.dir.0);
+    let harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.store);
+    let session = "ses-stale";
+    let scenario = json!({
+        "payload": {"hook_event_name": "UserPromptSubmit", "session_id": session},
+        "offer": 12,
+        "complete": false,
+    });
+    let (_harness, planned) = raw_exchange(harness, &lab.channel, &peer_hook, scenario)
+        .join()
+        .unwrap();
+    assert_eq!(planned["first"]["result"], "pull_plan", "{planned}");
+    lab.kill();
+    lab.restart();
+
+    let pull = &planned["first"]["pulls"][0];
+    let complete = json!({
+        "op": "pull_complete",
+        "event_key": planned["first"]["event_key"],
+        "results": [{"producer": pull["producer"], "ms": 1, "reply": {
+            "protocol": "bridge.pull.v1",
+            "request_id": pull["request"]["request_id"],
+            "status": "empty",
+            "cookie": "stale",
+            "diag": {"code": "ok", "ms": 1},
+        }}],
+    });
+    let mut stream = std::os::unix::net::UnixStream::connect(&lab.channel).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    writeln!(stream, "{complete}").unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    assert!(line.contains("pull_complete without a plan"), "{line}");
+    assert_eq!(lab.cookie(session), None);
+}
+
+/// Neither the database nor its WAL holds a prompt, item text, working
+/// directory or tool input; a producer's own cookie is the only producer text
+/// stored (content a producer puts there is outside Bridge's control).
+#[test]
+fn the_database_stores_no_prompt_item_cwd_or_tool_input() {
+    const PROMPT: &str = "sentinel-prompt-7f3a";
+    const ITEM: &str = "sentinel-item-91bc";
+    const CWD: &str = "/sentinel-cwd-44de";
+    const INPUT: &str = "sentinel-input-c820";
+    const COOKIE: &str = "opaque-cookie-5521";
+    let scripts = TempDir::new("pr-bin");
+    let [producer, log] = RestartLab::producer(&scripts.0, ITEM, COOKIE);
+    let mut lab = RestartLab::start(&restart_pull_config(&producer.to_string_lossy()));
+    let state = lab.dir.0.join("state");
+    let home = lab.dir.0.join("home");
+    let hook_pull = write_pull_hook_wrapper(&lab.dir.0, &home, &state, &[]);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.store);
+    let session = "ses-content";
+    for payload in [
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": session,
+            "cwd": CWD,
+            "prompt": PROMPT
+        }),
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": session,
+            "cwd": CWD,
+            "tool_use_id": "call-content",
+            "tool_name": "Bash",
+            "tool_input": {"command": INPUT}
+        }),
+    ] {
+        let reply = run_pull_hook(
+            &mut harness,
+            &hook_pull,
+            &lab.channel,
+            Harness::CLAUDE_CODE,
+            payload,
+        );
+        assert!(reply["stdout"].as_str().unwrap().contains(ITEM), "{reply}");
+    }
+    assert!(eventually(10_000, || lab.cookie(session).as_deref() == Some(COOKIE)));
+    // The producers did receive the content that must not be stored.
+    let requests = std::fs::read_to_string(&log).unwrap();
+    assert!(requests.contains(CWD) && requests.contains(INPUT));
+    lab.kill();
+
+    let mut stored = Vec::new();
+    for name in ["b.db", "b.db-wal"] {
+        stored.extend(std::fs::read(lab.dir.0.join(name)).unwrap_or_default());
+    }
+    let has = |text: &str| {
+        stored
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    };
+    assert!(has(COOKIE), "the search reads the stored cookie");
+    for content in [PROMPT, ITEM, CWD, INPUT] {
+        assert!(!has(content), "{content} is stored");
+    }
+}
+
+/// Custody that cannot run its first call: the pull run is not recorded.
+struct NoFirstRun {
+    /// The lab's store.
+    storage: Arc<Mutex<Storage>>,
+    /// Set once a call was refused.
+    refused: std::sync::atomic::AtomicBool,
+}
+
+impl Custody for NoFirstRun {
+    /// Refuses the first call and runs every later one on the store.
+    fn run(&self, action: &mut dyn FnMut(&mut Storage)) -> bool {
+        self.refused.swap(true, Ordering::SeqCst) && self.storage.run(action)
+    }
+}
+
+/// A pull run that cannot be recorded leaves the channel serving Push, with
+/// Pull off and one value-free log line. The scenario runs in a child process
+/// so that log can be read.
+#[test]
+fn an_unrecorded_pull_run_turns_pull_off_and_keeps_push() {
+    const CHILD: &str = "BRIDGE_TEST_PULL_NO_RUN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return serve_push_without_a_pull_run();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &exact_test("an_unrecorded_pull_run_turns_pull_off_and_keeps_push"),
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    let lines: Vec<serde_json::Value> = log
+        .lines()
+        .filter(|line| line.contains("\"event\":\"pull_"))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert_eq!(lines[0]["event"], "pull_store_unavailable");
+    assert_eq!(lines[0]["code"], "run");
+    let keys: Vec<&String> = lines[0].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["code", "event", "level", "ts_ms"]);
+}
+
+/// Starts a pull channel whose run cannot be recorded and delivers one push
+/// frame to a hook that offers a deliver generation, then offers shadow.
+fn serve_push_without_a_pull_run() {
+    let mut lab = Lab::new("pull-norun");
+    let custody = Arc::new(NoFirstRun {
+        storage: Arc::clone(&lab.storage),
+        refused: false.into(),
+    });
+    start_pull_channel_over(
+        &mut lab,
+        Some(&pull_peer_config("/usr/bin/env")),
+        custody as Arc<dyn Custody>,
+    );
+    let peer_hook = pull_peer_hook(&lab.dir.0);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    let session = "ses-no-run";
+    lab.publish(
+        "evt-no-run",
+        &lab.claude_address(session),
+        Mode::Inject,
+        "queued push payload",
+    );
+    let mut exchange = |generation: u64| {
+        pull_exchange(
+            &mut harness,
+            &lab,
+            &peer_hook,
+            json!({
+                "payload": {"hook_event_name": "UserPromptSubmit", "session_id": session},
+                "offer": generation,
+                "flush": true,
+            }),
+        )
+    };
+    let delivered = exchange(12);
+    assert_eq!(delivered["first"]["result"], "inject", "{delivered}");
+    assert!(
+        delivered["first"]["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("queued push payload"),
+        "{delivered}"
+    );
+    assert!(eventually(10_000, || lab
+        .attempt("evt-no-run")
+        .is_some_and(
+            |attempt| attempt.state == AttemptState::HookSubmitted
+        )));
+    let shadow = exchange(11);
+    assert_eq!(shadow["first"]["result"], "ok", "{shadow}");
+}

@@ -19,7 +19,7 @@ or a different configuration is unqualified until its probes are run again.
 
 | | |
 |---|---|
-| Source | `main` (Cargo version `0.10.3`, distinct from published `v0.10.3` release archives), producer API v1 (wire contract revision 4, core and native contracts revision 3), storage schema 11 |
+| Source | `main` (Cargo version `0.11.0`, distinct from published `v0.11.0` release archives), producer API v1 (wire contract revision 4, core and native contracts revision 3), storage schema 11 |
 | Platforms | macOS Apple silicon (`aarch64-apple-darwin`, supported release target); Linux x86_64 and ARM64 (source and local-bundle candidates) |
 | Toolchain | Rust 1.98.1 |
 
@@ -28,7 +28,7 @@ and source revisions (`0.2.0` through `0.5.1` candidates). Native host
 qualification has **not** been re-run for later features (`bounded_delivery`,
 urgent `PostToolUse` delivery, multi-event `keep_all` batching, managed
 attempt-binding / owner v2, storage schemas 7–11, or current `main`), and those
-earlier observations do not qualify published `v0.10.3` or `main`.
+earlier observations do not qualify published `v0.11.0` or `main`.
 
 ## Platform
 
@@ -218,3 +218,119 @@ fresh owned Bridge state, a new session and a daemon grant naming only it, write
 credentials, and confines its processes with a paired network-denial control where
 no network is intended. Keep the resulting logs and session identifiers private; publish
 only the build identity, the scope and the pass or fail result, as this page does.
+
+## Joint Pull test with the real producers
+
+[`pull_joint.rs`](../crates/bridge-adapters/tests/pull_joint.rs) runs a Bridge daemon and
+`bridge-hook` with the real `agent-memory`, `agent-run` and `agent-quota` programs on
+synthetic private state, with a stand-in host and without a model or network. It is ignored
+by default, and prints `SKIPPED` unless all three paths are set:
+
+```sh
+umask 022
+BRIDGE_TEST_NODE=/path/to/node \
+BRIDGE_JOINT_MEMORY=/path/to/agent-memory \
+BRIDGE_JOINT_RUN=/path/to/agent-run \
+BRIDGE_JOINT_QUOTA=/path/to/agent-quota \
+cargo nextest run -p bridge-adapters --offline --locked --test it \
+  --run-ignored only --no-capture -E 'test(pull_joint)'
+```
+
+It needs Linux, `git`, `mkfifo`, a private (`0700`) `TMPDIR` short enough for Unix socket
+paths, and a target directory outside group-writable parents (inherited ACLs count too),
+or the daemon does not admit the hook. The report lists what each scenario delivered,
+and `bridge-hook` wall times with the load average.
+
+In shadow no producer state may change. The only exceptions are SQLite side files, which
+hold no data: an empty new `-wal` and a 32 KiB `-shm` next to the Memory and Run stores,
+and changes to Run's existing `state.db-shm`.
+
+The grep nudge scenarios cover Claude Code and Codex, roots and children. The Codex
+payloads are synthetic: the shell tool name `Bash` and a string `tool_input.command`
+have not been observed on a real Codex build.
+
+## Pull shadow comparison report
+
+While Pull runs in shadow beside the direct context hooks,
+`scripts/pull-shadow-report.py` (Python standard library, read-only) compares
+each `pull_result` digest with the text the direct hooks recorded in the hosts'
+session logs. It needs a daemon that logs the digest fields.
+
+```bash
+journalctl -u <bridge-unit> --since <date> -o cat |
+  python3 scripts/pull-shadow-report.py \
+    --claude ~/.claude/projects --codex ~/.codex/sessions   # add --json for data
+python3 scripts/test_pull_shadow_report.py                  # synthetic tests
+```
+
+Log files can be named instead of stdin. `--window` (default 15 seconds) bounds
+how far apart the two records of one event may be. A producer whose name does not
+contain `memory`, `nudge`, `quota` or `run` needs `--producer NAME=SERVICE`. Pass
+the session directories of every account whose hooks the log covers.
+
+A verdict is `go` only with 7 distinct UTC days, 500 shadow results, at least 20
+matching texts, a match rate of at least 99.5%, no unexplained mismatch and at most 0.5% pull errors. The match
+rate is matches over matches plus unexplained mismatches; events where neither
+side delivered are counted apart. Unexplained classes are `only_direct`,
+`only_shadow`, `different_text` and `no_session_log`. Explained classes are
+excluded from the rate: `direct_dedup` and `counts_partial_dedup` (the direct
+hook left out what it had already shown, which shadow cannot know because it gets
+no cookie), `only_direct_pull_error` (counted in the error rate instead) and
+`only_direct_daemon_restart` (within 60 seconds after a daemon start).
+
+Limits: the Codex rollout format was taken from one sample, so check the
+recognized context counts the report prints. Codex records name no hook event and
+pair by session, service and time only. Direct texts are recognized by how the
+producers' texts begin; unrecognized ones are counted as ignored. Text that
+depends on the moment of rendering (quota reset countdowns, outage timestamps)
+can show as `different_text`. The report does not measure `bridge-hook` wall time
+against the legacy hook, admission refusals, duplicate side effects or the real
+host gates.
+
+## Linux two-account system shadow lab
+
+Run this opt-in acceptance fixture in a fresh, disposable Linux VM with its
+network disconnected and no host directories mounted. The guest needs systemd
+as PID 1 on unified cgroup v2, normal procfs access between same-UID processes,
+systemd's `systemctl`, `systemd-run` and `systemd-detect-virt`, glibc's
+`getent`, util-linux's `setpriv`, coreutils' `/usr/bin/printenv`, Python
+3.10+ at `/usr/bin/python3`, and `/bin/sh`. Copy the candidate's Linux `bridge-native-daemon`,
+`bridge-root-relay`, `bridge-hook`, and `bridge-fixture` into the guest.
+Their architecture, ELF interpreter and runtime libraries must match the guest.
+
+Start with these user names, UIDs, GIDs and paths unused. Leave
+`agent-bridge.service` and `/run/agent-bridge` absent. As root in the guest,
+create two locked synthetic users with private groups and no existing homes.
+Place the empty lab root on an executable, root-owned tmpfs such as an exec
+`/run`, with protected ancestors and no inherited default ACL.
+
+```sh
+groupadd -g 31001 bridge-lab-a
+groupadd -g 31002 bridge-lab-b
+useradd -M -u 31001 -g 31001 -d /run/bridge-shadow/a -s /usr/sbin/nologin bridge-lab-a
+useradd -M -u 31002 -g 31002 -d /run/bridge-shadow/b -s /usr/sbin/nologin bridge-lab-b
+install -d -o root -g root -m 0700 /run/bridge-shadow
+BRIDGE_SYSTEM_SHADOW_LAB=1 /usr/bin/python3 scripts/test-system-shadow.py /path/to/bin-dir
+```
+
+The default `--push-profile=prequeued` publishes both accounts' Push events
+before either matching hook. On a fresh lab, add `--push-profile=immediate`
+after the binary directory to publish each event immediately before its hook.
+Either profile requires each first matching hook to emit its own Push exactly
+once. A missing first reply still fails if a later diagnostic hook emits the
+event. The fixture runs that later hook only when status shows unhanded custody
+with zero attempts. Use optimized candidate binaries for slow emulated guests.
+
+The [fixture](../scripts/test-system-shadow.py) starts and stops its own transient
+`agent-bridge.service`. Systemd supplies the real cgroup, invocation identity
+and protected status directory. `KillMode=mixed` gives the coordinator the
+first shutdown signal so it can quiesce and stop its workers. The fixture
+requires systemd to report a successful positive shutdown and checks that
+the coordinator, both workers, and both relays from its ready snapshot have
+exited. The script permits traversal of the lab root while keeping each
+account's state private. It uses distinct account-local
+generations, rejects foreign channel access and generation offers, checks
+validated shadow replies and ordinary Push output, and requires the worker's
+explicit deliver-configuration refusal on the second startup. Logs stay in the
+lab root. Discard the VM after collecting the result. The harness is the
+repository's synthetic Claude stand-in.

@@ -1,7 +1,7 @@
 # Agent Bridge documentation
 
-Documentation map for current `main` source (Cargo version `0.10.3`, storage
-schema 11, producer API v1, Rust `1.98.1`). Published `v0.10.3` release archives
+Documentation map for current `main` source (Cargo version `0.11.0`, storage
+schema 11, producer API v1, Rust `1.98.1`). Published `v0.11.0` release archives
 differ from `main`; verify the release manifest and changelog of any prebuilt
 archive before assuming unreleased changes on `main` are included.
 
@@ -23,9 +23,11 @@ archive before assuming unreleased changes on `main` are included.
 - [Interfaces](../crates/bridge-interfaces/README.md) — restricted root MCP, operator recovery guide, outbound Telegram notifier, packaging, and `bridge observe`
 - [Producer SDK](../crates/bridge-sdk/README.md) — synchronous v1 Rust client, transport deadlines, and Linux managed-attempt pinning
 - [Wire contract v1](../crates/bridge-protocol/docs/wire-v1.md) — NDJSON envelope, DTO bounds, fingerprints, and exact native reads
+- [Pull v1 contract](../crates/bridge-protocol/docs/pull-v1.md) — opt-in standalone daemon and `--pull-gen` hook context exchange: request/reply bounds, cookie commit rules, and limits
 - [Core contract v1](../crates/bridge-core/docs/producer-core-v1.md) — core producer authority, bounded root delivery, routes, and lifetimes
 - [Native ingress contract v1](../crates/bridge-adapters/docs/producer-native-v1.md) — adapter channel registration, evidence claims, and audience assertions
 - [Attempt binding v1](../crates/bridge-adapters/docs/attempt-binding-v1.md) — Linux managed-attempt private journal, B1/B2 wire, and owner v2 boundaries
+- [Cross-account producer ingress v1](../crates/bridge-adapters/docs/producer-ingress-v1.md) — opt-in socket for one producer account: peer UID, publisher binding, and the narrow publish/status surface
 
 ## Project and agent files
 

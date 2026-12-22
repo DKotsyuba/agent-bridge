@@ -1059,14 +1059,22 @@ fn initial_outcome(shared: &Coordinator, ticket: u64, outcome: WireOutcome) {
     }
 }
 
-/// Selects one source for a genuine hook and registers each frame before handing it out.
+/// Selects the first source with frames, stopping on a superseded binding.
+/// Registers each selected frame before handing it out.
+///
+/// Every source receives the same `reserved_wire_bytes`, so it reserves only
+/// frames that fit beside them. A reservation above the hook reply bound
+/// from the fixed peer is a protocol failure, like invalid binding facts.
 fn drain_hook(
     shared: &Coordinator,
     peer: u32,
     binding: BindingFacts,
     tool_boundary: bool,
+    reserved_wire_bytes: usize,
 ) -> Result<Response, ()> {
-    if !shared.valid_binding(peer, &binding) {
+    if !shared.valid_binding(peer, &binding)
+        || reserved_wire_bytes > bridge_core::dispatch::MAX_HOOK_RESERVED_WIRE_BYTES
+    {
         shared.fail();
         return Err(());
     }
@@ -1113,10 +1121,13 @@ fn drain_hook(
                 now_ms: current_unix_millis(),
                 lease_ms: timing.lease_ms,
                 handoff_ms: timing.handoff_ms,
+                reserved_wire_bytes,
             },
             left,
         )? {
             Response::InjectFrames { records } if records.is_empty() => {}
+            // Only empty replies reach another source, so no earlier frame needs settlement.
+            Response::InjectSuperseded {} => break,
             Response::InjectFrames { records } => {
                 if !records.iter().all(|record| {
                     valid_attempt(
@@ -1414,7 +1425,14 @@ fn dispatch_incoming(shared: Arc<Coordinator>, incoming: mpsc::Receiver<Incoming
                         Request::HookDrain {
                             binding,
                             tool_boundary,
-                        } => drain_hook(&shared, peer_uid, binding, tool_boundary),
+                            reserved_wire_bytes,
+                        } => drain_hook(
+                            &shared,
+                            peer_uid,
+                            binding,
+                            tool_boundary,
+                            reserved_wire_bytes,
+                        ),
                         _ => {
                             shared.fail();
                             Err(())
@@ -2119,6 +2137,648 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             jobs: AtomicUsize::new(0),
         })
+    }
+
+    /// Supplies a real source store behind a synthetic coordinator RPC peer.
+    struct HookWorker {
+        /// The source's private IPC endpoint.
+        link: Link,
+        /// Requests received from the coordinator.
+        incoming: mpsc::Receiver<Incoming>,
+        /// Isolated source custody.
+        storage: bridge_core::Storage,
+    }
+
+    impl HookWorker {
+        /// Pairs a worker and its coordinator link without starting a service.
+        fn new(uid: u32, incoming: mpsc::SyncSender<Incoming>) -> (Link, Self) {
+            let (parent, child) = UnixStream::pair().unwrap();
+            let (tx, rx) = mpsc::sync_channel(8);
+            (
+                Link::new(parent, 7, uid, incoming).unwrap(),
+                Self {
+                    link: Link::new(child, 7, 0, tx).unwrap(),
+                    incoming: rx,
+                    storage: bridge_core::Storage::open_in_memory(bridge_core::Limits::new(1000))
+                        .unwrap(),
+                },
+            )
+        }
+
+        /// Receives a request, allowing the test to delay its storage decision.
+        fn request(&self) -> (u64, Request) {
+            let Incoming::Request {
+                request_id,
+                request,
+                ..
+            } = self.incoming.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected a request");
+            };
+            (request_id, request)
+        }
+
+        /// Makes the production source drain decision and replies over the private wire.
+        fn drain(&mut self, (id, request): (u64, Request), epoch: u64) {
+            let Request::DrainInject {
+                binding,
+                now_ms,
+                lease_ms,
+                handoff_ms,
+                tool_boundary,
+                reserved_wire_bytes,
+            } = request
+            else {
+                panic!("expected an inject drain");
+            };
+            assert_eq!(binding.endpoint_epoch, epoch);
+            let reply = crate::system_worker::drain_inject(
+                &mut self.storage,
+                &binding,
+                now_ms,
+                &DispatchTiming {
+                    lease_ms,
+                    handoff_ms,
+                },
+                tool_boundary,
+                reserved_wire_bytes,
+            );
+            self.link.respond(id, reply).unwrap();
+        }
+    }
+
+    /// Installs a renewal through the complete coordinator barrier on both sources.
+    fn renew_hook_binding(
+        shared: &Coordinator,
+        binding: BindingFacts,
+        mut workers: [&mut HookWorker; 2],
+    ) {
+        std::thread::scope(|scope| {
+            let apply = scope.spawn(|| apply_binding(shared, 2000, binding));
+            for phase in 0..3 {
+                for worker in &mut workers {
+                    let (id, request) = worker.request();
+                    match (phase, request) {
+                        (0, Request::Freeze { target }) => {
+                            worker.storage.freeze_recipient(&target).unwrap();
+                        }
+                        (1, Request::ApplyBinding { binding, now_ms }) => {
+                            let attestation = Attestation::verified(
+                                binding.address,
+                                binding.actor,
+                                binding.endpoint_epoch,
+                                binding.lifecycle,
+                                binding.capabilities,
+                                binding.proof_ref,
+                            )
+                            .unwrap();
+                            worker
+                                .storage
+                                .observe_binding(&attestation, now_ms)
+                                .unwrap();
+                        }
+                        (2, Request::Unfreeze { target }) => {
+                            worker.storage.unfreeze_recipient(&target).unwrap();
+                        }
+                        _ => panic!("unexpected binding barrier request"),
+                    }
+                    worker.link.respond(id, Response::Ok {}).unwrap();
+                }
+            }
+            apply.join().unwrap().unwrap();
+        });
+    }
+
+    /// A delayed old hook leaves custody and accounting intact in either renewal ordering.
+    #[test]
+    fn superseded_hook_stops_scanning_and_fresh_hook_delivers_once() {
+        use bridge_core::{Envelope, EventId, Kind, Metadata, Mode, Payload, Policy, PublisherId};
+
+        for renew_before_admission in [true, false] {
+            let (tx, _rx) = mpsc::sync_channel(8);
+            let (source_link, mut source) = HookWorker::new(1000, tx.clone());
+            let (next_link, mut next) = HookWorker::new(2000, tx);
+            let shared = coordinator(BTreeMap::from([(1000, source_link), (2000, next_link)]));
+            let mut old = binding();
+            old.lifecycle = Lifecycle::Active;
+            old.capabilities.inject = true;
+            let mut fresh = old.clone();
+            fresh.endpoint_epoch += 1;
+            let event = Envelope::new(
+                PublisherId::new("source").unwrap(),
+                EventId::new("event").unwrap(),
+                old.address.clone(),
+                Kind::new("worker.completed").unwrap(),
+                Mode::Inject,
+                Policy::KeepAll,
+                Payload::new("fixture context").unwrap(),
+                Metadata::new(),
+                None,
+            )
+            .unwrap();
+            source
+                .storage
+                .register_source_tag("source", "source")
+                .unwrap();
+            source
+                .storage
+                .publish(&event, current_unix_millis())
+                .unwrap();
+
+            if renew_before_admission {
+                renew_hook_binding(&shared, fresh.clone(), [&mut source, &mut next]);
+            }
+            std::thread::scope(|scope| {
+                let drain = scope.spawn(|| drain_hook(&shared, 2000, old.clone(), true, 0));
+                let request = source.request();
+                // Receipt establishes that current() passed, while selection is still pending.
+                if !renew_before_admission {
+                    renew_hook_binding(&shared, fresh.clone(), [&mut source, &mut next]);
+                }
+                source.drain(request, old.endpoint_epoch);
+                assert!(matches!(
+                    drain.join().unwrap().unwrap(),
+                    Response::HookFrames { source_uid: 0, frames } if frames.is_empty()
+                ));
+            });
+            assert!(next.incoming.try_recv().is_err());
+            assert!(source.storage.attempt(1).unwrap().is_none());
+            assert!(shared.active.load(Ordering::SeqCst));
+            {
+                let state = shared.state.lock().unwrap();
+                assert!(state.busy.is_empty());
+                assert!(state.tickets.is_empty());
+                assert!(state.turns.is_empty());
+            }
+
+            let frame = std::thread::scope(|scope| {
+                let drain = scope.spawn(|| drain_hook(&shared, 2000, fresh.clone(), true, 0));
+                let request = source.request();
+                source.drain(request, fresh.endpoint_epoch);
+                let Response::HookFrames {
+                    source_uid: 1000,
+                    mut frames,
+                } = drain.join().unwrap().unwrap()
+                else {
+                    panic!("expected fresh context from the first source");
+                };
+                assert_eq!(frames.len(), 1);
+                frames.pop().unwrap()
+            });
+            assert!(next.incoming.try_recv().is_err());
+            assert_eq!(frame.record.fence.attempt_seq, 1);
+            assert_eq!(frame.record.fence.endpoint_epoch, fresh.endpoint_epoch);
+            assert!(matches!(
+                drain_hook(&shared, 2000, fresh.clone(), true, 0).unwrap(),
+                Response::HookFrames { source_uid: 0, frames } if frames.is_empty()
+            ));
+
+            std::thread::scope(|scope| {
+                let callback = scope.spawn(|| {
+                    observe_ticket(
+                        &shared,
+                        2000,
+                        1000,
+                        frame.ticket,
+                        frame.record.fence.clone(),
+                        TicketUpdate::Outcome(WireOutcome::HookSubmitted {
+                            evidence: "fixture flush".into(),
+                        }),
+                    )
+                });
+                let (id, request) = source.request();
+                let Request::RecordOutcome {
+                    fence,
+                    outcome,
+                    now_ms,
+                } = request
+                else {
+                    panic!("expected original ticket settlement");
+                };
+                assert_eq!(fence, frame.record.fence);
+                source
+                    .storage
+                    .record_outcome(&fence, outcome.into(), now_ms)
+                    .unwrap();
+                source.link.respond(id, Response::Ok {}).unwrap();
+                callback.join().unwrap();
+            });
+            let state = shared.state.lock().unwrap();
+            let (state, _) = shared
+                .changed
+                .wait_timeout_while(state, Duration::from_secs(2), |state| {
+                    !state.tickets.is_empty()
+                })
+                .unwrap();
+            assert!(state.tickets.is_empty());
+            assert!(state.busy.is_empty());
+            drop(state);
+
+            std::thread::scope(|scope| {
+                let drain = scope.spawn(|| drain_hook(&shared, 2000, fresh.clone(), true, 0));
+                // A successful delivery rotates the next scan to the other source.
+                let request = next.request();
+                next.drain(request, fresh.endpoint_epoch);
+                let request = source.request();
+                source.drain(request, fresh.endpoint_epoch);
+                assert!(matches!(
+                    drain.join().unwrap().unwrap(),
+                    Response::HookFrames { source_uid: 0, frames } if frames.is_empty()
+                ));
+            });
+            assert!(source.storage.attempt(2).unwrap().is_none());
+            assert!(!shared.fatal.load(Ordering::SeqCst));
+        }
+    }
+
+    /// Only a strictly older epoch for the addressed actor can stop the scan nonfatally.
+    #[test]
+    fn superseded_hook_requires_valid_identity_and_epoch() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (link, mut source) = HookWorker::new(1000, tx);
+        let shared = coordinator(BTreeMap::from([(1000, link)]));
+        let mut current = binding();
+        current.endpoint_epoch = 2;
+        source
+            .storage
+            .observe_binding(
+                &Attestation::verified(
+                    current.address.clone(),
+                    current.actor.clone(),
+                    current.endpoint_epoch,
+                    current.lifecycle,
+                    current.capabilities,
+                    current.proof_ref.clone(),
+                )
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+
+        let mut wrong_actor = binding();
+        wrong_actor.actor = "different-actor".into();
+        let mut invalid_epoch = binding();
+        invalid_epoch.endpoint_epoch = 0;
+        let mut invalid_note = binding();
+        invalid_note.recipient_note_bytes = bridge_core::framing::MAX_RECIPIENT_NOTE_BYTES + 1;
+        for invalid in [&wrong_actor, &invalid_epoch, &invalid_note] {
+            assert!(matches!(
+                crate::system_worker::drain_inject(
+                    &mut source.storage,
+                    invalid,
+                    2,
+                    &DispatchTiming::default(),
+                    true,
+                    0,
+                ),
+                Response::Failed {}
+            ));
+        }
+        let mut other_recipient = binding();
+        other_recipient.address.native_session_id = "other-session".into();
+        other_recipient.actor = "other-session".into();
+        let mut future = current.clone();
+        future.endpoint_epoch += 1;
+        for valid in [&other_recipient, &current, &future] {
+            assert!(matches!(
+                crate::system_worker::drain_inject(
+                    &mut source.storage, valid, 2, &DispatchTiming::default(), true, 0,
+                ),
+                Response::InjectFrames { records } if records.is_empty()
+            ));
+        }
+
+        std::thread::scope(|scope| {
+            let drain = scope.spawn(|| drain_hook(&shared, 2000, wrong_actor.clone(), true, 0));
+            let request = source.request();
+            source.drain(request, wrong_actor.endpoint_epoch);
+            assert!(drain.join().unwrap().is_err());
+        });
+        assert!(shared.fatal.load(Ordering::SeqCst));
+        assert!(source.storage.attempt(1).unwrap().is_none());
+
+        let shared = coordinator(BTreeMap::new());
+        assert!(drain_hook(&shared, 1000, binding(), true, 0).is_err());
+        assert!(shared.fatal.load(Ordering::SeqCst));
+    }
+
+    /// Payload bytes per keep-all event: two never share one frame.
+    const LARGE_PAYLOAD_BYTES: usize = 50 * 1024;
+
+    /// A multi-frame inject binding with a configured destination note budget.
+    fn keep_all_binding() -> BindingFacts {
+        let mut target = binding();
+        target.lifecycle = Lifecycle::Active;
+        target.capabilities.inject = true;
+        target.multi_event_frames = true;
+        target.recipient_note_bytes = 101;
+        target
+    }
+
+    /// Restores the verified attestation a source derives from binding facts.
+    fn attestation_of(binding: &BindingFacts) -> Attestation {
+        Attestation::verified(
+            binding.address.clone(),
+            binding.actor.clone(),
+            binding.endpoint_epoch,
+            binding.lifecycle,
+            binding.capabilities,
+            binding.proof_ref.clone(),
+        )
+        .unwrap()
+        .with_multi_event_frames(binding.multi_event_frames)
+    }
+
+    /// A source holding three large keep-all inject events accepted at one fixed time,
+    /// so every such source renders byte-identical frames.
+    fn keep_all_source(
+        incoming: mpsc::SyncSender<Incoming>,
+        binding: &BindingFacts,
+        accepted_ms: u64,
+    ) -> (Link, HookWorker) {
+        use bridge_core::{Envelope, EventId, Kind, Metadata, Mode, Payload, Policy, PublisherId};
+
+        let (link, mut source) = HookWorker::new(1000, incoming);
+        source
+            .storage
+            .register_source_tag("source", "source")
+            .unwrap();
+        source
+            .storage
+            .observe_binding(&attestation_of(binding), accepted_ms)
+            .unwrap();
+        for index in 0..3 {
+            let event = Envelope::new(
+                PublisherId::new("source").unwrap(),
+                EventId::new(format!("event-{index}")).unwrap(),
+                binding.address.clone(),
+                Kind::new("worker.completed").unwrap(),
+                Mode::Inject,
+                Policy::KeepAll,
+                Payload::new("x".repeat(LARGE_PAYLOAD_BYTES)).unwrap(),
+                Metadata::new(),
+                None,
+            )
+            .unwrap();
+            source.storage.publish(&event, accepted_ms).unwrap();
+        }
+        (link, source)
+    }
+
+    /// Bytes one frame takes of the hook reply: its manifest escaped twice plus
+    /// the note budget, which can expand to four bytes per byte.
+    fn hook_frame_bytes(record: &AttemptRecord, note_bytes: usize) -> usize {
+        assert!(record.manifest.len() + note_bytes <= bridge_core::framing::MAX_FRAMED_BYTES);
+        serde_json::to_vec(&record.manifest).unwrap().len() * 2 + note_bytes * 4
+    }
+
+    /// Unwraps a direct source decision into its invoking frames.
+    fn inject_frames(response: Response) -> Vec<AttemptRecord> {
+        let Response::InjectFrames { records } = response else {
+            panic!("expected inject frames");
+        };
+        assert!(
+            records
+                .iter()
+                .all(|record| record.state == AttemptState::Invoking)
+        );
+        records
+    }
+
+    /// Event identifiers carried by each frame, in frame order.
+    fn frame_events(records: &[AttemptRecord]) -> Vec<Vec<String>> {
+        records
+            .iter()
+            .map(|record| {
+                record
+                    .members
+                    .iter()
+                    .map(|member| member.event_id.clone())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A near-limit reservation travels the coordinator to the source; only
+    /// frames that fit beside it and the note become invoking with tickets,
+    /// and the rest stay queued for a fresh attempt. Zero matches the legacy drain.
+    #[test]
+    fn reserved_hook_drain_invokes_only_fitting_frames() {
+        use bridge_core::dispatch::{InjectDrain, MAX_HOOK_RESERVED_WIRE_BYTES};
+
+        let accepted_ms = current_unix_millis();
+        let target = keep_all_binding();
+        let note_bytes = target.recipient_note_bytes;
+        let (tx, _rx) = mpsc::sync_channel(8);
+
+        // Legacy public API, never reserving: the reference frames.
+        let (_legacy_link, mut legacy) = keep_all_source(tx.clone(), &target, accepted_ms);
+        let InjectDrain::Frames(reference) = legacy
+            .storage
+            .drain_system_inject(
+                &attestation_of(&target),
+                current_unix_millis(),
+                &DispatchTiming::default(),
+                true,
+                note_bytes,
+            )
+            .unwrap()
+        else {
+            panic!("expected reference frames");
+        };
+        assert_eq!(
+            frame_events(&reference),
+            [["event-0"], ["event-1"], ["event-2"]]
+        );
+        let sizes: Vec<_> = reference
+            .iter()
+            .map(|record| hook_frame_bytes(record, note_bytes))
+            .collect();
+
+        // Zero reservation through the coordinator matches the legacy drain.
+        let (link, mut zero) = keep_all_source(tx.clone(), &target, accepted_ms);
+        let shared = coordinator(BTreeMap::from([(1000, link)]));
+        let frames = std::thread::scope(|scope| {
+            let drain = scope.spawn(|| drain_hook(&shared, 2000, target.clone(), true, 0));
+            let request = zero.request();
+            assert!(matches!(
+                &request.1,
+                Request::DrainInject {
+                    reserved_wire_bytes: 0,
+                    ..
+                }
+            ));
+            zero.drain(request, target.endpoint_epoch);
+            let Response::HookFrames {
+                source_uid: 1000,
+                frames,
+            } = drain.join().unwrap().unwrap()
+            else {
+                panic!("expected zero-reservation frames");
+            };
+            frames
+        });
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| &frame.record.manifest)
+                .collect::<Vec<_>>(),
+            reference
+                .iter()
+                .map(|record| &record.manifest)
+                .collect::<Vec<_>>()
+        );
+
+        // Exactly two frames fit beside this reservation and the note.
+        let reserved = MAX_HOOK_RESERVED_WIRE_BYTES - (sizes[0] + sizes[1]);
+        assert!(reserved > sizes[2]);
+        let (link, mut near) = keep_all_source(tx.clone(), &target, accepted_ms);
+        let shared = coordinator(BTreeMap::from([(1000, link)]));
+        let frames = std::thread::scope(|scope| {
+            let drain = scope.spawn(|| drain_hook(&shared, 2000, target.clone(), true, reserved));
+            let request = near.request();
+            assert!(matches!(
+                &request.1,
+                Request::DrainInject {
+                    reserved_wire_bytes,
+                    ..
+                } if *reserved_wire_bytes == reserved
+            ));
+            near.drain(request, target.endpoint_epoch);
+            let Response::HookFrames {
+                source_uid: 1000,
+                frames,
+            } = drain.join().unwrap().unwrap()
+            else {
+                panic!("expected the fitting frames");
+            };
+            frames
+        });
+        assert_eq!(frames.len(), 2);
+        for (frame, expected) in frames.iter().zip(&reference) {
+            assert_ne!(frame.ticket, 0);
+            assert_eq!(frame.record.state, AttemptState::Invoking);
+            assert_eq!(frame.record.manifest, expected.manifest);
+            let stored = near
+                .storage
+                .attempt(frame.record.fence.attempt_seq)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.state, AttemptState::Invoking);
+        }
+        assert_ne!(frames[0].ticket, frames[1].ticket);
+        {
+            let state = shared.state.lock().unwrap();
+            assert_eq!(state.tickets.len(), 2);
+            assert!(state.busy.contains_key(&target.address));
+        }
+        assert!(!shared.fatal.load(Ordering::SeqCst));
+        // The frame that did not fit was never reserved; a later hook freezes
+        // it as a fresh attempt.
+        let fresh = inject_frames(crate::system_worker::drain_inject(
+            &mut near.storage,
+            &target,
+            current_unix_millis(),
+            &DispatchTiming::default(),
+            true,
+            0,
+        ));
+        assert_eq!(frame_events(&fresh), [["event-2"]]);
+        assert_eq!(fresh[0].manifest, reference[2].manifest);
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame.record.fence.attempt_seq != fresh[0].fence.attempt_seq)
+        );
+
+        // One byte more leaves room for only the first frame.
+        let (_link, mut tighter) = keep_all_source(tx, &target, accepted_ms);
+        let first = inject_frames(crate::system_worker::drain_inject(
+            &mut tighter.storage,
+            &target,
+            current_unix_millis(),
+            &DispatchTiming::default(),
+            true,
+            reserved + 1,
+        ));
+        assert_eq!(frame_events(&first), [["event-0"]]);
+        let rest = inject_frames(crate::system_worker::drain_inject(
+            &mut tighter.storage,
+            &target,
+            current_unix_millis(),
+            &DispatchTiming::default(),
+            true,
+            0,
+        ));
+        assert_eq!(frame_events(&rest), [["event-1"], ["event-2"]]);
+    }
+
+    /// An out-of-bound reservation fails before selection at the source and is
+    /// fatal at the coordinator before any source is asked; the bound itself
+    /// selects nothing and leaves custody queued.
+    #[test]
+    fn invalid_hook_reservation_is_refused_without_reserving() {
+        use bridge_core::dispatch::MAX_HOOK_RESERVED_WIRE_BYTES;
+
+        let accepted_ms = current_unix_millis();
+        let target = keep_all_binding();
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (link, mut source) = keep_all_source(tx, &target, accepted_ms);
+        for invalid in [MAX_HOOK_RESERVED_WIRE_BYTES + 1, usize::MAX] {
+            assert!(matches!(
+                crate::system_worker::drain_inject(
+                    &mut source.storage,
+                    &target,
+                    current_unix_millis(),
+                    &DispatchTiming::default(),
+                    true,
+                    invalid,
+                ),
+                Response::Failed {}
+            ));
+            assert!(source.storage.attempt(1).unwrap().is_none());
+        }
+        assert!(
+            inject_frames(crate::system_worker::drain_inject(
+                &mut source.storage,
+                &target,
+                current_unix_millis(),
+                &DispatchTiming::default(),
+                true,
+                MAX_HOOK_RESERVED_WIRE_BYTES,
+            ))
+            .is_empty()
+        );
+
+        let shared = coordinator(BTreeMap::from([(1000, link)]));
+        assert!(
+            drain_hook(
+                &shared,
+                2000,
+                target.clone(),
+                true,
+                MAX_HOOK_RESERVED_WIRE_BYTES + 1
+            )
+            .is_err()
+        );
+        assert!(shared.fatal.load(Ordering::SeqCst));
+        assert!(source.incoming.try_recv().is_err());
+        {
+            let state = shared.state.lock().unwrap();
+            assert!(state.busy.is_empty());
+            assert!(state.tickets.is_empty());
+        }
+
+        // Nothing above was consumed: all three frames are still available.
+        let all = inject_frames(crate::system_worker::drain_inject(
+            &mut source.storage,
+            &target,
+            current_unix_millis(),
+            &DispatchTiming::default(),
+            true,
+            0,
+        ));
+        assert_eq!(frame_events(&all), [["event-0"], ["event-1"], ["event-2"]]);
     }
 
     /// An authenticated work hint admits a source poll ahead of its recovery timer.

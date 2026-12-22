@@ -2433,3 +2433,342 @@ fn terminal_status_is_opt_in_and_ttl_is_frozen_at_acceptance() {
     };
     assert_eq!(after.custody_state, bridge_protocol::CustodyState::Pending);
 }
+
+/// Direct-address delivery with wildcard recipients is additionally bounded by
+/// a nonempty grant native-scope list: wrong host, harness and store are
+/// refused without custody, while a matching scope accepts message and inject.
+#[test]
+fn restricted_native_scopes_bound_direct_address_delivery() {
+    let dir = TempDir::new("native-scope-address");
+    let path = dir.path("state.db");
+    let mut scoped = grant(TOKEN, "report-maker");
+    scoped.producer_v1.as_mut().unwrap().native_scopes = vec!["host-1/codex/default".into()];
+    let mut storage = Storage::open(&path, bridge_core::Limits::new(100)).unwrap();
+    storage
+        .install_producer_authorizer(Arc::new(ProducerAuthorizer::new(&[scoped]).unwrap()))
+        .unwrap();
+    storage
+        .register_source_tag("report-maker", "report-maker")
+        .unwrap();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let counts = || -> (u64, u64) {
+        sql.query_row(
+            "SELECT (SELECT COUNT(*) FROM events),(SELECT COUNT(*) FROM publication_intents)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    let allowed = bridge_core::NativeAddress::new(
+        "host-1",
+        bridge_core::Harness::CODEX,
+        "default",
+        "allowed-session",
+    )
+    .unwrap();
+    let refused = [
+        (
+            "wrong-host",
+            bridge_core::NativeAddress::new(
+                "host-2",
+                bridge_core::Harness::CODEX,
+                "default",
+                "allowed-session",
+            )
+            .unwrap(),
+        ),
+        (
+            "wrong-harness",
+            bridge_core::NativeAddress::new(
+                "host-1",
+                bridge_core::Harness::CLAUDE_CODE,
+                "default",
+                "allowed-session",
+            )
+            .unwrap(),
+        ),
+        (
+            "wrong-store",
+            bridge_core::NativeAddress::new(
+                "host-1",
+                bridge_core::Harness::CODEX,
+                "other-store",
+                "allowed-session",
+            )
+            .unwrap(),
+        ),
+    ];
+    let direct = |event: &str, recipient: &bridge_core::NativeAddress, mode: Mode| PublishParams {
+        destination: Destination::Address {
+            address: recipient.to_canonical_string(),
+        },
+        mode,
+        ..publication("unused", event, None)
+    };
+    for (event, recipient) in &refused {
+        for (suffix, mode) in [("message", Mode::Message), ("inject", Mode::Inject)] {
+            let error = storage
+                .publish_v1(
+                    TOKEN,
+                    &direct(&format!("{event}-{suffix}"), recipient, mode),
+                    &|| 1_001,
+                )
+                .expect_err("out-of-scope direct address must be refused");
+            assert_eq!(error.class, ErrorClass::Forbidden, "{event} {mode:?}");
+            assert_eq!(error.effect, Some(MutationEffect::NotCommitted));
+        }
+    }
+    assert_eq!(counts(), (0, 0), "rejected scopes created no custody");
+    for (event, mode) in [
+        ("allowed-message", Mode::Message),
+        ("allowed-inject", Mode::Inject),
+    ] {
+        let accepted = storage
+            .publish_v1(TOKEN, &direct(event, &allowed, mode), &|| 1_002)
+            .unwrap();
+        assert_eq!(
+            accepted.receipt.destination.address,
+            allowed.to_canonical_string()
+        );
+        assert_eq!(accepted.receipt.destination.route_key, None);
+    }
+    assert_eq!(counts(), (2, 2));
+    assert_eq!(
+        sql.query_row(
+            "SELECT mode FROM events WHERE event_id='allowed-inject'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "inject"
+    );
+}
+
+/// Absent and explicitly empty native scopes deserialize identically and keep
+/// the existing direct-address behavior for exact recipient allowlists.
+#[test]
+fn native_scope_omitted_or_empty_preserves_exact_recipient_direct_address() {
+    let dir = TempDir::new("native-scope-empty");
+    let listed = bridge_core::NativeAddress::new(
+        "host-9",
+        bridge_core::Harness::OPENCODE,
+        "store-9",
+        "listed-session",
+    )
+    .unwrap();
+    let other = bridge_core::NativeAddress::new(
+        "host-9",
+        bridge_core::Harness::OPENCODE,
+        "store-9",
+        "other-session",
+    )
+    .unwrap();
+    let omitted: ProducerPolicy =
+        serde_json::from_value(serde_json::json!({ "direct_address": true })).unwrap();
+    let explicit_empty: ProducerPolicy = serde_json::from_value(serde_json::json!({
+        "direct_address": true,
+        "native_scopes": [],
+    }))
+    .unwrap();
+    assert_eq!(omitted, explicit_empty);
+    assert!(omitted.native_scopes.is_empty());
+    let direct = |event: &str, recipient: &bridge_core::NativeAddress, mode: Mode| PublishParams {
+        destination: Destination::Address {
+            address: recipient.to_canonical_string(),
+        },
+        mode,
+        ..publication("unused", event, None)
+    };
+    for (label, policy) in [("omitted", omitted), ("explicit-empty", explicit_empty)] {
+        let path = dir.path(&format!("{label}.db"));
+        let mut exact = grant(TOKEN, "report-maker");
+        exact.recipients = vec![listed.to_canonical_string()];
+        exact.producer_v1 = Some(policy);
+        let mut storage = Storage::open(&path, bridge_core::Limits::new(100)).unwrap();
+        storage
+            .install_producer_authorizer(Arc::new(ProducerAuthorizer::new(&[exact]).unwrap()))
+            .unwrap();
+        storage
+            .register_source_tag("report-maker", "report-maker")
+            .unwrap();
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        let events = |sql: &rusqlite::Connection| {
+            sql.query_row("SELECT COUNT(*) FROM events", [], |row| {
+                row.get::<_, u64>(0)
+            })
+            .unwrap()
+        };
+        let error = storage
+            .publish_v1(TOKEN, &direct("unlisted", &other, Mode::Inject), &|| 1_001)
+            .expect_err("unlisted recipient must stay refused");
+        assert_eq!(error.class, ErrorClass::Forbidden, "{label}");
+        assert_eq!(error.effect, Some(MutationEffect::NotCommitted));
+        assert_eq!(events(&sql), 0, "{label} created no custody on refusal");
+        let accepted = storage
+            .publish_v1(
+                TOKEN,
+                &direct("listed-inject", &listed, Mode::Inject),
+                &|| 1_002,
+            )
+            .unwrap();
+        assert_eq!(
+            accepted.receipt.destination.address,
+            listed.to_canonical_string(),
+            "{label}"
+        );
+        assert_eq!(events(&sql), 1, "{label}");
+    }
+}
+
+/// Nonempty native scopes restrict direct publication additionally to exact
+/// recipient restrictions: listed out-of-scope and unlisted in-scope addresses
+/// both refuse without custody while a listed matching address succeeds.
+#[test]
+fn native_scope_restriction_preserves_recipient_direct_address() {
+    let dir = TempDir::new("native-scope-recipient");
+    let path = dir.path("state.db");
+    let allowed = bridge_core::NativeAddress::new(
+        "host-1",
+        bridge_core::Harness::CODEX,
+        "default",
+        "allowed-session",
+    )
+    .unwrap();
+    let out_of_scope = bridge_core::NativeAddress::new(
+        "host-2",
+        bridge_core::Harness::CODEX,
+        "default",
+        "listed-outside",
+    )
+    .unwrap();
+    let unlisted = bridge_core::NativeAddress::new(
+        "host-1",
+        bridge_core::Harness::CODEX,
+        "default",
+        "unlisted-session",
+    )
+    .unwrap();
+    let mut exact = grant(TOKEN, "report-maker");
+    exact.recipients = vec![
+        allowed.to_canonical_string(),
+        out_of_scope.to_canonical_string(),
+    ];
+    exact.producer_v1.as_mut().unwrap().native_scopes = vec!["host-1/codex/default".into()];
+    let mut storage = Storage::open(&path, bridge_core::Limits::new(100)).unwrap();
+    storage
+        .install_producer_authorizer(Arc::new(ProducerAuthorizer::new(&[exact]).unwrap()))
+        .unwrap();
+    storage
+        .register_source_tag("report-maker", "report-maker")
+        .unwrap();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let direct = |event: &str, recipient: &bridge_core::NativeAddress, mode: Mode| PublishParams {
+        destination: Destination::Address {
+            address: recipient.to_canonical_string(),
+        },
+        mode,
+        ..publication("unused", event, None)
+    };
+    for (event, recipient) in [
+        ("listed-outside", &out_of_scope),
+        ("unlisted-inside", &unlisted),
+    ] {
+        for (suffix, mode) in [("message", Mode::Message), ("inject", Mode::Inject)] {
+            let error = storage
+                .publish_v1(
+                    TOKEN,
+                    &direct(&format!("{event}-{suffix}"), recipient, mode),
+                    &|| 1_001,
+                )
+                .expect_err("recipient and native scope checks must both pass");
+            assert_eq!(error.class, ErrorClass::Forbidden, "{event} {mode:?}");
+            assert_eq!(error.effect, Some(MutationEffect::NotCommitted));
+        }
+    }
+    assert_eq!(
+        sql.query_row("SELECT COUNT(*) FROM events", [], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap(),
+        0
+    );
+    let accepted = storage
+        .publish_v1(
+            TOKEN,
+            &direct("listed-inside-inject", &allowed, Mode::Inject),
+            &|| 1_002,
+        )
+        .unwrap();
+    assert_eq!(
+        accepted.receipt.destination.address,
+        allowed.to_canonical_string()
+    );
+    assert_eq!(
+        sql.query_row("SELECT COUNT(*) FROM events", [], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap(),
+        1
+    );
+}
+
+/// Route publications keep their frozen destination, scope facts and
+/// constraints under a restricted native-scope grant, including inject.
+#[test]
+fn native_scope_grant_preserves_route_delivery() {
+    let dir = TempDir::new("native-scope-route");
+    let path = dir.path("state.db");
+    let mut scoped = grant(TOKEN, "report-maker");
+    scoped.producer_v1.as_mut().unwrap().native_scopes = vec!["host-1/codex/default".into()];
+    let mut storage = Storage::open(&path, bridge_core::Limits::new(100)).unwrap();
+    storage
+        .install_producer_authorizer(Arc::new(ProducerAuthorizer::new(&[scoped]).unwrap()))
+        .unwrap();
+    storage
+        .register_source_tag("report-maker", "report-maker")
+        .unwrap();
+    let mut params = registration("job");
+    params.allowed_modes = Some(vec![Mode::Message, Mode::Inject]);
+    let route = storage
+        .register_call(
+            TOKEN,
+            "register",
+            &params,
+            Some(&origin("route-use", "root")),
+            &|| 1_000,
+        )
+        .unwrap();
+    let mut inject = publication(&route.route_key, "route-inject", None);
+    inject.mode = Mode::Inject;
+    let accepted = storage.publish_v1(TOKEN, &inject, &|| 1_001).unwrap();
+    assert_eq!(
+        accepted.receipt.destination.route_key.as_deref(),
+        Some(route.route_key.as_str())
+    );
+    assert_eq!(
+        accepted.receipt.destination.address,
+        codex("caller").to_canonical_string()
+    );
+    assert_eq!(
+        accepted.receipt.destination.caller_scope.as_deref(),
+        Some(route.caller_scope.as_str())
+    );
+    assert_eq!(
+        accepted.receipt.destination.destination_scope.as_deref(),
+        Some(route.destination_scope.as_str())
+    );
+    let mut auto = publication(&route.route_key, "route-auto", None);
+    auto.mode = Mode::Auto;
+    let error = storage.publish_v1(TOKEN, &auto, &|| 1_002).unwrap_err();
+    assert_eq!(error.class, ErrorClass::Forbidden);
+    assert_eq!(error.effect, Some(MutationEffect::NotCommitted));
+    assert_eq!(
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM events", [], |row| {
+                row.get::<_, u64>(0)
+            })
+            .unwrap(),
+        1
+    );
+}
