@@ -17,7 +17,7 @@ use bridge_core::dispatch::{
     InjectDrain, Invoked, MAX_HOOK_RESERVED_WIRE_BYTES, Outcome, Selection,
 };
 use bridge_core::recovery::EvidenceTier;
-use bridge_core::service::{self, current_unix_millis};
+use bridge_core::service::{self, DaemonInfo, current_unix_millis};
 use bridge_core::{Harness, NativeAddress};
 use serde::Deserialize;
 
@@ -528,7 +528,10 @@ impl Worker {
             pull,
         )
         .map_err(|_| "native channel unavailable")?;
-        self.running.set_daemon_info(channel.daemon_info());
+        self.running.set_daemon_info(DaemonInfo {
+            system: Some(true),
+            ..channel.daemon_info()
+        });
         if self.link.is_closed() || self.phase.load(Ordering::SeqCst) == STOPPING {
             return Err("IPC link closed");
         }

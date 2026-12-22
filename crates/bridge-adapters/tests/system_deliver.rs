@@ -340,7 +340,9 @@ sha256 = "{digest}"
         BufReader::new(stream).read_line(&mut line).unwrap();
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert!(reply["Counts"].is_object(), "{reply}");
-        reply["Counts"]["daemon"]["pull"].clone()
+        let daemon = &reply["Counts"]["daemon"];
+        assert_eq!(daemon["system"], true, "{reply}");
+        daemon["pull"].clone()
     }
 
     /// Runs one real `bridge-hook --pull-gen` prompt and returns its context.

@@ -231,6 +231,7 @@ fn info(build: &str, state: &str) -> Option<DaemonInfo> {
     Some(DaemonInfo {
         build: Some(build.into()),
         pull: Some(state.into()),
+        system: None,
     })
 }
 
@@ -408,12 +409,32 @@ fn a_deadline_that_does_not_fit_the_host_timeout_warns() {
     assert_eq!(event["deadline_cut"], json!(["memory"]));
     assert_eq!(event["very_small"], true);
     assert_eq!(event["system_producer_ms"], 0);
+    assert_eq!(event["system_deadline_cut"], json!(["memory"]));
     // A deadline that fits still warns for the small remainder only.
     lab.pull(2_000, 400, &lab.producer());
     let checks = lab.doctor();
     let event = &check(&checks, "pull.budget").detail["events"][0];
     assert_eq!(event["deadline_cut"], json!([]));
     assert_eq!(check(&checks, "pull.budget").status, "warn");
+}
+
+/// A deadline that only a system account cannot keep is always listed, and
+/// warns only when the running daemon reports that it serves such an account.
+#[test]
+fn a_deadline_cut_only_in_the_system_service_warns_for_its_accounts() {
+    for (system, status) in [(None, "ok"), (Some(true), "warn")] {
+        let daemon = info(HOOK_BUILD, "deliver").map(|info| DaemonInfo { system, ..info });
+        let lab = Lab::new(daemon);
+        lab.pull(9_000, 5_000, &lab.producer());
+        let checks = lab.doctor();
+        let budget = check(&checks, "pull.budget");
+        assert_eq!(budget.status, status);
+        assert_eq!(budget.detail["system_account"], system.is_some());
+        let event = &budget.detail["events"][0];
+        assert_eq!(event["system_producer_ms"], 4_250);
+        assert_eq!(event["deadline_cut"], json!([]));
+        assert_eq!(event["system_deadline_cut"], json!(["memory"]));
+    }
 }
 
 /// A daemon of another build fails; one that reports nothing is unknown.

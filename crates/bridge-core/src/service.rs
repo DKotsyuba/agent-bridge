@@ -325,6 +325,9 @@ pub struct DaemonInfo {
     /// string so that a later state does not break an older client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull: Option<String>,
+    /// `true` for an account worker of the Linux system service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<bool>,
 }
 
 /// A bearer token that never appears in `Debug` output.

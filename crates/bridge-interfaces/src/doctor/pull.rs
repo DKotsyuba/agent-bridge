@@ -99,7 +99,8 @@ pub(super) fn checks(path: &Path, context: &Context<'_>, push: &mut Push<'_>) {
     config_check(&inspection, uid, push);
     if let Some(summary) = &inspection.summary {
         producer_checks(summary, &inspection, push);
-        budget_check(summary, push);
+        let system = matches!(&daemon, Ok(Some(info)) if info.system == Some(true));
+        budget_check(summary, system, push);
     }
     build_check(context, &daemon, push);
     let expected = inspection.summary.as_ref().map(expected_state);
@@ -176,8 +177,10 @@ fn producer_checks(summary: &PullSummary, inspection: &PullInspection, push: &mu
     }
 }
 
-/// `pull.budget`: whether the producers fit inside each host hook timeout.
-fn budget_check(summary: &PullSummary, push: &mut Push<'_>) {
+/// `pull.budget`: whether the producers fit inside each host hook timeout. The
+/// tighter limit of a system account counts only when the daemon reported that
+/// it is one (`system`); it is always shown.
+fn budget_check(summary: &PullSummary, system: bool, push: &mut Push<'_>) {
     let mut warned = false;
     let events: Vec<Value> = summary
         .events
@@ -190,25 +193,30 @@ fn budget_check(summary: &PullSummary, push: &mut Push<'_>) {
                     p.harnesses.contains(&budget.harness) && p.events.contains(&budget.event)
                 })
                 .collect();
-            let cut: Vec<&str> = planned
-                .iter()
-                .filter(|p| p.deadline_ms > budget.producer_ms)
-                .map(|p| p.name.as_str())
-                .collect();
+            let cut_by = |limit_ms| -> Vec<&str> {
+                planned
+                    .iter()
+                    .filter(|p| p.deadline_ms > limit_ms)
+                    .map(|p| p.name.as_str())
+                    .collect()
+            };
+            let cut = cut_by(budget.producer_ms);
+            let system_cut = cut_by(budget.system_producer_ms);
             // Less left for producers than Bridge keeps for itself.
             let small = !planned.is_empty() && budget.producer_ms < budget.reserved_ms;
-            warned |= small || !cut.is_empty();
+            warned |= small || !cut.is_empty() || (system && !system_cut.is_empty());
             json!({"harness": budget.harness, "event": budget.event,
                    "host_timeout_ms": budget.host_timeout_ms, "reserved_ms": budget.reserved_ms,
                    "producer_ms": budget.producer_ms,
-                   "system_producer_ms": budget.system_producer_ms, "deadline_cut": cut, "very_small": small})
+                   "system_producer_ms": budget.system_producer_ms, "deadline_cut": cut,
+                   "system_deadline_cut": system_cut, "very_small": small})
         })
         .collect();
     push(
         "pull.budget",
         if warned { "warn" } else { "ok" },
-        json!({"events": events,
-               "note": "producer_ms is an upper bound: admission time is taken from it too. An account of the Linux system service gets system_producer_ms instead, which the status does not consider. For deadline_cut or very_small raise the host hook timeout and host_timeout_ms together, or lower deadline_ms"}),
+        json!({"events": events, "system_account": system,
+               "note": "producer_ms is an upper bound: admission time is taken from it too. An account of the Linux system service gets system_producer_ms and system_deadline_cut instead; the status considers them only when the running daemon reports that it is one (system_account). For a cut deadline or very_small raise the host hook timeout and host_timeout_ms together, or lower deadline_ms"}),
     );
 }
 

@@ -15,7 +15,9 @@ source, and the crates are not published to crates.io.
   hooks of earlier releases are unchanged, and no wire or schema changed.
 - The operator `counts` response of a system account reports its build and Pull
   state, so `bridge doctor` checks them. `pull.budget` shows
-  `system_producer_ms`, the producer time left in the system service.
+  `system_producer_ms`, the producer time left in the system service, and
+  `system_deadline_cut`, the producers that exceed it. The latter warns when the
+  running daemon reports the new optional `system` fact.
 
 ## [0.11.0] - 2026-12-22
 

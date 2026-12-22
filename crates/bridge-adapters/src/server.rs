@@ -841,6 +841,7 @@ impl ChannelServer {
                 option_env!("BRIDGE_BUILD_LABEL").unwrap_or("dev")
             )),
             pull: Some(self.pull_state().into()),
+            system: None,
         }
     }
 
