@@ -55,6 +55,21 @@ fn write(path: &Path, text: &str) {
         .unwrap();
 }
 
+/// Installs a synthetic Pull producer in `dir` and returns its path. Bridge runs
+/// producers only from directories nobody else can change, which the directory
+/// of the test's Node.js may not be, as with Homebrew.
+fn producer(dir: &Path) -> String {
+    let path = dir.join("producer");
+    let script = format!(
+        "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
+        node().display(),
+        fixture("pull_producer.mjs").display()
+    );
+    write(&path, &script);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
 /// A Bridge installation for OpenCode sessions under one private directory.
 struct Bridge {
     /// Everything of the test; removed at the end.
@@ -64,14 +79,9 @@ struct Bridge {
 }
 
 impl Bridge {
-    /// Starts a daemon in a new directory; see [`Bridge::start_in`].
-    fn start(tag: &str, argv: &[&str], events: &[&str], deadline_ms: u64) -> Bridge {
-        Bridge::start_in(TempDir::new(tag), argv, events, deadline_ms)
-    }
-
     /// Starts a daemon in `dir` whose only producer runs `argv` after every tool
     /// and prompt event in `events`, with `deadline_ms`.
-    fn start_in(dir: TempDir, argv: &[&str], events: &[&str], deadline_ms: u64) -> Bridge {
+    fn start(dir: TempDir, argv: &[&str], events: &[&str], deadline_ms: u64) -> Bridge {
         let root = dir.0.display();
         let channel = dir.0.join("ch/c.sock");
         bridge_adapters::server::private_directory(&dir.0.join("ch")).unwrap();
@@ -285,10 +295,10 @@ fn call(session: &str, id: &str) -> Value {
 #[test]
 fn opencode_receives_context_at_both_points() {
     for version in ["2.3.0", "2.6.6"] {
-        let producer = [node(), fixture("pull_producer.mjs")];
-        let argv = producer.each_ref().map(|part| part.to_str().unwrap());
+        let dir = TempDir::new("oc-ctx");
+        let producer = producer(&dir.0);
         let events = ["UserPromptSubmit", "PostToolUse"];
-        let mut bridge = Bridge::start("oc-ctx", &argv, &events, 10_000);
+        let mut bridge = Bridge::start(dir, &[&producer], &events, 10_000);
         let mut host = Host::start(&bridge.dir.0, version, &[bridge.plugin()], &[]);
 
         let prompt = json!({"op": "prompt", "session": "root", "id": "m1", "text": "user text"});
@@ -342,9 +352,9 @@ fn opencode_receives_context_at_both_points() {
 /// than the producer deadline allows; an overlapping call is not delayed.
 #[test]
 fn opencode_call_survives_a_producer_timeout() {
-    let producer = [node(), fixture("pull_producer.mjs")];
-    let argv = producer.each_ref().map(|part| part.to_str().unwrap());
-    let bridge = Bridge::start("oc-slow", &argv, &["PostToolUse"], 5_000);
+    let dir = TempDir::new("oc-slow");
+    let producer = producer(&dir.0);
+    let bridge = Bridge::start(dir, &[&producer], &["PostToolUse"], 5_000);
     let mut host = Host::start(&bridge.dir.0, "2.6.6", &[bridge.plugin()], &[]);
     let started = Instant::now();
     assert_eq!(
@@ -492,7 +502,7 @@ fn opencode_joint_with_agent_lsp() {
         Lsp::install(&root, &dir);
         let command = Lsp::program(&dir, "agent-lsp");
         let argv = [command.to_str().unwrap(), "hook", "bridge-pull"];
-        let mut bridge = Bridge::start_in(lab, &argv, &["PostToolUse"], 3_000);
+        let mut bridge = Bridge::start(lab, &argv, &["PostToolUse"], 3_000);
         let read = |id: &str| call("root", id);
 
         // Migration: Bridge asks already, Agent LSP still leaves it to its plugin.
