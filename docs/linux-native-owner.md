@@ -258,6 +258,10 @@ written". It proves neither acceptance nor context. The same state in reply to
 `wake_only:true` or from another harness is an unusable receipt, so the outcome is
 unknown.
 
+While the session stays active, a `known_unsent` answer to `wake_only:false` with
+reason `not_idle`, `awaiting_input`, `finished` or `capacity` makes Bridge ask
+again after 1 second, then after twice as long each time, up to 60 seconds.
+
 ### Owner identity
 
 The current owner peer must be the native process's exact direct parent with

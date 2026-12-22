@@ -802,16 +802,43 @@ const RESUME_HISTORY_GATE: &str = " AND NOT EXISTS (
     WHERE am.publisher_id=e.publisher_id AND am.event_id=e.event_id
       AND a.note LIKE 'resume_accepted_no_message:%')";
 
+/// Urgent messages whose active-input backoff has elapsed.
+///
+/// An owner refusal is refunded, so the event's own retry count and time cannot
+/// slow it down, and that time would also delay PostToolUse. The delay is derived
+/// from the refusals recorded under the current endpoint epoch instead: it doubles
+/// from [`RETRY_BASE_MS`] up to [`OWNER_RECHECK_MS`] and applies to this route only.
+fn active_input_ready() -> String {
+    format!(
+        "e.mode = 'message' AND e.urgent = 1 AND ?2 >= COALESCE((
+             SELECT MAX(a.updated_ms)
+                    + MIN({OWNER_RECHECK_MS}, {RETRY_BASE_MS} << MIN(COUNT(*) - 1, 6))
+             FROM attempt_members am
+             JOIN attempts a ON a.attempt_seq = am.attempt_seq
+             JOIN bindings b ON b.recipient = a.recipient AND b.endpoint_epoch = a.endpoint_epoch
+             WHERE am.publisher_id = e.publisher_id AND am.event_id = e.event_id
+               AND a.state = 'known_unsent' AND a.note GLOB 'known_unsent: deferred; *'
+               AND a.proof_ref GLOB '{ACTIVE_INPUT_ROUTE}*'), 0)"
+    )
+}
+
 /// Selects normal modes and admits urgent work only on its qualified path.
-fn path_modes(mode: EffectiveMode, attestation: &Attestation, tool_boundary: bool) -> &'static str {
+///
+/// The predicate may use `?2`, the current time. The Codex recheck of an owner
+/// that accepts active input leaves urgent messages to that route, so a refused
+/// one is not also sent as a recheck.
+fn path_modes(mode: EffectiveMode, attestation: &Attestation, tool_boundary: bool) -> String {
     match mode {
         EffectiveMode::Inject if tool_boundary => "(e.urgent = 1 OR e.mode IN ('inject','auto'))",
         EffectiveMode::Inject => "e.mode IN ('inject','auto')",
         EffectiveMode::Message if attestation.lifecycle == Lifecycle::Inactive => {
             "e.mode IN ('message','auto')"
         }
+        EffectiveMode::Message if attestation.proof_ref.starts_with(ACTIVE_INPUT_ROUTE) => {
+            return active_input_ready();
+        }
         EffectiveMode::Message if attestation.takes_active_input() => {
-            "e.mode = 'message' AND e.urgent = 1"
+            "e.mode IN ('message','auto') AND e.urgent = 0"
         }
         EffectiveMode::Message if owner_recheck(attestation) => "e.mode IN ('message','auto')",
         EffectiveMode::Message if attestation.capabilities.inject => {
@@ -819,6 +846,7 @@ fn path_modes(mode: EffectiveMode, attestation: &Attestation, tool_boundary: boo
         }
         EffectiveMode::Message => "e.mode = 'message'",
     }
+    .into()
 }
 
 /// Recognizes a conditional handoff on a verified live Codex owner route.
@@ -1029,14 +1057,10 @@ pub(crate) fn set_hold(
     Ok(())
 }
 
-/// Opens or checks a durable owner hold before attempting a wake-only handoff.
-/// The caller advances the timestamp only when actually reserving a recheck.
-fn owner_recheck_hold(
-    tx: &Connection,
-    recipient: &str,
-    now_ms: u64,
-) -> Result<(String, bool), CoreError> {
-    let existing: Option<(String, i64)> = tx
+/// Reads the owner hold of a recipient: its reason and the time of its last
+/// recheck. Holds with any other reason are not owner holds.
+fn owner_hold(tx: &Connection, recipient: &str) -> Result<Option<(String, u64)>, CoreError> {
+    let row: Option<(String, i64)> = tx
         .query_row(
             "SELECT reason, updated_ms FROM recipient_holds WHERE recipient=?1
              AND reason IN (?2,?3,?4)",
@@ -1049,11 +1073,38 @@ fn owner_recheck_hold(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some((reason, last)) = existing {
-        return Ok((
-            reason,
-            now_ms.saturating_sub(from_sql(last)?) >= OWNER_RECHECK_MS,
-        ));
+    row.map(|(reason, last)| Ok((reason, from_sql(last)?)))
+        .transpose()
+}
+
+/// Shows the reason an owner refused active input. The timer of an existing
+/// owner hold belongs to the recheck of other work, so it is not restarted.
+fn refuse_active_input(
+    tx: &Connection,
+    recipient: &str,
+    reason: &str,
+    now_ms: u64,
+) -> Result<(), CoreError> {
+    let existing = owner_hold(tx, recipient)?;
+    set_hold(tx, recipient, Some(reason), now_ms)?;
+    if let Some((_, last)) = existing {
+        tx.execute(
+            "UPDATE recipient_holds SET updated_ms = ?1 WHERE recipient = ?2",
+            params![to_sql(last)?, recipient],
+        )?;
+    }
+    Ok(())
+}
+
+/// Opens or checks a durable owner hold before attempting a wake-only handoff.
+/// The caller advances the timestamp only when actually reserving a recheck.
+fn owner_recheck_hold(
+    tx: &Connection,
+    recipient: &str,
+    now_ms: u64,
+) -> Result<(String, bool), CoreError> {
+    if let Some((reason, last)) = owner_hold(tx, recipient)? {
+        return Ok((reason, now_ms.saturating_sub(last) >= OWNER_RECHECK_MS));
     }
     set_hold(tx, recipient, Some(OWNER_NOT_IDLE), now_ms)?;
     Ok((OWNER_NOT_IDLE.into(), false))
@@ -1483,7 +1534,8 @@ fn reserve_in(
         } else {
             ""
         };
-    let active_input = mode == EffectiveMode::Message && attestation.takes_active_input();
+    let active_input =
+        mode == EffectiveMode::Message && attestation.proof_ref.starts_with(ACTIVE_INPUT_ROUTE);
     let keep_message_work = mode == EffectiveMode::Inject || active_input;
     let hold = gate(tx, attestation, mode)?;
     if let Some(reason) = hold {
@@ -1861,7 +1913,8 @@ fn reserve_in(
     }
     if let Some(reason) = owner_hold_reason {
         set_hold(tx, &recipient, Some(&reason), now_ms)?;
-    } else {
+    } else if !active_input {
+        // An active-input hold keeps its age until the owner takes the message.
         clear_path_hold(tx, &recipient, keep_message_work, now_ms)?;
     }
     let record = load_attempt(tx, attempt_seq)?
@@ -2012,18 +2065,22 @@ impl Storage {
             )
         };
         let selection = if mode == EffectiveMode::Message && attestation.takes_active_input() {
-            match reserve(&attestation.active_input_route())? {
-                // Other message work follows the rules of an owner without
-                // active input: the Codex recheck, or waiting for idle.
-                Selection::Idle if owner_recheck(attestation) => {
-                    reserve(&attestation.clone().with_active_input(false))?
-                }
+            let mut selection = reserve(&attestation.active_input_route())?;
+            // Other message work follows the rules of an owner without active
+            // input: the Codex recheck, or waiting for idle.
+            if selection == Selection::Idle && owner_recheck(attestation) {
+                selection = reserve(attestation)?;
+            }
+            match selection {
                 Selection::Idle => {
                     let recipient = attestation.address.to_canonical_string();
                     if crate::recovery::message_work_waiting(&tx, &recipient, now_ms)? {
                         Selection::Held(owner_recheck_hold(&tx, &recipient, now_ms)?.0)
                     } else {
-                        set_hold(&tx, &recipient, None, now_ms)?;
+                        // A recheck in flight still owns its hold and timer.
+                        if !owner_recheck(attestation) {
+                            set_hold(&tx, &recipient, None, now_ms)?;
+                        }
                         Selection::Idle
                     }
                 }
@@ -2976,9 +3033,12 @@ pub(crate) fn apply_outcome(
         && record.state == AttemptState::Invoking
         && !owned_members.is_empty()
         && stored_epoch(tx, &record.fence.recipient)? == Some(record.fence.endpoint_epoch);
-    // An active-input reservation already cleared or kept its hold.
-    if conditional_owner && current_owner_attempt && state != AttemptState::KnownUnsent {
-        set_hold(tx, &record.fence.recipient, None, now_ms)?;
+    if current_owner_attempt && state != AttemptState::KnownUnsent {
+        if conditional_owner {
+            set_hold(tx, &record.fence.recipient, None, now_ms)?;
+        } else {
+            clear_path_hold(tx, &record.fence.recipient, true, now_ms)?;
+        }
     }
     match state {
         AttemptState::NativeAccepted => {
@@ -3053,7 +3113,11 @@ pub(crate) fn apply_outcome(
             if let Some(reason) = owner_hold
                 && current_owner_attempt
             {
-                set_hold(tx, &record.fence.recipient, Some(reason), now_ms)?;
+                if record.active_input() {
+                    refuse_active_input(tx, &record.fence.recipient, reason, now_ms)?;
+                } else {
+                    set_hold(tx, &record.fence.recipient, Some(reason), now_ms)?;
+                }
             }
             resolve_attempt_incidents(
                 tx,
@@ -3363,6 +3427,10 @@ fn return_unsent(
                                     .is_some_and(|epoch| epoch > record.fence.endpoint_epoch)
                             {
                                 RETRY_BASE_MS
+                            } else if deferred && record.active_input() {
+                                // `active_input_ready` delays the owner route
+                                // alone; PostToolUse may take the event now.
+                                0
                             } else {
                                 retry_delay_ms(attempts)
                             }
