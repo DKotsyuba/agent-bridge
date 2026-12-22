@@ -3501,6 +3501,57 @@ mod tests {
         assert!(owner_is_asked(&mut storage, after + 2_000));
     }
 
+    /// An owner that proves it sent nothing, without marking the refusal as
+    /// temporary (unavailable, out of budget, socket down), never uses up the
+    /// urgent message: PostToolUse still takes it after more such refusals than
+    /// the automatic attempt budget holds.
+    #[test]
+    fn an_unsent_active_input_never_exhausts_the_urgent_message() {
+        let running = running_binding();
+        let timing = DispatchTiming::default();
+        let unsent = WireOutcome::KnownUnsent {
+            evidence: "native owner route did not send: owner socket unavailable".into(),
+        };
+        let (mut storage, sent) = dispatch_active(
+            urgent_source(&["only"]),
+            vec![running.clone()],
+            &unsent,
+            Duration::ZERO,
+            |_| {},
+        );
+        assert_eq!(sent.len(), 1);
+        let mut now_ms = current_unix_millis();
+        for round in 0..8 {
+            now_ms += 61_000;
+            let Response::Attempt {
+                attempt: Some(record),
+                ..
+            } = crate::system_worker::reserve_message(&mut storage, &running, now_ms, &timing)
+            else {
+                panic!("round {round}: the owner is not asked again");
+            };
+            let Response::Attempt {
+                attempt: Some(invoking),
+                ..
+            } = crate::system_worker::mark_invoking(&mut storage, &record.fence, &running, now_ms)
+            else {
+                panic!("round {round}: invocation refused");
+            };
+            storage
+                .record_outcome(&invoking.fence, unsent.clone().into(), now_ms)
+                .unwrap();
+        }
+        let records = inject_frames(crate::system_worker::drain_inject(
+            &mut storage,
+            &running,
+            now_ms,
+            &timing,
+            true,
+            0,
+        ));
+        assert_eq!(frame_events(&records), [["only"]]);
+    }
+
     /// A binding update fences admission until an already-issued hook finishes.
     #[test]
     fn binding_update_waits_for_issued_hook() {
