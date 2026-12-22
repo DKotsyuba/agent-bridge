@@ -4,7 +4,9 @@ All notable changes to Agent Bridge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions describe the
 source, and the crates are not published to crates.io.
 
-## 0.11.0 — 2026-12-22
+## Unreleased
+
+## [0.11.0] - 2026-12-22
 
 ### Fixed
 
