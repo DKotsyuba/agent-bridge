@@ -288,7 +288,11 @@ within the plan deadline (1–60000 ms); each request is valid, carries an empty
 `native`, the `request_id` `<event_key>:<producer>`, the payload's own pull event
 (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`; tool events
 need their `tool_use_id`) and source, this harness, and the same mode and actor
-as the others; a child-marked payload is planned only for the `child` role; and
+as the others; a child-marked payload is planned only for the `child` role; search
+tool selectors (`tool_match:`/`tool_input.` for a Claude Code root,
+`search_match:`/`search_input.` for Codex and children) match this harness,
+role, tool and call, as described in
+[the search projection rules](../../../docs/configuration.md#opt-in-search_v1-tool-projection); and
 each command has 1–32 arguments of at most 1024 bytes. A plan the hook did not
 offer for is never run. The hook then copies only the planned string selectors
 from its own payload into each request; `prompt` and raw `tool_input` or

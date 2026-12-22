@@ -679,8 +679,6 @@ host_timeout_ms = { SessionStart = 10000, UserPromptSubmit = 10000, PreToolUse =
         let memory_both = both(memory_argv("claude"), memory_argv("codex"));
         let run_both = both(run_argv("claude_uds"), run_argv("codex_queue"));
         let quota_both = both(quota_argv("claude"), quota_argv("codex"));
-        let memory_claude = memory_argv("claude");
-        let memory_codex = memory_argv("codex");
         format!(
             r#"version = 1
 deliver_generations = [{DELIVER}]
@@ -705,22 +703,14 @@ max_bytes = {memory_max}
 name = "memory-search"
 order = 10
 events = ["PreToolUse"]
+roles = ["root", "child"]
 tool_projection = "search_v1"
 tools.claude-code = ["Bash", "Grep"]
+tools.codex = ["Bash"]
 fields = ["session_id", "hook_event_name", "cwd", "tool_name", "agent_id", "agent_transcript_path"]
 deadline_ms = 2000
 max_bytes = {tool_max}
-argv.claude-code = {memory_claude}
-
-[[producer]]
-name = "memory-codex-search"
-order = 10
-events = ["PreToolUse"]
-tools.codex = ["Bash"]
-fields = ["session_id", "hook_event_name", "cwd", "tool_name"]
-deadline_ms = 2000
-max_bytes = {tool_max}
-argv.codex = {memory_codex}
+{memory_both}
 
 [[producer]]
 name = "run"
@@ -1235,7 +1225,7 @@ host_id = "{HOST}"
             "7 daemon warns about the unconfirmed reply",
             "no warning",
         );
-        self.known(
+        self.expect(
             self.log().contains("pull_unconfirmed"),
             harness,
             "7 the daemon log names the unconfirmed reply `pull_unconfirmed`",
@@ -1319,36 +1309,33 @@ host_id = "{HOST}"
             json!({"tool_name": "Bash", "tool_use_id": call,
                    "tool_input": {"command": "rg synthetic_alpha"}})
         };
-        if harness == Harness::CODEX {
-            let shell = self.hook(&session, "PreToolUse", bash("call-shell"));
-            self.note("8 Codex shell grep", harness, shell.summary());
-            self.known(
-                shell.items() == ["nudge"],
-                harness,
-                "8 a Codex shell grep of an indexed repository gets the nudge",
-                &shell.summary(),
-            );
-        } else {
-            let first = self.hook(&session, "PreToolUse", bash("call-1"));
-            self.items("8 first grep (Bash)", harness, &first, &["nudge"]);
-            let second = self.hook(&session, "PreToolUse", grep("call-2"));
-            self.note("8 second grep (Grep)", harness, second.summary());
-            self.expect(
-                second.stdout.is_empty(),
-                harness,
-                "8 nudge once per session",
-                &second.summary(),
-            );
-            self.start_session(&session, "compact");
-            let third = self.hook(&session, "PreToolUse", grep("call-3"));
-            self.note("8 grep after compaction", harness, third.summary());
-            self.expect(
-                third.stdout.is_empty(),
-                harness,
-                "8 compaction does not repeat the nudge",
-                &third.summary(),
-            );
-        }
+        // Codex searches through its shell only.
+        let search = |call: &str| {
+            if harness == Harness::CODEX {
+                bash(call)
+            } else {
+                grep(call)
+            }
+        };
+        let first = self.hook(&session, "PreToolUse", bash("call-1"));
+        self.items("8 first grep (Bash)", harness, &first, &["nudge"]);
+        let second = self.hook(&session, "PreToolUse", search("call-2"));
+        self.note("8 second grep", harness, second.summary());
+        self.expect(
+            second.stdout.is_empty(),
+            harness,
+            "8 nudge once per session",
+            &second.summary(),
+        );
+        self.start_session(&session, "compact");
+        let third = self.hook(&session, "PreToolUse", search("call-3"));
+        self.note("8 grep after compaction", harness, third.summary());
+        self.expect(
+            third.stdout.is_empty(),
+            harness,
+            "8 compaction does not repeat the nudge",
+            &third.summary(),
+        );
 
         let agent = self.agent(None, "unbound task");
         let receipt = json!({"agent_id": agent, "sequence": 1});
@@ -1410,22 +1397,43 @@ host_id = "{HOST}"
                 &run.summary(),
             );
         }
-        let mut tool = child.clone();
-        tool["tool_name"] = json!(if harness == Harness::CODEX {
-            "Bash"
-        } else {
-            "Grep"
-        });
-        tool["tool_use_id"] = json!("child-call");
-        tool["tool_input"] = json!({"pattern": "synthetic_alpha", "command": "rg synthetic_alpha"});
-        let run = self.hook(&session, "PreToolUse", tool);
-        self.note("9 child grep", harness, run.summary());
-        self.known(
-            run.items() == ["nudge"],
-            harness,
-            "9 a child's grep of an indexed repository gets the nudge",
-            &run.summary(),
-        );
+        let grep = |mut extra: Value, call: &str| {
+            extra["tool_name"] = json!(if harness == Harness::CODEX {
+                "Bash"
+            } else {
+                "Grep"
+            });
+            extra["tool_use_id"] = json!(call);
+            extra["tool_input"] =
+                json!({"pattern": "synthetic_alpha", "command": "rg synthetic_alpha"});
+            extra
+        };
+        let mut second = child.clone();
+        second["agent_id"] = json!("joint-child-2");
+        for (name, actor) in [("first", &child), ("second", &second)] {
+            let run = self.hook(
+                &session,
+                "PreToolUse",
+                grep(actor.clone(), &format!("{name}-1")),
+            );
+            self.items(&format!("9 {name} child's grep"), harness, &run, &["nudge"]);
+            let again = self.hook(
+                &session,
+                "PreToolUse",
+                grep(actor.clone(), &format!("{name}-2")),
+            );
+            self.note(
+                &format!("9 {name} child's next grep"),
+                harness,
+                again.summary(),
+            );
+            self.expect(
+                again.stdout.is_empty(),
+                harness,
+                "9 one nudge per child",
+                &again.summary(),
+            );
+        }
         let same = cookies(self) == root;
         self.expect(
             same,
@@ -1440,6 +1448,13 @@ host_id = "{HOST}"
             harness,
             "9 root stays quiet",
             &quiet.summary(),
+        );
+        let own = self.hook(&session, "PreToolUse", grep(json!({}), "root-1"));
+        self.items(
+            "9 root's own grep after its children",
+            harness,
+            &own,
+            &["nudge"],
         );
     }
 

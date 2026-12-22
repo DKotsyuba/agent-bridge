@@ -40,11 +40,16 @@
 //! stores item text or projected native fields.
 //!
 //! Tool input reaches only a producer configured with `tool_projection =
-//! "search_v1"`, at a root Claude Code `PreToolUse` of one of its exact tools.
-//! For that plan entry the daemon names the reserved selectors of the current
-//! tool (`SEARCH_TOOLS`) next to `tool_name`, and the hook alone fills them
-//! from its own payload; the daemon never reads, stores or logs tool input,
-//! and configured `fields` can never name a tool selector.
+//! "search_v1"`, at a Claude Code or Codex `PreToolUse` of one of that
+//! harness's exact search tools (`Projection::tools`), for a root or a child
+//! actor as its `roles` say. For that plan entry the daemon names the reserved
+//! selectors of the current tool (`SEARCH_TOOLS`) next to `tool_name`, and the
+//! hook alone fills them from its own payload; the daemon never reads, stores or
+//! logs tool input, and configured `fields` can never name a tool selector.
+//! A Claude Code root plan spells them `tool_match:`/`tool_input.`; every other
+//! plan spells them `search_match:`/`search_input.`, which a hook that predates
+//! Codex and child projection ignores, so its producer runs without tool input
+//! instead of the hook refusing the whole plan.
 //!
 //! In the same way, a tool response receipt reaches only a producer configured
 //! with `tool_projection = "run_bind_v1"`, at a root Claude Code or Codex
@@ -181,8 +186,8 @@ const MAX_TOOLS: usize = 32;
 /// The opt-in tool input projection, `tool_projection = "search_v1"`.
 const SEARCH_V1: &str = "search_v1";
 
-/// The `search_v1` tools and, for each, the reserved `tool_input` keys the hook
-/// may project (required key first); the daemon only names them.
+/// The `search_v1` tools and, for each, the `tool_input` keys the hook may
+/// project (required key first); the daemon only names them.
 const SEARCH_TOOLS: [(&str, &[&str]); 2] = [("Bash", &["command"]), ("Grep", &["pattern", "path"])];
 
 /// The opt-in tool response receipt projection, `tool_projection =
@@ -550,13 +555,14 @@ fn enabled_by_default() -> bool {
     true
 }
 
-/// An opt-in reserved tool projection (`tool_projection`): a root producer of
-/// one tool event and exact tools, whose plan entries name reserved selectors
-/// that the hook alone fills from its own payload.
+/// An opt-in reserved tool projection (`tool_projection`): a producer of one
+/// tool event and exact tools, whose plan entries name reserved selectors that
+/// the hook alone fills from its own payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Projection {
-    /// `search_v1`: the reserved `tool_input` keys of a root Claude Code
-    /// `PreToolUse` of exact search tools ([`SEARCH_TOOLS`]).
+    /// `search_v1`: the reserved `tool_input` keys of a Claude Code or Codex
+    /// `PreToolUse` of exact search tools ([`SEARCH_TOOLS`]), for root and
+    /// child actors.
     SearchV1,
     /// `run_bind_v1`: the receipt selector [`RUN_BIND_SELECTOR`] of a root
     /// Claude Code or Codex `PostToolUse` of exact Agent Run start tools
@@ -565,23 +571,32 @@ enum Projection {
 }
 
 impl Projection {
-    /// The one event and the harnesses this projection serves.
-    fn scope(self) -> (HookKind, &'static [Harness]) {
+    /// The one event this projection serves.
+    fn event(self) -> HookKind {
         match self {
-            Self::SearchV1 => (HookKind::PreToolUse, &[Harness::CLAUDE_CODE]),
-            Self::RunBindV1 => (
-                HookKind::PostToolUse,
-                &[Harness::CLAUDE_CODE, Harness::CODEX],
-            ),
+            Self::SearchV1 => HookKind::PreToolUse,
+            Self::RunBindV1 => HookKind::PostToolUse,
         }
     }
 
-    /// Whether `tool` is exactly one of this projection's tools.
-    fn has_tool(self, tool: &str) -> bool {
-        match self {
-            Self::SearchV1 => SEARCH_TOOLS.iter().any(|(name, _)| *name == tool),
-            Self::RunBindV1 => RUN_BIND_TOOLS.contains(&tool),
+    /// The exact native tool names this projection serves on `harness`; none
+    /// means it does not serve that harness. Codex has one search tool, its
+    /// shell, which its hooks name `Bash`.
+    fn tools(self, harness: &str) -> &'static [&'static str] {
+        let claude = harness == Harness::CLAUDE_CODE.as_str();
+        if !claude && harness != Harness::CODEX.as_str() {
+            return &[];
         }
+        match self {
+            Self::SearchV1 if claude => &["Bash", "Grep"],
+            Self::SearchV1 => &["Bash"],
+            Self::RunBindV1 => &RUN_BIND_TOOLS,
+        }
+    }
+
+    /// Whether this projection serves only root actors.
+    fn root_only(self) -> bool {
+        self == Self::RunBindV1
     }
 }
 
@@ -609,7 +624,7 @@ struct Producer {
     /// Trusted command by harness.
     argv: BTreeMap<String, Vec<String>>,
     /// Opt-in reserved tool selectors of the current tool; such a producer
-    /// serves only root actors at its projection's one event and exact tools.
+    /// serves only its projection's one event and exact tools.
     projection: Option<Projection>,
 }
 
@@ -628,14 +643,17 @@ impl Producer {
                 }))
     }
 
-    /// The fields of this producer's plan entry for an event of `tool`: the
-    /// configured selectors, then the reserved selectors of exactly that tool
-    /// for a projecting producer. A `search_v1` entry adds `tool_name` once,
-    /// `tool_match:<tool>` and the tool's `tool_input` keys; a `run_bind_v1`
-    /// entry (which configures `tool_name` itself) adds `tool_match:<tool>` and
-    /// [`RUN_BIND_SELECTOR`]. Planning guarantees a projecting producer serves
-    /// only its exact tools; every added name is a constant, never a value.
-    fn plan_fields(&self, tool: Option<&str>) -> Vec<String> {
+    /// The fields of this producer's plan entry for an event of `tool` by a
+    /// `root` or child actor of `harness`: the configured selectors, then the
+    /// reserved selectors of exactly that tool for a projecting producer. A
+    /// `search_v1` entry adds `tool_name` once, a match selector and one
+    /// selector per input key: `tool_match:<tool>` and `tool_input.<key>` for a
+    /// Claude Code root, else `search_match:<tool>` and `search_input.<key>`,
+    /// which an older hook ignores. A `run_bind_v1` entry (which configures
+    /// `tool_name` itself) adds `tool_match:<tool>` and [`RUN_BIND_SELECTOR`].
+    /// Planning guarantees a projecting producer serves only its exact tools;
+    /// every added name is a constant, never a value.
+    fn plan_fields(&self, harness: Harness, root: bool, tool: Option<&str>) -> Vec<String> {
         let mut fields = self.fields.clone();
         let search = SEARCH_TOOLS
             .iter()
@@ -644,8 +662,13 @@ impl Producer {
             if !fields.iter().any(|field| field == "tool_name") {
                 fields.push("tool_name".into());
             }
-            fields.push(format!("tool_match:{name}"));
-            fields.extend(keys.iter().map(|key| format!("tool_input.{key}")));
+            let family = if root && harness == Harness::CLAUDE_CODE {
+                "tool"
+            } else {
+                "search"
+            };
+            fields.push(format!("{family}_match:{name}"));
+            fields.extend(keys.iter().map(|key| format!("{family}_input.{key}")));
         }
         let run_bind = RUN_BIND_TOOLS
             .iter()
@@ -862,7 +885,10 @@ impl PullConfig {
                     producers
                         .iter()
                         .filter(|p| {
-                            p.projection.is_some() && p.serves(harness, *kind, true, Some(tool))
+                            p.projection.is_some()
+                                && [true, false]
+                                    .iter()
+                                    .any(|root| p.serves(harness, *kind, *root, Some(tool)))
                         })
                         .count()
                         > 1
@@ -1038,34 +1064,32 @@ fn producer(
     } else if !raw.tools.is_empty() {
         return Err("pull producer tools need a tool event");
     }
-    // A tool projection is opt-in and narrow: root actors at its one event
-    // only, of exact, distinct tools of its own (no wildcard), on its own
-    // harnesses. The tools match the argv harnesses (checked above).
+    // A tool projection is opt-in and narrow: its one event only, of exact,
+    // distinct tools of its own (no wildcard) on each harness it serves, and
+    // root actors only for a receipt. The tools match the argv harnesses
+    // (checked above).
     let projection = match raw.tool_projection.as_deref() {
         None => None,
         Some(SEARCH_V1) => Some(Projection::SearchV1),
         Some(RUN_BIND_V1) => Some(Projection::RunBindV1),
         Some(_) => return Err("pull producer tool_projection must be search_v1 or run_bind_v1"),
     };
-    if let Some(projection) = projection {
-        let (event, harnesses) = projection.scope();
-        if kinds != [event]
-            || raw.roles != ["root"]
+    if let Some(projection) = projection
+        && (kinds != [projection.event()]
+            || (projection.root_only() && raw.roles != ["root"])
             || raw.tools.iter().any(|(harness, names)| {
-                harnesses.iter().all(|allowed| allowed.as_str() != harness)
-                    || !distinct(names)
-                    || names.iter().any(|name| !projection.has_tool(name))
-            })
-        {
-            return Err(match projection {
-                Projection::SearchV1 => {
-                    "pull search_v1 producer must be root claude-code PreToolUse of distinct Bash or Grep tools"
-                }
-                Projection::RunBindV1 => {
-                    "pull run_bind_v1 producer must be root PostToolUse of distinct Agent Run start tools"
-                }
-            });
-        }
+                let allowed = projection.tools(harness);
+                !distinct(names) || names.iter().any(|name| !allowed.contains(&name.as_str()))
+            }))
+    {
+        return Err(match projection {
+            Projection::SearchV1 => {
+                "pull search_v1 producer must be PreToolUse of distinct Bash or Grep tools on claude-code or Bash on codex"
+            }
+            Projection::RunBindV1 => {
+                "pull run_bind_v1 producer must be root PostToolUse of distinct Agent Run start tools"
+            }
+        });
     }
     // A receipt producer gets the ordinary selectors of its call and nothing
     // else (no raw field).
@@ -1605,7 +1629,7 @@ impl PullState {
                 pulls.push(PlannedPull {
                     producer: producer.name.clone(),
                     argv: producer.argv[harness_name].clone(),
-                    fields: producer.plan_fields(payload.tool_name.as_deref()),
+                    fields: producer.plan_fields(harness, root, payload.tool_name.as_deref()),
                     request,
                 });
             }
@@ -1941,7 +1965,7 @@ impl Planned<'_> {
         log_event(
             "warn",
             "pull_abandoned",
-            &[("event", self.event), ("code", code)],
+            &[("hook_event", self.event), ("code", code)],
         );
         None
     }
@@ -2039,7 +2063,7 @@ impl Planned<'_> {
                 "pull_result",
                 &[
                     ("producer", &pull.producer),
-                    ("event", self.event),
+                    ("hook_event", self.event),
                     ("harness", &self.harness),
                     ("mode", mode),
                     ("code", code),
@@ -5577,9 +5601,11 @@ argv.codex = ["{exe}"]
         )
     }
 
-    /// `search_v1` is an exact opt-in: a root Claude Code `PreToolUse`
-    /// producer of distinct Bash or Grep tools, at most one producer per tool;
-    /// configured fields never name a tool selector, whatever the producer.
+    /// `search_v1` is an exact opt-in: a `PreToolUse` producer of distinct
+    /// tools of each of its harnesses (Claude Code Bash or Grep, Codex Bash)
+    /// for root actors, children or both, at most one producer per harness and
+    /// tool; configured fields never name a tool selector, whatever the
+    /// producer.
     #[test]
     fn search_projection_configuration_is_exact_and_exclusive() {
         let exe = system_executable();
@@ -5612,11 +5638,36 @@ argv.codex = ["{exe}"]
             assert_eq!(base.matches(from).count(), 1, "{from}");
             base.replace(from, to)
         };
+        for roles in ["[\"child\"]", "[\"root\", \"child\"]"] {
+            let text = only_search("order = 20", &format!("order = 20\nroles = {roles}"));
+            PullConfig::parse(&text, 4242).unwrap();
+        }
+        // Codex opts in by naming itself in both `tools` and `argv`.
+        let codex = |tools: &str, argv: bool| {
+            let text = only_search(
+                "[\"Bash\", \"Grep\"]\ntool_projection",
+                &format!("[\"Bash\", \"Grep\"]\n{tools}tool_projection"),
+            );
+            let own = format!("[\"{exe}\", \"search\"]");
+            let both = if argv {
+                format!("{own}\nargv.codex = [\"{exe}\"]")
+            } else {
+                own.clone()
+            };
+            text.replace(&own, &both)
+        };
+        PullConfig::parse(&codex("tools.codex = [\"Bash\"]\n", true), 4242).unwrap();
+        // Root-only and child-only producers never share a harness and tool.
+        let child_grep = format!(
+            "{base}{}",
+            grep.replace("order = 21", "order = 21\nroles = [\"child\"]")
+        );
         let mut invalid = vec![
+            child_grep,
+            codex("tools.codex = [\"Bash\"]\n", false),
+            codex("", true),
             only_search("\"search_v1\"", "\"search_v2\""),
             only_search("\"search_v1\"", "\"\""),
-            only_search("order = 20", "order = 20\nroles = [\"root\", \"child\"]"),
-            only_search("order = 20", "order = 20\nroles = [\"child\"]"),
             only_search(
                 "order = 20\nevents = [\"PreToolUse\"]",
                 "order = 20\nevents = [\"PreToolUse\", \"UserPromptSubmit\"]",
@@ -5630,14 +5681,6 @@ argv.codex = ["{exe}"]
             only_search("[\"Bash\", \"Grep\"]", "[\"Bash\", \"Read\"]"),
             only_search("[\"Bash\", \"Grep\"]", "[\"Bash\", \"Bash\"]"),
             only_search("[\"Bash\", \"Grep\"]", "[\"bash\"]"),
-            only_search(
-                "[\"Bash\", \"Grep\"]\ntool_projection",
-                "[\"Bash\", \"Grep\"]\ntools.codex = [\"Bash\"]\ntool_projection",
-            )
-            .replace(
-                &format!("[\"{exe}\", \"search\"]"),
-                &format!("[\"{exe}\", \"search\"]\nargv.codex = [\"{exe}\"]"),
-            ),
             only_search(
                 "tools.claude-code = [\"Bash\", \"Grep\"]",
                 "tools.codex = [\"Bash\", \"Grep\"]",
@@ -5653,7 +5696,21 @@ argv.codex = ["{exe}"]
             ),
             base.replace("order = 40", "order = 40\ntool_projection = \"search_v1\""),
         ];
+        for tools in [
+            "[\"Grep\"]",
+            "[\"*\"]",
+            "[\"Bash\", \"*\"]",
+            "[\"bash\"]",
+            "[\"shell\"]",
+            "[\"exec_command\"]",
+            "[\"Bash\", \"Bash\"]",
+            "[]",
+        ] {
+            invalid.push(codex(&format!("tools.codex = {tools}\n"), true));
+        }
         for selector in [
+            "search_match:Bash",
+            "search_input.command",
             "tool_match:Bash",
             "tool_match:Grep",
             "tool_input.command",
@@ -5677,9 +5734,10 @@ argv.codex = ["{exe}"]
 
     /// A `search_v1` plan entry names exactly the current tool's reserved
     /// selectors, which the hook's own plan check accepts and fills from its
-    /// payload (only the selected keys). It is planned only for a root Claude
-    /// Code `PreToolUse` of a configured tool with a nonblank call id; other
-    /// producers keep their fields; Bash and Grep share the producer's cookie.
+    /// payload (only the selected keys). A root-only Claude Code producer is
+    /// planned only for a root Claude Code `PreToolUse` of a configured tool
+    /// with a nonblank call id; other producers keep their fields; Bash and
+    /// Grep share the producer's cookie.
     #[test]
     fn search_plans_match_the_hook_exactly() {
         let state = PullState::in_memory(PullConfig::parse(&search_toml(), 4242).unwrap());
@@ -5828,6 +5886,131 @@ argv.codex = ["{exe}"]
             ]
         );
         crate::client::pull::plan_jobs(planned.plan(), Harness::CLAUDE_CODE, &bash).unwrap();
+    }
+
+    /// With Codex and both roles opted in, each actor gets its own harness's
+    /// reserved selectors, which the hook fills from its own payload: a Claude
+    /// Code root keeps the `tool_` spelling, every other actor the `search_`
+    /// one that an older hook does not read. A child is planned under its own
+    /// actor, so its cookie never reaches the root or another child; a
+    /// child-only producer never serves a root.
+    #[test]
+    fn search_projection_serves_codex_and_children() {
+        let exe = system_executable();
+        let text = search_toml()
+            .replace(
+                "tool_projection = \"search_v1\"",
+                "tools.codex = [\"Bash\"]\ntool_projection = \"search_v1\"\nroles = [\"root\", \"child\"]",
+            )
+            .replace(
+                &format!("[\"{exe}\", \"search\"]"),
+                &format!("[\"{exe}\", \"search\"]\nargv.codex = [\"{exe}\"]"),
+            );
+        // Leave only the projecting producer.
+        let text = &text[..text.find("[[producer]]\nname = \"nudge\"").unwrap()];
+        let state = PullState::in_memory(PullConfig::parse(text, 4242).unwrap());
+        let actor = |harness: Harness, id: &str| {
+            let mut actor = admission(HookKind::PreToolUse, id);
+            actor.address = bridge_core::NativeAddress::new(
+                "host".to_owned(),
+                harness,
+                "store".to_owned(),
+                "s1".to_owned(),
+            )
+            .unwrap();
+            actor
+        };
+        let native = |id: &str, call: &str| {
+            let mut value = serde_json::json!({
+                "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": "/w",
+                "tool_name": "Bash", "tool_use_id": call,
+                "tool_input": {"command": "rg needle", "description": "private"},
+            });
+            if id != "s1" {
+                value["agent_id"] = id.into();
+            }
+            value
+        };
+        let marked = |child: bool| PullAsk {
+            child_marked: child,
+            ..deliver()
+        };
+        // The hook's rule before Codex and child projection: it read only
+        // these prefixes as a tool portion and ignored unknown selectors.
+        let older_reads = |field: &String| {
+            ["tool_match", "tool_input", "tool_response"]
+                .iter()
+                .any(|prefix| field.starts_with(prefix))
+        };
+        let actors = ["s1", "agent-1", "agent-2"];
+        for harness in [Harness::CLAUDE_CODE, Harness::CODEX] {
+            for (round, seen) in [false, true].into_iter().enumerate() {
+                for id in actors {
+                    let child = id != "s1";
+                    let value = native(id, &format!("{}-{id}-{round}", harness.as_str()));
+                    let payload: HookPayload = serde_json::from_value(value.clone()).unwrap();
+                    let planned = state
+                        .plan_now(harness, &actor(harness, id), &payload, marked(child), 3)
+                        .unwrap();
+                    let pull = &planned.plan().pulls[0];
+                    let legacy = harness == Harness::CLAUDE_CODE && !child;
+                    let family = if legacy { "tool" } else { "search" };
+                    assert_eq!(
+                        pull.fields,
+                        [
+                            "session_id".to_owned(),
+                            "cwd".to_owned(),
+                            "tool_name".to_owned(),
+                            format!("{family}_match:Bash"),
+                            format!("{family}_input.command"),
+                        ]
+                    );
+                    assert_eq!(pull.fields.iter().any(older_reads), legacy);
+                    assert_eq!(
+                        pull.request.actor.role,
+                        if child { "child" } else { "root" }
+                    );
+                    // Only this actor's own cookie comes back.
+                    let last = pull.request.last_delivered.clone();
+                    let last = last.and_then(|last| last.cookie);
+                    let own = format!("{}-{id}", harness.as_str());
+                    assert_eq!(
+                        last.as_ref().map(PullCookie::as_str),
+                        seen.then_some(own.as_str())
+                    );
+                    let jobs =
+                        crate::client::pull::plan_jobs(planned.plan(), harness, &value).unwrap();
+                    assert_eq!(
+                        jobs[0].request.native["tool_input"],
+                        serde_json::json!({"command": "rg needle"})
+                    );
+                    let pulled = play(planned, Some(3), move |plan| {
+                        Some(vec![reply(
+                            &plan.pulls[0],
+                            PullStatus::Ok,
+                            &["hint"],
+                            cookie(&own),
+                        )])
+                    })
+                    .unwrap();
+                    flush(&state, pulled, 3);
+                }
+            }
+        }
+        // A child-only producer is planned for a child and never for a root.
+        let child_only = text.replace("[\"root\", \"child\"]", "[\"child\"]");
+        let state = PullState::in_memory(PullConfig::parse(&child_only, 4242).unwrap());
+        for harness in [Harness::CLAUDE_CODE, Harness::CODEX] {
+            for id in ["s1", "agent-1"] {
+                let child = id != "s1";
+                let value = native(id, &format!("only-{}-{id}", harness.as_str()));
+                let payload: HookPayload = serde_json::from_value(value).unwrap();
+                let planned =
+                    state.plan_now(harness, &actor(harness, id), &payload, marked(child), 3);
+                assert_eq!(planned.is_some(), child, "{} {id}", harness.as_str());
+            }
+        }
+        assert_eq!(state.memory().active, 0);
     }
 
     /// The Agent Run start tools under the dashed MCP server name.

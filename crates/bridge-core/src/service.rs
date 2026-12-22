@@ -2271,22 +2271,52 @@ pub fn current_unix_millis() -> u64 {
 
 /// Writes one structured JSON log line to stderr.
 ///
-/// Fields are ordered: timestamp, level, event, then the caller's pairs.
-/// Values are `&str`; secrets and token values must never be passed. A
+/// The line holds the timestamp, level, event and the caller's pairs; a pair
+/// named `ts_ms`, `level` or `event` is dropped. Values are `&str`; secrets and token values must never be passed. A
 /// write failure (closed stderr) is ignored — logging never takes the
 /// service down.
 pub fn log_event(level: &str, event: &str, fields: &[(&str, &str)]) {
+    let _ = std::io::stderr().write_all(&log_line(level, event, fields));
+}
+
+/// The line [`log_event`] writes. `ts_ms`, `level` and `event` are set after
+/// `fields`, so no field can replace them; such a field is dropped.
+fn log_line(level: &str, event: &str, fields: &[(&str, &str)]) -> Vec<u8> {
     let mut object = serde_json::Map::new();
-    object.insert("ts_ms".into(), serde_json::json!(current_unix_millis()));
-    object.insert("level".into(), serde_json::json!(level));
-    object.insert("event".into(), serde_json::json!(event));
     for (key, value) in fields {
         object.insert((*key).into(), serde_json::json!(value));
     }
+    object.insert("ts_ms".into(), serde_json::json!(current_unix_millis()));
+    object.insert("level".into(), serde_json::json!(level));
+    object.insert("event".into(), serde_json::json!(event));
     let mut line = serde_json::to_vec(&serde_json::Value::Object(object))
         .unwrap_or_else(|_| b"{\"level\":\"error\",\"event\":\"log_serialize_failed\"}".to_vec());
     line.push(b'\n');
-    let _ = std::io::stderr().write_all(&line);
+    line
+}
+
+#[cfg(test)]
+mod log_line_tests {
+    //! The log line's own keys.
+
+    use super::log_line;
+
+    /// A field named like one of the line's own keys never replaces it.
+    #[test]
+    fn a_field_never_replaces_the_line_name_level_or_time() {
+        let fields = [
+            ("event", "UserPromptSubmit"),
+            ("level", "debug"),
+            ("ts_ms", "never"),
+            ("code", "late"),
+        ];
+        let line = log_line("warn", "pull_abandoned", &fields);
+        let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(value["event"], "pull_abandoned");
+        assert_eq!(value["level"], "warn");
+        assert!(value["ts_ms"].is_number());
+        assert_eq!(value["code"], "late");
+    }
 }
 
 #[cfg(test)]

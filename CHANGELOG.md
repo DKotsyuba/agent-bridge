@@ -64,13 +64,15 @@ source, and the crates are not published to crates.io.
   deliver or automatic rollout is added; configuring Pull neither installs nor
   activates hooks. See
   [Linux system service](docs/configuration.md#linux-system-service).
-- Pull `tool_projection = "search_v1"` lets an opt-in root Claude Code
-  `PreToolUse` producer receive bounded `tool_input` for configured Bash and/or
-  Grep tools. One enabled producer per matching tool, one cookie across both
-  tools, daemon-added reserved tool selectors for the current tool only, and
-  reserved selectors refused in configured `fields`. The hook projects only a
-  nonblank `command`, or `pattern` with optional `path`, up to 4096 UTF-8 bytes
-  each and all-or-nothing; older hooks omit `tool_input`. The initial hook
+- Pull `tool_projection = "search_v1"` lets an opt-in `PreToolUse` producer
+  receive bounded `tool_input` for configured Claude Code Bash and/or Grep
+  tools and Codex's shell (`Bash`), for root actors, children or both. One
+  enabled producer per harness and tool, one cookie per actor across tools,
+  daemon-added reserved tool selectors for the current tool only, and reserved
+  selectors refused in configured `fields`. The hook projects only a nonblank
+  `command`, or `pattern` with optional `path`, up to 4096 UTF-8 bytes each and
+  all-or-nothing; an older hook runs the producer without `tool_input`. The
+  Codex tool name and `command` shape are not verified on a real Codex. The initial hook
   frame carries only registry selectors, while plans and `pull_complete` extra
   fields carry no projected values and the daemon never stores or logs item
   text. No live native-host qualification has been run; checks are synthetic.
@@ -105,6 +107,10 @@ source, and the crates are not published to crates.io.
 
 ### Fixed
 
+- The daemon's `pull_result`, `pull_abandoned` and `pull_unconfirmed` log lines
+  carry their own name in `event` again: the native hook event, which replaced
+  it, is now `hook_event`, and no log field can replace a line's `ts_ms`,
+  `level` or `event`.
 - Pull completion handling accepts at most two byte-identical repeats of an
   accepted `pull_complete` line including its trailing LF on the same
   connection, only after replying `inject` while waiting for `Flushed`.

@@ -241,7 +241,12 @@ paths, and a target directory outside group-writable parents (inherited ACLs cou
 or the daemon does not admit the hook. The report lists what each scenario delivered,
 `bridge-hook` wall times with the load average, and the *known failures*: expectations
 that a real program does not meet today. A known failure that starts to hold fails the
-test until its marker is removed.
+test until its marker is removed. The one marked today is Run changing its SQLite
+shared-memory index during a shadow pull.
+
+The grep nudge scenarios cover Claude Code and Codex, roots and children. The Codex
+payloads are synthetic: the shell tool name `Bash` and a string `tool_input.command`
+have not been observed on a real Codex build.
 
 ## Linux two-account system shadow lab
 

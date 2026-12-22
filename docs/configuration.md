@@ -673,33 +673,37 @@ Semantics:
 
 ### Opt-in search_v1 tool projection
 
-A producer opts in with `tool_projection = "search_v1"` to receive bounded `tool_input` for exact Bash and/or Grep calls. It has no live native-host qualification; verification is synthetic only. These constraints apply together:
+A producer opts in with `tool_projection = "search_v1"` to receive bounded `tool_input` for exact search calls of Claude Code (`Bash`, `Grep`) and Codex (its shell, `Bash`). It has no live native-host qualification; verification is synthetic only. In particular, that Codex hooks name the shell tool `Bash` and report `tool_input.command` as one string has not been observed on a real Codex build here: a call with another tool name is not planned, and another `command` shape is not projected. These constraints apply together:
 
-- `tools.claude-code` is a nonempty, distinct subset of `["Bash", "Grep"]`; `"*"`, other tools and tools for any other harness are refused.
-- `argv.claude-code` only; no `argv` for another harness.
-- `roles = ["root"]` and `events = ["PreToolUse"]` exactly.
+- `tools.<harness>` and `argv.<harness>` name the same harnesses, `claude-code`, `codex` or both.
+- `tools.claude-code` is a nonempty, distinct subset of `["Bash", "Grep"]` and `tools.codex` is exactly `["Bash"]`; `"*"` and other tools are refused.
+- `events = ["PreToolUse"]` exactly. `roles` is `["root"]` (the default), `["child"]` or both.
 - `fields` accepts only the closed generic selector set above (for example `["session_id", "hook_event_name", "cwd", "tool_name", "agent_id", "agent_transcript_path"]`). Reserved tool selectors (`tool_match:*`, `tool_input.*`, `tool_response.*`, bare `tool_input` or `tool_response`) are refused in `fields` for every producer, whatever its kind. The daemon adds `tool_name` to the plan fields when a `search_v1` producer's `fields` omits it.
-- For each search tool at most one enabled `search_v1` producer may cover it; a second enabled producer whose `tools.claude-code` includes the same tool is refused. Disabled producers are dropped as usual.
+- For each harness and search tool at most one enabled `search_v1` producer may cover it, whatever the two producers' `roles`; a second one is refused. Disabled producers are dropped as usual.
 
 ```toml
 [[producer]]
 name = "search-context"
 order = 10
 events = ["PreToolUse"]
-roles = ["root"]
+roles = ["root", "child"]
 tool_projection = "search_v1"
 tools.claude-code = ["Bash", "Grep"]
+tools.codex = ["Bash"]
 fields = ["session_id", "hook_event_name", "cwd", "tool_name", "agent_id", "agent_transcript_path"]
 deadline_ms = 1500
 max_bytes = 4096
 argv.claude-code = ["/usr/local/bin/example-search-producer"]
+argv.codex = ["/usr/local/bin/example-search-producer"]
 ```
 
 `tool_projection` is explicitly opt-in. When it is absent, the producer keeps the existing generic path above unchanged. When it is present, only the exact values `"search_v1"` or `"run_bind_v1"` are valid, each with its own constraints; any other value or invalid combination refuses the pull configuration (`pull_config_invalid`) and never falls back to the generic path.
 
-At plan time the daemon adds the reserved selectors for the payload's current tool only: `tool_match:Bash` and `tool_input.command` for Bash, or `tool_match:Grep`, `tool_input.pattern` and `tool_input.path` for Grep. They are daemon-generated and never come from producer configuration. Projection adds no authority: the hook must still be admitted and its binding must grant inject (a `PreToolUse` that receives a Bridge hook token gets no plan). A projection plan is also made only for a Claude Code root `PreToolUse` with no child marker (non-null `agent_id` or `agent_transcript_path`), a nonblank string `tool_use_id` and a matching `tool_name`; child roles, child-marked payloads, missing/blank call ids and other tools get no plan. One producer cookie covers both Bash and Grep (cookies remain keyed by address, actor and producer, not by tool).
+At plan time the daemon adds the reserved selectors for the payload's current tool only. For a Claude Code root they are `tool_match:Bash` and `tool_input.command`, or `tool_match:Grep`, `tool_input.pattern` and `tool_input.path`; for a Codex actor and for any child they are the same names spelled `search_match:` and `search_input.`. They are daemon-generated and never come from producer configuration. Projection adds no authority: the hook must still be admitted and its binding must grant inject (a `PreToolUse` that receives a Bridge hook token gets no plan). A projection plan also needs a nonblank string `tool_use_id` and a `tool_name` that is one of that harness's tools; missing or blank call ids and other tools get no plan. A root plan additionally needs no child marker (non-null `agent_id` or `agent_transcript_path`). A child is planned only for a producer whose `roles` include `child`, and under the child's own actor, so its cookie is separate from the root's and from other children's. One producer cookie per actor covers both Bash and Grep (cookies are keyed by address, actor and producer, not by tool).
 
-The hook implements projection as follows. It accepts only the exact selector set for the matched tool, requires `tool_name` in the plan fields, and projects `tool_input` locally from its own payload without logging it. The initial hook frame carries only the registry selectors above, not the parsed native payload: `tool_name` and `tool_use_id` reach the daemon, while `tool_input`, `cwd`, `turn_id`, `agent_type` and the agent transcript path stay local; earlier hook clients may still send the full native payload, parsed only into bounded `HookPayload` fields with nothing else retained or logged. The `pull_plan` carries the native projection only as selector names (with each request's `native` empty), and `pull_complete` carries only producer names, timing and each producer's reply or failure—no original native values or projected tool-input values appear in those extra fields; the daemon never stores or logs projected values or item text. Bash projects only a nonblank string `command`; Grep projects a nonblank string `pattern` and, when present, a nonblank string `path`. Each projected value is at most 4096 UTF-8 bytes; the bound is inclusive. Projection is all-or-nothing: a missing, blank, non-string or oversized required value, or any present but invalid `path` for Grep, omits the whole `tool_input` object while the producer still runs with its ordinary selectors, and `pattern` is never projected without a valid `path` when one was given. No other `tool_input` key, whole `tool_input`, `tool_response` or `prompt` is ever projected for `search_v1`; `run_bind_v1` below is the only response projection. A hook older than projection support simply ignores the reserved selectors and omits `tool_input`; the producer must tolerate its absence.
+The hook implements projection as follows. It accepts only the exact selector set for the matched tool, requires `tool_name` in the plan fields, and projects `tool_input` locally from its own payload without logging it. The initial hook frame carries only the registry selectors above, not the parsed native payload: `tool_name` and `tool_use_id` reach the daemon, while `tool_input`, `cwd`, `turn_id`, `agent_type` and the agent transcript path stay local; earlier hook clients may still send the full native payload, parsed only into bounded `HookPayload` fields with nothing else retained or logged. The `pull_plan` carries the native projection only as selector names (with each request's `native` empty), and `pull_complete` carries only producer names, timing and each producer's reply or failure—no original native values or projected tool-input values appear in those extra fields; the daemon never stores or logs projected values or item text. Bash projects only a nonblank string `command`; Grep projects a nonblank string `pattern` and, when present, a nonblank string `path`. Each projected value is at most 4096 UTF-8 bytes; the bound is inclusive. Projection is all-or-nothing: a missing, blank, non-string or oversized required value, or any present but invalid `path` for Grep, omits the whole `tool_input` object while the producer still runs with its ordinary selectors, and `pattern` is never projected without a valid `path` when one was given. No other `tool_input` key, whole `tool_input`, `tool_response` or `prompt` is ever projected for `search_v1`; `run_bind_v1` below is the only response projection.
+
+Hooks may be older than the daemon. A hook older than projection support ignores the reserved selectors, and one that knows only the Claude Code root `tool_` spelling ignores the `search_` one. Either runs the producer with its ordinary selectors and no `tool_input`, so a producer must tolerate that absence.
 
 ### Opt-in run_bind_v1 receipt projection
 

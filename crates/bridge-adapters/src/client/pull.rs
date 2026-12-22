@@ -315,25 +315,30 @@ pub(crate) fn plan_jobs(
 /// and the native key with the value to project (`None` when nothing may be
 /// projected).
 ///
-/// A field starting with `tool_match`, `tool_input.` or `tool_response.` makes
-/// a tool portion; without one the plan's projection is unchanged (bare
-/// `tool_input` and `tool_response` stay unprojected as before). Within a tool
-/// portion, every field starting with `tool_match`, `tool_input` or
-/// `tool_response` must form exactly one of these sets, with no field
-/// repeated:
+/// A field starting with `tool_match`, `tool_input.`, `tool_response.`,
+/// `search_match` or `search_input.` makes a tool portion; without one the
+/// plan's projection is unchanged (bare `tool_input` and `tool_response` stay
+/// unprojected as before). Within a tool portion, every field starting with
+/// `tool_match`, `tool_input`, `tool_response`, `search_match` or
+/// `search_input` must form exactly one of these sets, with no field repeated:
 ///
 /// - `tool_match:Bash`, `tool_input.command`, plus `tool_name`;
 /// - `tool_match:Grep`, `tool_input.pattern`, `tool_input.path`, plus
+///   `tool_name`;
+/// - either of the two spelled `search_match:` and `search_input.`, plus
 ///   `tool_name`;
 /// - `tool_match:<Run tool>`, `tool_response.run_bind_v1`, plus exactly the
 ///   ordinary selectors `session_id`, `hook_event_name`, `tool_name`,
 ///   `tool_use_id` and optionally `turn_id`: the normalized Run receipt of a
 ///   root `PostToolUse` as `tool_response` (see `run_bind::projection`).
 ///
-/// For `Bash` and `Grep` the event must also be a Claude Code root `PreToolUse`: harness
-/// `claude-code`, request and payload event `PreToolUse`, role `root`, no
-/// child marker, a nonblank string `tool_use_id`, and a payload `tool_name`
-/// equal to the matched tool.
+/// For `Bash` and `Grep` the event must also be a `PreToolUse` in both the
+/// request and the payload, with a nonblank string `tool_use_id` and a payload
+/// `tool_name` equal to the matched tool, on a harness that has the tool
+/// (Claude Code both, Codex only `Bash`). The role must agree with the child
+/// marker: `root` without one, `child` with one. The `tool_` spelling is
+/// accepted for a Claude Code root alone and the `search_` spelling for every
+/// other actor, as the daemon names them.
 ///
 /// Values are all or nothing: the object holds `command`, or `pattern` and,
 /// when the payload has it, `path`, each a nonblank string of at most
@@ -354,25 +359,51 @@ fn tool_projection<'plan>(
     let tool_field = |field: &&String, prefixes: &[&str]| {
         prefixes.iter().any(|prefix| field.starts_with(prefix))
     };
-    if !fields
-        .iter()
-        .any(|field| tool_field(&field, &["tool_match", "tool_input.", "tool_response."]))
-    {
+    if !fields.iter().any(|field| {
+        tool_field(
+            &field,
+            &[
+                "tool_match",
+                "tool_input.",
+                "tool_response.",
+                "search_match",
+                "search_input.",
+            ],
+        )
+    }) {
         return Ok(None);
     }
     // Inside a tool portion the bare names count too, so a whole input or
     // response can never ride along.
     let mut portion: Vec<&str> = fields
         .iter()
-        .filter(|field| tool_field(field, &["tool_match", "tool_input", "tool_response"]))
+        .filter(|field| {
+            tool_field(
+                field,
+                &[
+                    "tool_match",
+                    "tool_input",
+                    "tool_response",
+                    "search_match",
+                    "search_input",
+                ],
+            )
+        })
         .map(String::as_str)
         .collect();
     portion.sort_unstable();
-    let (tool, keys): (&'static str, &[&str]) = match portion[..] {
-        ["tool_input.command", "tool_match:Bash"] => ("Bash", &["command"]),
+    // `legacy` is the `tool_` spelling every projecting hook knows.
+    let (tool, keys, legacy): (&'static str, &[&str], bool) = match portion[..] {
+        ["tool_input.command", "tool_match:Bash"] => ("Bash", &["command"], true),
         ["tool_input.path", "tool_input.pattern", "tool_match:Grep"] => {
-            ("Grep", &["pattern", "path"])
+            ("Grep", &["pattern", "path"], true)
         }
+        ["search_input.command", "search_match:Bash"] => ("Bash", &["command"], false),
+        [
+            "search_input.path",
+            "search_input.pattern",
+            "search_match:Grep",
+        ] => ("Grep", &["pattern", "path"], false),
         [matched, run_bind::RUN_BIND_FIELD] => {
             let (tool, receipt) = run_bind::projection(matched, fields, harness, request, payload)?;
             return Ok(Some((
@@ -394,11 +425,12 @@ fn tool_projection<'plan>(
     let child_marked = ["agent_id", "agent_transcript_path"]
         .iter()
         .any(|key| payload.get(key).is_some_and(|value| !value.is_null()));
-    if harness != Harness::CLAUDE_CODE
+    let root = request.actor.role == "root";
+    if !(harness == Harness::CLAUDE_CODE || harness == Harness::CODEX && tool == "Bash")
+        || legacy != (root && harness == Harness::CLAUDE_CODE)
         || request.event.name != "PreToolUse"
         || text("hook_event_name") != Some("PreToolUse")
-        || request.actor.role != "root"
-        || child_marked
+        || root == child_marked
         || text("tool_use_id").is_none_or(|id| id.trim().is_empty())
         || text("tool_name") != Some(tool)
     {
@@ -1445,11 +1477,96 @@ mod tests {
             mutate(&mut plan, &mut payload);
             assert!(projected(&plan, &payload).is_err(), "{name} was accepted");
         }
-        // Codex never projects tool input, even with the exact field set.
-        let mut codex = tool_plan(tool_fields("Bash"));
-        codex.pulls[0].request.actor.address = "local/codex/store-a/session-1".into();
-        codex.pulls[0].request.actor.harness = "codex".into();
-        assert!(plan_jobs(&codex, Harness::CODEX, &bash()).is_err());
+    }
+
+    /// The `search_` spelling is accepted for Codex and for children only, the
+    /// `tool_` spelling for a Claude Code root only; the role must agree with
+    /// the child marker, Codex has no Grep and the spellings never mix.
+    #[test]
+    fn codex_and_child_tool_plans_need_their_own_spelling() {
+        let actor = |plan: &mut PullPlan, harness: Harness, role: &str| {
+            let request = &mut plan.pulls[0].request;
+            request.actor.harness = harness.as_str().into();
+            request.actor.address = format!("local/{}/store-a/session-1", harness.as_str());
+            request.actor.role = role.into();
+        };
+        let search = |tool: &str| {
+            let fields = tool_fields(tool)
+                .iter()
+                .map(|field| field.replacen("tool_match", "search_match", 1))
+                .map(|field| field.replacen("tool_input", "search_input", 1))
+                .collect();
+            tool_plan(fields)
+        };
+        let payload = |tool: &str, child: bool| {
+            let input = serde_json::json!({"command": "rg x", "pattern": "x", "other": "private"});
+            let mut payload = tool_payload(tool, input);
+            if child {
+                payload["agent_id"] = "child-1".into();
+            }
+            payload
+        };
+        let (claude, codex) = (Harness::CLAUDE_CODE, Harness::CODEX);
+        for (harness, role, tool) in [
+            (codex, "root", "Bash"),
+            (codex, "child", "Bash"),
+            (claude, "child", "Bash"),
+            (claude, "child", "Grep"),
+        ] {
+            let mut plan = search(tool);
+            actor(&mut plan, harness, role);
+            let value = payload(tool, role == "child");
+            let native = plan_jobs(&plan, harness, &value)
+                .unwrap()
+                .remove(0)
+                .request
+                .native;
+            let expected = if tool == "Bash" {
+                serde_json::json!({"command": "rg x"})
+            } else {
+                serde_json::json!({"pattern": "x"})
+            };
+            assert_eq!(native["tool_input"], expected, "{harness:?} {role} {tool}");
+        }
+        let mut mixed = search("Bash");
+        mixed.pulls[0].fields.push("tool_input.command".into());
+        actor(&mut mixed, codex, "root");
+        assert!(plan_jobs(&mixed, codex, &payload("Bash", false)).is_err());
+        for (name, mut plan, harness, role, tool, child) in [
+            ("codex grep", search("Grep"), codex, "root", "Grep", false),
+            ("claude root", search("Bash"), claude, "root", "Bash", false),
+            (
+                "codex tool_",
+                tool_plan(tool_fields("Bash")),
+                codex,
+                "root",
+                "Bash",
+                false,
+            ),
+            (
+                "child tool_",
+                tool_plan(tool_fields("Bash")),
+                claude,
+                "child",
+                "Bash",
+                true,
+            ),
+            (
+                "unmarked child",
+                search("Bash"),
+                codex,
+                "child",
+                "Bash",
+                false,
+            ),
+            ("marked root", search("Bash"), codex, "root", "Bash", true),
+        ] {
+            actor(&mut plan, harness, role);
+            assert!(
+                plan_jobs(&plan, harness, &payload(tool, child)).is_err(),
+                "{name} was accepted"
+            );
+        }
     }
 
     /// A plan without a tool portion keeps the generic projection: a

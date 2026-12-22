@@ -1684,7 +1684,10 @@ fn log_reply_late(admission: &HookAdmission) {
     log_event(
         "warn",
         "pull_abandoned",
-        &[("event", admission.kind.as_str()), ("code", "reply_late")],
+        &[
+            ("hook_event", admission.kind.as_str()),
+            ("code", "reply_late"),
+        ],
     );
 }
 
@@ -1695,7 +1698,7 @@ fn log_unconfirmed(admission: &HookAdmission, pull_text: &str) {
         log_event(
             "warn",
             "pull_unconfirmed",
-            &[("event", admission.kind.as_str())],
+            &[("hook_event", admission.kind.as_str())],
         );
     }
 }
