@@ -21,6 +21,11 @@ use crate::config::{InterfacesConfig, read_secret};
 use crate::install::verify_tree;
 use crate::lifecycle::{Component, alive, managed_exe, read_record};
 
+/// Longest OpenCode prompt timeout that leaves room in the 35 s an owner has to
+/// answer a hand-off: the prompt waits for its context before the owner can
+/// answer, and a late answer is an unknown outcome.
+const MAX_OPENCODE_PROMPT_TIMEOUT_MS: u32 = 20_000;
+
 /// Where the Pull checks report.
 type Push<'a> = dyn FnMut(&str, &'static str, Value) + 'a;
 
@@ -182,7 +187,8 @@ fn producer_checks(summary: &PullSummary, inspection: &PullInspection, push: &mu
 /// `pull.budget`: whether the producers fit inside each host hook timeout and
 /// their items inside one hook reply. The tighter time limit of a system account
 /// counts only when the daemon reported that it is one (`system`); it is always
-/// shown.
+/// shown. It also warns when an OpenCode prompt may wait longer than
+/// [`MAX_OPENCODE_PROMPT_TIMEOUT_MS`].
 fn budget_check(summary: &PullSummary, system: bool, push: &mut Push<'_>) {
     let mut warned = false;
     let events: Vec<Value> = summary
@@ -214,20 +220,29 @@ fn budget_check(summary: &PullSummary, system: bool, push: &mut Push<'_>) {
                 .ok()
                 .and_then(hook_context_bytes);
             let over = limit.is_some_and(|limit| item_bytes > limit);
-            warned |= small || over || !cut.is_empty() || (system && !system_cut.is_empty());
+            let slow_prompt = !planned.is_empty()
+                && budget.harness == Harness::OPENCODE.as_str()
+                && budget.event == "UserPromptSubmit"
+                && budget.host_timeout_ms > MAX_OPENCODE_PROMPT_TIMEOUT_MS;
+            warned |= small
+                || over
+                || slow_prompt
+                || !cut.is_empty()
+                || (system && !system_cut.is_empty());
             json!({"harness": budget.harness, "event": budget.event,
                    "host_timeout_ms": budget.host_timeout_ms, "reserved_ms": budget.reserved_ms,
                    "producer_ms": budget.producer_ms,
                    "system_producer_ms": budget.system_producer_ms, "deadline_cut": cut,
                    "system_deadline_cut": system_cut, "very_small": small,
-                   "item_bytes": item_bytes, "context_bytes": limit, "items_over_context": over})
+                   "item_bytes": item_bytes, "context_bytes": limit, "items_over_context": over,
+                   "prompt_over_owner_exchange": slow_prompt})
         })
         .collect();
     push(
         "pull.budget",
         if warned { "warn" } else { "ok" },
         json!({"events": events, "system_account": system,
-               "note": "producer_ms is an upper bound: admission time is taken from it too. An account of the Linux system service gets system_producer_ms and system_deadline_cut instead; the status considers them only when the running daemon reports that it is one (system_account). For a cut deadline or very_small raise the host hook timeout and host_timeout_ms together, or lower deadline_ms. item_bytes is the sum of max_bytes with one separator between producers; for items_over_context lower max_bytes, or a producer that does not fit the reply is dropped whole"}),
+               "note": "producer_ms is an upper bound: admission time is taken from it too. An account of the Linux system service gets system_producer_ms and system_deadline_cut instead; the status considers them only when the running daemon reports that it is one (system_account). For a cut deadline or very_small raise the host hook timeout and host_timeout_ms together, or lower deadline_ms. item_bytes is the sum of max_bytes with one separator between producers; for items_over_context lower max_bytes, or a producer that does not fit the reply is dropped whole. For prompt_over_owner_exchange keep the OpenCode UserPromptSubmit timeout and inject.timeoutMs at 20000 or less: an owner that delivers a prompt waits for it and has 35 s to answer"}),
     );
 }
 
@@ -390,4 +405,56 @@ fn daemon_info(
         .counts_report(&token)
         .map(|(_, daemon)| daemon)
         .map_err(|_| "the running daemon refused the operator counts request".into())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Budget warnings that need no installed producer.
+
+    use bridge_adapters::server::pull::{PullEventBudget, PullProducerSummary, PullSummary};
+
+    use super::budget_check;
+
+    /// An OpenCode prompt may wait for its producers inside the owner exchange
+    /// that delivers it, so a long prompt timeout warns; other harnesses and the
+    /// tool result of OpenCode do not.
+    #[test]
+    fn a_long_opencode_prompt_timeout_warns() {
+        for (harness, event, host_timeout_ms, expected) in [
+            ("opencode", "UserPromptSubmit", 20_000, "ok"),
+            ("opencode", "UserPromptSubmit", 20_001, "warn"),
+            ("opencode", "PostToolUse", 60_000, "ok"),
+            ("claude-code", "UserPromptSubmit", 60_000, "ok"),
+        ] {
+            let summary = PullSummary {
+                deliver: vec![1],
+                shadow: Vec::new(),
+                events: vec![PullEventBudget {
+                    harness: harness.into(),
+                    event,
+                    host_timeout_ms,
+                    reserved_ms: 1_500,
+                    producer_ms: host_timeout_ms - 1_500,
+                    system_producer_ms: host_timeout_ms - 1_500,
+                }],
+                producers: vec![PullProducerSummary {
+                    name: "memory".into(),
+                    harnesses: vec![harness.into()],
+                    events: vec![event],
+                    deadline_ms: 1_000,
+                    max_bytes: 1_000,
+                }],
+            };
+            let mut seen = Vec::new();
+            budget_check(&summary, false, &mut |name, status, detail| {
+                seen.push((name.to_owned(), status, detail));
+            });
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].1, expected, "{harness} {event} {host_timeout_ms}");
+            assert_eq!(
+                seen[0].2["events"][0]["prompt_over_owner_exchange"],
+                expected == "warn"
+            );
+        }
+    }
 }

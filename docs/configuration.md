@@ -794,6 +794,13 @@ argv.opencode = ["/ABS/bin/agent-lsp", "hook", "bridge-pull"]
 - `inject.timeoutMs` (1600–600000) is the native hook timeout: the plugin holds the
   tool result or prompt at most that long, then kills the hook and changes nothing.
   Set `host_timeout_ms` to the same value.
+- Keep the `UserPromptSubmit` budget well below 35 seconds, at 20000 ms or less.
+  A message that a native owner delivers becomes a prompt, and the owner can
+  answer only after that prompt's context point. Bridge gives the owner 35 seconds
+  for the whole exchange; a later answer leaves a delivered message as
+  `outcome_unknown`. `bridge doctor` warns (`pull.budget`,
+  `prompt_over_owner_exchange`) from the Pull file's `host_timeout_ms`; it cannot
+  read the plugin's `inject.timeoutMs`.
 - Upgrade in this order: first install the `bridge-hook` that `hookCommand` names,
   then add `inject`. An older hook waits for the end of its input, which the plugin
   keeps open for the confirmation, so every completed tool call and prompt would
@@ -914,7 +921,7 @@ socket) and `--daemon-config`.
 | --- | --- |
 | `pull.config` | `not_configured`: no `[pull]`, Pull is off. `fail`: the daemon's own loader refuses the file (`reason` quotes no value), so a standalone daemon would not start and a system account would run with Pull off; fix the file. `warn`: valid, but no generation, event or producer can produce a plan. |
 | `pull.producer.<name>` | Events, deadline, byte limit, cookie use and, per harness, whether the command passes the daemon's and the hook's trust rules. `fail`: install it at a canonical path, owned by the daemon user or root, not group- or world-writable and not setuid or setgid. |
-| `pull.budget` | Per harness event: the host timeout, the 1500 ms Bridge reserves and the rest for producers (`producer_ms`; `system_producer_ms` for an account of the Linux system service). `deadline_cut` and `system_deadline_cut` list the producers whose `deadline_ms` exceeds each rest, so their run is cut short. `warn` for a `deadline_cut`, for a `system_deadline_cut` when the running daemon reports a system account (`system_account`), or when `producer_ms` is smaller than the reserve. Raise the host hook timeout together with `host_timeout_ms`, or lower `deadline_ms`. Also per harness event: the producers' `max_bytes` with one separator between them (`item_bytes`) and the [hook context limit](#hook-context-limit) (`context_bytes`, `null` without one). `warn` when the items exceed it (`items_over_context`): lower `max_bytes`. |
+| `pull.budget` | Per harness event: the host timeout, the 1500 ms Bridge reserves and the rest for producers (`producer_ms`; `system_producer_ms` for an account of the Linux system service). `deadline_cut` and `system_deadline_cut` list the producers whose `deadline_ms` exceeds each rest, so their run is cut short. `warn` for a `deadline_cut`, for a `system_deadline_cut` when the running daemon reports a system account (`system_account`), or when `producer_ms` is smaller than the reserve. Raise the host hook timeout together with `host_timeout_ms`, or lower `deadline_ms`. Also per harness event: the producers' `max_bytes` with one separator between them (`item_bytes`) and the [hook context limit](#hook-context-limit) (`context_bytes`, `null` without one). `warn` when the items exceed it (`items_over_context`): lower `max_bytes`. `warn` too when an OpenCode `UserPromptSubmit` timeout is above 20000 ms (`prompt_over_owner_exchange`): see [OpenCode context](#opencode-context). |
 | `pull.build` | `fail`: `bridge-hook` of the active release and the running daemon are different builds, an unsupported pair; restart the daemon from the active release. `not_verified`: one of them cannot be read, or both are unlabelled `dev` builds. |
 | `pull.state` | What the running daemon reports: `off`, `shadow`, `deliver` or `store_unavailable`. `store_unavailable` is `fail`: repair the store and restart. A state that differs from the file is `warn`: restart the daemon. An older or unreachable daemon is `not_verified`. |
 
