@@ -346,8 +346,10 @@ sha256 = "<64 hex>"
 **Native owner route (`owner` module).** When the attested harness's own environment
 names `BRIDGE_NATIVE_OWNER_SOCKET`, the carriers select that route before the Codex
 helper, the application frontend and the Claude inbox, and never fall back after
-selecting it. The route needs a positively idle recipient (a Claude recipient needs no
-inbox descriptor), a canonical private socket, a connected peer that is the exact direct
+selecting it. The route needs a positively idle recipient, or for an urgent message
+an owner that advertises [active input](../../docs/linux-native-owner.md#active-input)
+to a carrier built `with_active_input` (a Claude recipient needs no inbox descriptor).
+It also needs a canonical private socket, a connected peer that is the exact direct
 parent (PID, start, user) of the harness running a trusted executable (a regular file owned
 by that user or root, not writable by group or other, unchanged since the owner started; no
 path or digest is configured and a legacy `owner_relays` entry is ignored). An
@@ -357,7 +359,8 @@ untrusted or unavailable one, or an unreadable environment, holds. One six-key r
 and one five-key receipt cross the socket under one absolute 35-second budget, which the
 core attempt must still cover before connecting and immediately before the first byte.
 Only a correlated accepted receipt of the harness's own protocol is native acceptance
-(not context or processing); a known-unsent receipt needs a finite reason; everything
+(not context or processing); a Claude `written` receipt for active input is hook-tier
+evidence of the stdin frame only; a known-unsent receipt needs a finite reason; everything
 after the write is an unknown outcome that is retained and never resent. The route is
 tested with a scripted stand-in owner and bounded real supervisor canaries; see
 the exact candidate scopes in the [qualification matrix](../../docs/qualification.md).

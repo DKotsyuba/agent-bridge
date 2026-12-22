@@ -549,7 +549,7 @@ fn receipt_only(directory: &str) {
 
 /// Renders the scripted receipt bytes for `mode` answering `request`, or
 /// `None` when the owner must stay silent. Modes: `codex_accept`,
-/// `claude_accept`, `opencode_accept`, `zlab_accept` (a profile-only harness),
+/// `claude_accept`, `claude_written`, `opencode_accept`, `zlab_accept` (a profile-only harness),
 /// `known_unsent:<reason>`, `unknown:<reason>`, `wrong_call`,
 /// `extra_key`, `dup_key`, `garbage`, `silent` and `stall`.
 fn owner_receipt(mode: &str, request: &Value) -> Option<Vec<u8>> {
@@ -559,6 +559,9 @@ fn owner_receipt(mode: &str, request: &Value) -> Option<Vec<u8>> {
     let value = match mode.split_once(':').unwrap_or((mode, "")) {
         ("codex_accept", _) => accept("codex_turn"),
         ("claude_accept", _) => accept("claude_input"),
+        ("claude_written", _) => {
+            json!({"call_id":call,"state":"written","protocol":"claude_input","native_id":null,"reason":null})
+        }
         ("opencode_accept", _) => accept("opencode_input"),
         ("zlab_accept", _) => accept("zlab_input"),
         ("known_unsent", reason) => refuse("known_unsent", reason),
@@ -588,7 +591,7 @@ fn owner_receipt(mode: &str, request: &Value) -> Option<Vec<u8>> {
 }
 
 /// Serves the scripted owner socket: one request per connection, recorded
-/// strictly (the six agreed keys only) and answered per the current mode.
+/// as received and answered per the current mode.
 /// A connection that closes before any byte is a liveness probe.
 fn owner_serve(listener: UnixListener, state: Arc<Mutex<OwnerState>>) {
     for stream in listener.incoming() {

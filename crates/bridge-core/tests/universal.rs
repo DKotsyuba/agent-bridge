@@ -681,6 +681,57 @@ fn publication_intent_atomicity_close_and_cross_owner_privacy() {
         StatusResult::Route { route: None }
     ));
 }
+/// An urgent message reserved for a running recipient names its producer
+/// scope, and retiring that scope prevents both its invocation and any later
+/// selection.
+#[test]
+fn retired_scope_is_never_handed_to_a_running_recipient() {
+    let dir = TempDir::new("retired-active");
+    let mut storage = store(&dir.path("state.db"));
+    let route = storage
+        .register_call(
+            TOKEN,
+            "register",
+            &RegisterCallParams {
+                allowed_modes: Some(vec![Mode::Message, Mode::Inject]),
+                ..registration("job")
+            },
+            Some(&origin("use", "root")),
+            &|| 1000,
+        )
+        .unwrap();
+    let mut event = publication(&route.route_key, "event", Some("life"));
+    event.urgent = true;
+    storage.publish_v1(TOKEN, &event, &|| 1001).unwrap();
+    let owner = attest(&codex("caller"), Lifecycle::Active, 1).with_active_input(true);
+    let reserve = |storage: &mut Storage, now| {
+        storage
+            .reserve_next(
+                &owner,
+                EffectiveMode::Message,
+                now,
+                &DispatchTiming::default(),
+            )
+            .unwrap()
+    };
+    let Selection::Attempt(record) = reserve(&mut storage, 1002) else {
+        panic!("reservation")
+    };
+    assert_eq!(record.delivery_scope.as_deref(), Some("life"));
+    storage
+        .retire_delivery_scope(
+            TOKEN,
+            "retire",
+            &RetireDeliveryScopeParams {
+                scope_key: "life".into(),
+                action: RetirementAction::RetireUnhanded,
+            },
+            &|| 1003,
+        )
+        .unwrap();
+    assert!(storage.mark_invoking(&record.fence, &owner, 1004).is_err());
+    assert_eq!(reserve(&mut storage, 1005), Selection::Idle);
+}
 /// Retiring before publication installs a permanent tombstone; exact event
 /// replay and sibling scopes retain immutable facts across restart.
 #[test]

@@ -2104,6 +2104,7 @@ mod tests {
             }],
             manifest: "payload".into(),
             recipient_note: None,
+            delivery_scope: None,
             deadline_ms: current_unix_millis() + 60_000,
             lease_expires_ms: None,
             recheck_ms: None,

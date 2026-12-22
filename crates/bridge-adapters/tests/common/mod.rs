@@ -540,7 +540,26 @@ impl Harnessed {
         store: &Path,
         directory: &Path,
     ) -> Harnessed {
-        Self::start_owned_from_inner(owner_exe, harness, store, directory, None, false)
+        Self::start_owned_from_inner(owner_exe, harness, store, directory, None, false, None)
+    }
+
+    /// Like [`Harnessed::start_owned`] with `BRIDGE_NATIVE_OWNER_FEATURES` set to
+    /// `features` in the harness environment.
+    pub fn start_owned_with_features(
+        harness: Harness,
+        store: &Path,
+        directory: &Path,
+        features: &str,
+    ) -> Harnessed {
+        Self::start_owned_from_inner(
+            &fixture_exe(),
+            harness,
+            store,
+            directory,
+            None,
+            false,
+            Some(features),
+        )
     }
 
     /// Starts a synthetic managed owner with an explicit launch and optional
@@ -553,7 +572,15 @@ impl Harnessed {
         launch: &str,
         enabled: bool,
     ) -> Harnessed {
-        Self::start_owned_from_inner(owner_exe, harness, store, directory, Some(launch), enabled)
+        Self::start_owned_from_inner(
+            owner_exe,
+            harness,
+            store,
+            directory,
+            Some(launch),
+            enabled,
+            None,
+        )
     }
 
     /// Implements the explicitly configured owned synthetic owner process.
@@ -564,6 +591,7 @@ impl Harnessed {
         directory: &Path,
         launch: Option<&str>,
         v2_enabled: bool,
+        features: Option<&str>,
     ) -> Harnessed {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
@@ -591,6 +619,7 @@ impl Harnessed {
             .env_remove("OPENCODE_DB")
             .env_remove("BRIDGE_NATIVE_OWNER_SOCKET")
             .env_remove("BRIDGE_NATIVE_OWNER_SOCKET_V2")
+            .env_remove("BRIDGE_NATIVE_OWNER_FEATURES")
             .env_remove("BRIDGE_FIXTURE_OWNER_V2")
             .env_remove("AGENT_RUN_LAUNCH_ID")
             .env(variable, value)
@@ -603,6 +632,9 @@ impl Harnessed {
         }
         if v2_enabled {
             command.env("BRIDGE_FIXTURE_OWNER_V2", "1");
+        }
+        if let Some(features) = features {
+            command.env("BRIDGE_NATIVE_OWNER_FEATURES", features);
         }
         let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();

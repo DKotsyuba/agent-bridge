@@ -90,6 +90,11 @@ const LIVE_RESUME_ROUTE: &str = "codex-live-resume:";
 /// eligibility at handoff. This tag does not attest an idle lifecycle.
 pub const CODEX_OWNER_RECHECK_ROUTE: &str = "codex-owner-recheck:";
 
+/// Tag core puts on the frozen proof of an urgent message reserved for a
+/// running recipient ([`Attestation::with_active_input`]). It carries no
+/// identity or authorization authority.
+pub const ACTIVE_INPUT_ROUTE: &str = "owner-active-input:";
+
 /// Matches an event (alias `e`) still owned by the current Codex owner recheck.
 pub(crate) const OWNER_RECHECK_IN_FLIGHT: &str =
     "e.delivery IN ('reserved','invoking') AND EXISTS (
@@ -312,6 +317,8 @@ pub struct Attestation {
     pub(crate) proof_ref: String,
     /// The selected carrier can render multiple keep-all members in one handoff.
     multi_event_frames: bool,
+    /// The proven native owner also accepts input for a running session.
+    active_input: bool,
 }
 
 impl Attestation {
@@ -358,6 +365,7 @@ impl Attestation {
             capabilities,
             proof_ref,
             multi_event_frames: false,
+            active_input: false,
         })
     }
 
@@ -367,6 +375,32 @@ impl Attestation {
     pub fn with_multi_event_frames(mut self, enabled: bool) -> Self {
         self.multi_event_frames = enabled;
         self
+    }
+
+    /// Lets an active recipient take urgent messages on the message path.
+    ///
+    /// Only a protected adapter can opt in, after proving a live native owner
+    /// that accepts input for a running session. Other message work keeps
+    /// waiting for an idle recipient. Without an active lifecycle this changes
+    /// nothing.
+    pub fn with_active_input(mut self, enabled: bool) -> Self {
+        self.active_input = enabled;
+        self
+    }
+
+    /// Whether this is a running recipient whose owner accepts input now.
+    pub(crate) fn takes_active_input(&self) -> bool {
+        self.active_input && self.lifecycle == Lifecycle::Active
+    }
+
+    /// The urgent-only view of a running recipient, under its own route tag.
+    ///
+    /// It replaces a Codex recheck tag, so the recheck timer and its wake-only
+    /// rule never apply to this route.
+    fn active_input_route(&self) -> Self {
+        let mut route = self.clone();
+        route.proof_ref = format!("{ACTIVE_INPUT_ROUTE}{}", binding_proof(&self.proof_ref));
+        route
     }
 
     /// Whether the protected adapter opted this route into keep-all framing.
@@ -403,6 +437,14 @@ impl Attestation {
     pub fn proof_ref(&self) -> &str {
         &self.proof_ref
     }
+}
+
+/// Strips the owner route tag, leaving the adapter's own binding reference.
+fn binding_proof(proof_ref: &str) -> &str {
+    [ACTIVE_INPUT_ROUTE, CODEX_OWNER_RECHECK_ROUTE]
+        .into_iter()
+        .find_map(|route| proof_ref.strip_prefix(route))
+        .unwrap_or(proof_ref)
 }
 
 /// The capability that owns one attempt's transitions.
@@ -460,6 +502,10 @@ pub struct AttemptRecord {
     /// Presentation line attached by the delivering daemon, outside the durable fence.
     #[serde(skip)]
     pub recipient_note: Option<RecipientNote>,
+    /// Producer scope that can retire the first member, if it was published in
+    /// one. Kept in memory for the owner route and never serialized.
+    #[serde(skip)]
+    pub delivery_scope: Option<String>,
     /// Absolute deadline after which a silent `invoking` attempt becomes
     /// an unknown outcome (Unix epoch milliseconds).
     pub deadline_ms: u64,
@@ -482,6 +528,18 @@ pub struct AttemptRecord {
 }
 
 impl AttemptRecord {
+    /// Whether this urgent message was reserved for a running recipient.
+    pub fn active_input(&self) -> bool {
+        self.proof_ref.starts_with(ACTIVE_INPUT_ROUTE)
+    }
+
+    /// Whether `proof_ref` names the binding this attempt was reserved under,
+    /// ignoring the owner route tag of an active-input reservation.
+    pub fn same_binding(&self, proof_ref: &str) -> bool {
+        self.proof_ref == proof_ref
+            || (self.active_input() && binding_proof(&self.proof_ref) == binding_proof(proof_ref))
+    }
+
     /// Returns recipient text, omitting the note if the frame has no room for it.
     pub fn recipient_text(&self) -> std::borrow::Cow<'_, str> {
         self.recipient_note
@@ -746,6 +804,9 @@ fn path_modes(mode: EffectiveMode, attestation: &Attestation, tool_boundary: boo
         EffectiveMode::Inject => "e.mode IN ('inject','auto')",
         EffectiveMode::Message if attestation.lifecycle == Lifecycle::Inactive => {
             "e.mode IN ('message','auto')"
+        }
+        EffectiveMode::Message if attestation.takes_active_input() => {
+            "e.mode = 'message' AND e.urgent = 1"
         }
         EffectiveMode::Message if owner_recheck(attestation) => "e.mode IN ('message','auto')",
         EffectiveMode::Message if attestation.capabilities.inject => {
@@ -1190,15 +1251,20 @@ pub(crate) fn load_attempt(
     };
     let mut members_statement = connection.prepare(
         "SELECT member.publisher_id, member.event_id, member.envelope_hash,
-                CASE WHEN member.ordinal = 0 THEN event.accepted_at_ms END
+                CASE WHEN member.ordinal = 0 THEN event.accepted_at_ms END,
+                CASE WHEN member.ordinal = 0 THEN NULLIF(event.delivery_scope_key, '') END
          FROM attempt_members member LEFT JOIN events event USING (publisher_id, event_id)
          WHERE member.attempt_seq = ?1 ORDER BY member.ordinal",
     )?;
     let mut head_accepted_at = None;
+    let mut delivery_scope = None;
     let members: Vec<MemberRef> = members_statement
         .query_map(params![to_sql(attempt_seq)?], |row| {
             if let Some(accepted) = row.get::<_, Option<i64>>(3)? {
                 head_accepted_at = Some(accepted);
+            }
+            if let Some(scope) = row.get(4)? {
+                delivery_scope = Some(scope);
             }
             Ok(MemberRef {
                 publisher: row.get(0)?,
@@ -1225,6 +1291,7 @@ pub(crate) fn load_attempt(
         members,
         manifest,
         recipient_note: None,
+        delivery_scope,
         deadline_ms: from_sql(deadline)?,
         lease_expires_ms: lease.map(from_sql).transpose()?,
         recheck_ms: recheck.map(from_sql).transpose()?,
@@ -1327,7 +1394,7 @@ fn managed_epoch_exhausted(
                            AND e.event_id=am.event_id AND e.attempt_seq=am.attempt_seq
                            AND e.tier='known_unsent')))
                    AND m.feedback_sender IS NOT NULL AND m.outcome='active'
-                   AND NOT (a.state='known_unsent' AND a.proof_ref GLOB ?6
+                   AND NOT (a.state='known_unsent' AND (a.proof_ref GLOB ?6 OR a.proof_ref GLOB ?10)
                      AND COALESCE(a.note, '') IN (?7,?8,?9))
                  ORDER BY am.attempt_seq DESC LIMIT 1 OFFSET ?5",
                 params![
@@ -1336,6 +1403,7 @@ fn managed_epoch_exhausted(
                     format!("known_unsent: deferred; {OWNER_NOT_IDLE}"),
                     format!("known_unsent: deferred; {OWNER_AWAITING_INPUT}"),
                     format!("known_unsent: deferred; {OWNER_FINISHED}"),
+                    format!("{ACTIVE_INPUT_ROUTE}*"),
                 ],
                 |row| row.get(0),
             )
@@ -1347,15 +1415,16 @@ fn managed_epoch_exhausted(
     Ok(None)
 }
 
-/// Clears a path's hold unless a hook leaves message work waiting, including
-/// candidates in retry backoff and work owned by a current owner recheck.
+/// Clears a path's hold unless a hook or active input (`keep_message_work`)
+/// leaves message work waiting, including candidates in retry backoff and work
+/// owned by a current owner recheck.
 fn clear_path_hold(
     tx: &Connection,
     recipient: &str,
-    mode: EffectiveMode,
+    keep_message_work: bool,
     now_ms: u64,
 ) -> Result<(), CoreError> {
-    if mode == EffectiveMode::Inject {
+    if keep_message_work {
         let waiting: bool = tx.query_row(
             &format!(
                 "SELECT EXISTS (SELECT 1 FROM events e
@@ -1409,6 +1478,8 @@ fn reserve_in(
         } else {
             ""
         };
+    let active_input = mode == EffectiveMode::Message && attestation.takes_active_input();
+    let keep_message_work = mode == EffectiveMode::Inject || active_input;
     let hold = gate(tx, attestation, mode)?;
     if let Some(reason) = hold {
         let waiting: bool = tx.query_row(
@@ -1425,7 +1496,7 @@ fn reserve_in(
             set_hold(tx, &recipient, Some(&reason), now_ms)?;
             return Ok(Selection::Held(reason));
         }
-        clear_path_hold(tx, &recipient, mode, now_ms)?;
+        clear_path_hold(tx, &recipient, keep_message_work, now_ms)?;
         return Ok(Selection::Idle);
     }
 
@@ -1461,7 +1532,7 @@ fn reserve_in(
             .optional()?;
         let Some((publisher, event, policy_class, scope, lineage_key, urgent)) = head else {
             if !conditional_owner {
-                clear_path_hold(tx, &recipient, mode, now_ms)?;
+                clear_path_hold(tx, &recipient, keep_message_work, now_ms)?;
             }
             return Ok(Selection::Idle);
         };
@@ -1786,7 +1857,7 @@ fn reserve_in(
     if let Some(reason) = owner_hold_reason {
         set_hold(tx, &recipient, Some(&reason), now_ms)?;
     } else {
-        clear_path_hold(tx, &recipient, mode, now_ms)?;
+        clear_path_hold(tx, &recipient, keep_message_work, now_ms)?;
     }
     let record = load_attempt(tx, attempt_seq)?
         .ok_or_else(|| corrupt("a freshly inserted attempt disappeared".into()))?;
@@ -1924,15 +1995,38 @@ impl Storage {
     ) -> Result<Selection, CoreError> {
         timing.validate()?;
         let tx = self.begin()?;
-        let selection = reserve_in(
-            &tx,
-            attestation,
-            mode,
-            now_ms,
-            timing,
-            true,
-            (note_bytes, MAX_FRAMED_BYTES, &mut false),
-        )?;
+        let reserve = |view: &Attestation| {
+            reserve_in(
+                &tx,
+                view,
+                mode,
+                now_ms,
+                timing,
+                true,
+                (note_bytes, MAX_FRAMED_BYTES, &mut false),
+            )
+        };
+        let selection = if mode == EffectiveMode::Message && attestation.takes_active_input() {
+            match reserve(&attestation.active_input_route())? {
+                // Other message work follows the rules of an owner without
+                // active input: the Codex recheck, or waiting for idle.
+                Selection::Idle if owner_recheck(attestation) => {
+                    reserve(&attestation.clone().with_active_input(false))?
+                }
+                Selection::Idle => {
+                    let recipient = attestation.address.to_canonical_string();
+                    if crate::recovery::message_work_waiting(&tx, &recipient, now_ms)? {
+                        Selection::Held(owner_recheck_hold(&tx, &recipient, now_ms)?.0)
+                    } else {
+                        set_hold(&tx, &recipient, None, now_ms)?;
+                        Selection::Idle
+                    }
+                }
+                selected => selected,
+            }
+        } else {
+            reserve(attestation)?
+        };
         tx.commit()?;
         Ok(selection)
     }
@@ -2282,13 +2376,28 @@ impl Storage {
                 "the attested endpoint no longer matches the reserved address or epoch".into(),
             );
         }
-        if [LIVE_RESUME_ROUTE, CODEX_OWNER_RECHECK_ROUTE]
-            .into_iter()
-            .any(|prefix| {
-                record.proof_ref.starts_with(prefix) != attestation.proof_ref.starts_with(prefix)
-            })
-            || (record.proof_ref.starts_with(CODEX_OWNER_RECHECK_ROUTE)
-                && (!owner_recheck(attestation) || record.proof_ref != attestation.proof_ref))
+        let active_input = record.active_input() && attestation.takes_active_input();
+        let route = active_input.then(|| attestation.active_input_route());
+        let attestation = route.as_ref().unwrap_or(attestation);
+        // Work selected for an idle recipient never enters a running turn.
+        if !active_input
+            && record.effective_mode == EffectiveMode::Message
+            && attestation.takes_active_input()
+            && !record.proof_ref.starts_with(CODEX_OWNER_RECHECK_ROUTE)
+        {
+            return release(tx, OWNER_NOT_IDLE.into());
+        }
+        if [
+            LIVE_RESUME_ROUTE,
+            CODEX_OWNER_RECHECK_ROUTE,
+            ACTIVE_INPUT_ROUTE,
+        ]
+        .into_iter()
+        .any(|prefix| {
+            record.proof_ref.starts_with(prefix) != attestation.proof_ref.starts_with(prefix)
+        }) || (record.proof_ref.starts_with(CODEX_OWNER_RECHECK_ROUTE)
+            && (!owner_recheck(attestation) || record.proof_ref != attestation.proof_ref))
+            || (active_input && record.proof_ref != attestation.proof_ref)
         {
             return release(
                 tx,
@@ -2328,6 +2437,7 @@ impl Storage {
             && record.requested_mode == Mode::Auto
             && attestation.lifecycle != Lifecycle::Inactive
             && !owner_recheck(attestation)
+            && !active_input
         {
             return release(
                 tx,
@@ -2337,6 +2447,7 @@ impl Storage {
         if record.effective_mode == EffectiveMode::Message
             && record.granted == "message"
             && !owner_recheck(attestation)
+            && !active_input
             && attestation.lifecycle == Lifecycle::Active
             && attestation.capabilities.inject
             && tx.query_row(
@@ -2684,7 +2795,7 @@ impl Storage {
 /// only while this attempt still owns that member, and only
 /// closes incidents that this attempt raised. The attempt row and evidence
 /// are retained; a confirmed resume uses a distinct note, not a no-effect tier.
-/// A correlated owner lifecycle refusal keeps the recheck hold visible.
+/// A correlated owner lifecycle refusal keeps the owner hold visible.
 pub(crate) fn apply_outcome(
     tx: &Transaction<'_>,
     record: &AttemptRecord,
@@ -2695,7 +2806,7 @@ pub(crate) fn apply_outcome(
     let now = to_sql(now_ms)?;
     let resumed = matches!(&outcome, Outcome::ResumeAcceptedNoMessage { .. });
     let conditional_owner = record.proof_ref.starts_with(CODEX_OWNER_RECHECK_ROUTE);
-    let owner_hold = if conditional_owner {
+    let owner_hold = if conditional_owner || record.active_input() {
         match &outcome {
             Outcome::DeferredKnownUnsent { evidence } if evidence == OWNER_NOT_IDLE => {
                 Some(OWNER_NOT_IDLE)
@@ -2856,11 +2967,12 @@ pub(crate) fn apply_outcome(
             owned_members.push(member);
         }
     }
-    let current_owner_recheck = conditional_owner
+    let current_owner_attempt = (conditional_owner || record.active_input())
         && record.state == AttemptState::Invoking
         && !owned_members.is_empty()
         && stored_epoch(tx, &record.fence.recipient)? == Some(record.fence.endpoint_epoch);
-    if current_owner_recheck && state != AttemptState::KnownUnsent {
+    // An active-input reservation already cleared or kept its hold.
+    if conditional_owner && current_owner_attempt && state != AttemptState::KnownUnsent {
         set_hold(tx, &record.fence.recipient, None, now_ms)?;
     }
     match state {
@@ -2934,7 +3046,7 @@ pub(crate) fn apply_outcome(
                 resumed,
             )?;
             if let Some(reason) = owner_hold
-                && current_owner_recheck
+                && current_owner_attempt
             {
                 set_hold(tx, &record.fence.recipient, Some(reason), now_ms)?;
             }

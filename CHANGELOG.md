@@ -18,6 +18,13 @@ source, and the crates are not published to crates.io.
   `system_producer_ms`, the producer time left in the system service, and
   `system_deadline_cut`, the producers that exceed it. The latter warns when the
   running daemon reports the new optional `system` fact.
+- An urgent message can reach a running Codex, Claude Code, OpenCode or
+  profile-only session through its native owner, without waiting for a tool
+  boundary. The owner opts in with `BRIDGE_NATIVE_OWNER_FEATURES=active_v1` and
+  then receives `wake_only: false` for urgent messages and a `source` object
+  naming the event. A Claude Code owner may answer `written`, recorded in the
+  `hook_emitted` tier. Without the variable, and in the Linux system daemon,
+  requests and delivery are unchanged.
 
 ### Changed
 
@@ -26,6 +33,9 @@ source, and the crates are not published to crates.io.
   text with a preview and a file path. Items that do not fit are dropped whole
   (`dropped_budget`), and a Push backlog continues in the next hooks. A single
   event above the limit is delivered alone and logged as `hook_reply_oversized`.
+- A recipient whose native hand-off takes a second or longer gets one attempt
+  per dispatch pass instead of up to four, so its backlog delays other
+  recipients less.
 
 ## [0.11.0] - 2026-12-22
 

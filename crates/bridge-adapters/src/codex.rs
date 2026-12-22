@@ -77,6 +77,9 @@ pub struct CodexQueueCarrier {
     /// after the proof was spent and the connection prepared, so a regression can
     /// change the world at exactly that point. Always absent in production.
     gateway_pause: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Whether an owner that advertises active input may take urgent messages
+    /// for a running recipient. Off unless [`Self::with_active_input`] is used.
+    active_input: bool,
 }
 
 impl CodexQueueCarrier {
@@ -89,7 +92,15 @@ impl CodexQueueCarrier {
             source_uid: None,
             desktop_directory: None,
             gateway_pause: None,
+            active_input: false,
         }
+    }
+
+    /// Honors owners that advertise active input ([`crate::owner::FEATURES`]).
+    /// Without this call every request keeps the plain wake-only form.
+    pub fn with_active_input(mut self) -> Self {
+        self.active_input = true;
+        self
     }
 
     /// Sends one frozen attempt with source-qualified native correlation.
@@ -121,7 +132,8 @@ impl CodexQueueCarrier {
     /// checks the unchanged attempt epoch. Retired Desktop routes require their
     /// exact live frontend on both attest and send and never select a CLI helper.
     /// The owner alone can wake the recipient, after its final idle check.
-    /// The conditional route also admits a stale active hook observation.
+    /// The conditional route also admits a stale active hook observation, and an
+    /// active-input attempt a running recipient.
     /// Loss of the frozen route, actor, epoch or eligible lifecycle before
     /// native input defers the event without charging a transport retry.
     fn binding_for(
@@ -145,7 +157,7 @@ impl CodexQueueCarrier {
             return Err(changed("the endpoint epoch changed since the reservation"));
         }
         if attestation.actor_id() != attempt.actor
-            || attestation.proof_ref() != attempt.proof_ref
+            || !attempt.same_binding(attestation.proof_ref())
             || attestation.capabilities().as_text() != attempt.granted
         {
             return Err(changed(
@@ -153,14 +165,16 @@ impl CodexQueueCarrier {
             ));
         }
         let lifecycle = attestation.lifecycle();
-        let allowed = if matches!(route, Route::Owner(..)) {
-            lifecycle == Lifecycle::Inactive
+        let allowed = if let Route::Owner(_, _, active_input) = route {
+            crate::owner::admits(attempt, lifecycle, active_input)
                 || (lifecycle == Lifecycle::Active
+                    && !attempt.active_input()
                     && attestation
                         .proof_ref()
                         .starts_with(CODEX_OWNER_RECHECK_ROUTE))
         } else {
-            matches!(lifecycle, Lifecycle::Active | Lifecycle::Inactive)
+            !attempt.active_input()
+                && matches!(lifecycle, Lifecycle::Active | Lifecycle::Inactive)
                 && (attempt.requested_mode != Mode::Auto || lifecycle == Lifecycle::Inactive)
         };
         if !allowed {
@@ -272,6 +286,11 @@ impl CodexQueueCarrier {
                     binding.harness,
                     binding.peer_incarnation.as_ref(),
                 )? {
+                    let active_input = self.active_input
+                        && crate::owner::accepts_active_input(
+                            binding.harness,
+                            binding.peer_incarnation.as_ref(),
+                        )?;
                     return if binding.desktop_message_only || candidate.discovered() {
                         Err("a retired recipient cannot use a native owner route".into())
                     } else {
@@ -289,7 +308,8 @@ impl CodexQueueCarrier {
                                         attestation.proof_ref()
                                     ),
                                 )
-                                .map_err(|_| "target attestation failed")?;
+                                .map_err(|_| "target attestation failed")?
+                                .with_active_input(active_input);
                             }
                             Lifecycle::AwaitingInput => {
                                 return Err("native owner is awaiting input".into());
@@ -298,7 +318,11 @@ impl CodexQueueCarrier {
                                 return Err("native owner lifecycle unavailable".into());
                             }
                         }
-                        Ok(Route::Owner(socket, Box::new(candidate.clone())))
+                        Ok(Route::Owner(
+                            socket,
+                            Box::new(candidate.clone()),
+                            active_input,
+                        ))
                     };
                 }
                 if binding.desktop_message_only
@@ -494,7 +518,8 @@ impl DispatchCarrier for CodexQueueCarrier {
     /// A recipient whose own environment names a native owner socket is attested
     /// for that owner route ([`crate::owner`]) before any helper or application
     /// frontend is considered. A still-active hook observation allows only a
-    /// bounded wake-only recheck with the exact owner, and an unprovable,
+    /// bounded wake-only recheck with the exact owner, plus urgent messages when
+    /// that owner accepts active input, and an unprovable,
     /// unreadable or malformed locator holds with no fallback.
     fn attest(&mut self, recipient: &NativeAddress) -> Result<Attestation, String> {
         if recipient.harness != Harness::CODEX {
@@ -527,7 +552,7 @@ impl DispatchCarrier for CodexQueueCarrier {
     /// A native owner route, selected before the helper and application routes
     /// when the recipient's environment names an owner socket, hands the
     /// manifest to that owner only for a positively idle recipient (whatever the
-    /// requested mode), after at least 35 seconds of core budget are proven. A
+    /// requested mode) or as active input, after at least 35 seconds of core budget are proven. A
     /// failure before the request is written is known-unsent; afterwards only a
     /// correlated, exactly shaped receipt is anything but an unknown outcome,
     /// which is retained and never resent or replaced by another route.
@@ -559,20 +584,20 @@ impl DispatchCarrier for CodexQueueCarrier {
         };
         let recipient_text = attempt.recipient_text();
         match route {
-            Route::Owner(socket, candidate) => {
+            Route::Owner(socket, candidate, active_input) => {
                 return crate::owner::deliver_fenced(
                     &self.registry,
                     &socket,
                     binding.harness,
                     binding.peer_incarnation.as_ref(),
                     Harness::CODEX,
-                    &crate::owner::Handoff {
-                        thread_id: &address.native_session_id,
-                        call_id: &client_id,
-                        text: &recipient_text,
-                        deadline_ms: attempt.deadline_ms,
-                        dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
-                    },
+                    &crate::owner::Handoff::new(
+                        attempt,
+                        &address.native_session_id,
+                        &client_id,
+                        &recipient_text,
+                        active_input,
+                    ),
                     || lock_registry(&self.registry).message_current(&candidate),
                 );
             }
@@ -827,8 +852,9 @@ pub(crate) enum Route {
     Helper,
     /// The registered application frontend's source-labelled message tool.
     Application(PathBuf),
-    /// The exact native owner socket and binding snapshot for the final fence.
-    Owner(PathBuf, Box<crate::registry::MessageCandidate>),
+    /// The exact native owner socket, the binding snapshot for the final fence
+    /// and whether that owner accepts active input.
+    Owner(PathBuf, Box<crate::registry::MessageCandidate>, bool),
     /// The exact live Linux harness's protected native App Server transport.
     #[cfg(target_os = "linux")]
     LiveAppServer(crate::codex_live::Endpoint),

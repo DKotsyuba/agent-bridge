@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use bridge_core::dispatch::{AttemptRecord, Attestation, DispatchCarrier, Lifecycle, Outcome};
+use bridge_core::dispatch::{AttemptRecord, Attestation, DispatchCarrier, Outcome};
 use bridge_core::{Harness, NativeAddress};
 
 use crate::registry::{RecipientBinding, Registry};
@@ -20,6 +20,9 @@ pub struct OwnerOnlyCarrier {
     registry: Arc<Mutex<Registry>>,
     /// Source UID for a coordinated hand-off, absent for standalone delivery.
     source_uid: Option<u32>,
+    /// Whether an owner that advertises active input may take urgent messages
+    /// for a running recipient. Off unless [`Self::with_active_input`] is used.
+    active_input: bool,
 }
 
 impl OwnerOnlyCarrier {
@@ -28,7 +31,15 @@ impl OwnerOnlyCarrier {
         Self {
             registry,
             source_uid: None,
+            active_input: false,
         }
+    }
+
+    /// Honors owners that advertise active input ([`crate::owner::FEATURES`]).
+    /// Without this call every request keeps the plain wake-only form.
+    pub fn with_active_input(mut self) -> Self {
+        self.active_input = true;
+        self
     }
 
     /// Sends one frozen attempt with source-qualified native correlation.
@@ -42,11 +53,12 @@ impl OwnerOnlyCarrier {
 
     /// Revalidates current process/store/executable facts outside the registry
     /// lock, verifies the live direct-parent owner and closes selection with a
-    /// locked snapshot equality check. Every failure precedes native input.
+    /// locked snapshot equality check. Every failure precedes native input. The
+    /// last value tells whether that owner accepts active input.
     fn route(
         &self,
         recipient: &NativeAddress,
-    ) -> Result<(Attestation, RecipientBinding, PathBuf), String> {
+    ) -> Result<(Attestation, RecipientBinding, PathBuf, bool), String> {
         if recipient.harness != Harness::OPENCODE && recipient.harness.is_built_in() {
             return Err("not an OpenCode or profile-only recipient".into());
         }
@@ -59,24 +71,28 @@ impl OwnerOnlyCarrier {
             binding.peer_incarnation.as_ref(),
         )?
         .ok_or("the recipient has no supported native owner")?;
+        let active_input = self.active_input
+            && crate::owner::accepts_active_input(
+                binding.harness,
+                binding.peer_incarnation.as_ref(),
+            )?;
         lock_registry(&self.registry).message_current(&candidate)?;
-        Ok((attestation, binding, socket))
+        Ok((attestation, binding, socket, active_input))
     }
 }
 
 impl DispatchCarrier for OwnerOnlyCarrier {
     /// Attests only a genuine registered actor and a positively proven
-    /// owner route while positively idle. Busy/unknown/permission states hold
+    /// owner route, while positively idle or, for an owner that accepts active
+    /// input, while active. Busy/unknown/permission states otherwise hold
     /// before reserving an attempt; an epoch race at send is a zero-effect deferral.
     fn attest(&mut self, recipient: &NativeAddress) -> Result<Attestation, String> {
-        let (attestation, _, _) = self.route(recipient)?;
-        if attestation.lifecycle() != Lifecycle::Inactive {
-            return Err("native owner recipient is not positively idle".into());
-        }
-        Ok(attestation)
+        let (attestation, _, _, active_input) = self.route(recipient)?;
+        crate::owner::attest(attestation, active_input)
     }
 
-    /// Hands the frozen manifest once to the same epoch while positively idle.
+    /// Hands the frozen manifest once to the same epoch while positively idle,
+    /// or active for an active-input attempt.
     /// Only a correlated `<harness>_input` receipt proves durable native admission;
     /// post-write uncertainty is retained and never retried or rerouted here.
     fn send(&mut self, attempt: &AttemptRecord) -> Outcome {
@@ -88,7 +104,7 @@ impl DispatchCarrier for OwnerOnlyCarrier {
                 };
             }
         };
-        let (attestation, binding, socket) = match self.route(&address) {
+        let (attestation, binding, socket, active_input) = match self.route(&address) {
             Ok(route) => route,
             Err(reason) => {
                 return Outcome::DeferredKnownUnsent {
@@ -97,7 +113,7 @@ impl DispatchCarrier for OwnerOnlyCarrier {
             }
         };
         if binding.epoch != attempt.fence.endpoint_epoch
-            || attestation.lifecycle() != Lifecycle::Inactive
+            || !crate::owner::admits(attempt, attestation.lifecycle(), active_input)
         {
             return Outcome::DeferredKnownUnsent {
                 evidence: "epoch or idle lifecycle changed before the owner handoff".into(),
@@ -114,13 +130,13 @@ impl DispatchCarrier for OwnerOnlyCarrier {
             binding.harness,
             binding.peer_incarnation.as_ref(),
             address.harness,
-            &crate::owner::Handoff {
-                thread_id: &address.native_session_id,
-                call_id: &call_id,
-                text: &attempt.recipient_text(),
-                deadline_ms: attempt.deadline_ms,
-                dispatch_ms: Some(crate::timing::Dispatch::from(attempt)),
-            },
+            &crate::owner::Handoff::new(
+                attempt,
+                &address.native_session_id,
+                &call_id,
+                &attempt.recipient_text(),
+                active_input,
+            ),
         )
     }
 }

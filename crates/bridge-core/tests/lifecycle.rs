@@ -12,7 +12,7 @@ use crate::common;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use bridge_client::{BridgeClient, EvidenceTier};
@@ -1494,4 +1494,60 @@ fn a_hold_keeps_every_carriers_refusal_reason_and_attempts_nothing() {
         .query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get(0))
         .unwrap();
     assert_eq!(attempts, 0, "a refused endpoint is never handed anything");
+}
+
+/// A carrier whose first hand-off waits for the test and then takes longer than
+/// one maintenance interval.
+struct Slow {
+    /// Reports each recipient thread as its hand-off starts.
+    sent: mpsc::Sender<String>,
+    /// Lets the first hand-off continue; dropped by the test afterwards.
+    resume: mpsc::Receiver<()>,
+}
+
+impl DispatchCarrier for Slow {
+    /// Attests every recipient as idle.
+    fn attest(&mut self, recipient: &NativeAddress) -> Result<Attestation, String> {
+        Ok(attest(recipient, Lifecycle::Inactive, 1))
+    }
+
+    /// Reports the hand-off; the first one also waits and then stays slow.
+    fn send(&mut self, attempt: &AttemptRecord) -> Outcome {
+        self.sent.send(attempt.actor.clone()).unwrap();
+        if self.resume.recv().is_ok() {
+            std::thread::sleep(Duration::from_millis(1_100));
+        }
+        ScriptedCarrier::accepted()
+    }
+}
+
+/// A recipient whose native reply is slow gets one attempt per pass, so its
+/// own backlog does not delay another recipient further.
+#[test]
+fn a_slow_recipient_yields_the_pass_before_its_next_attempt() {
+    let dir = TempDir::new("life-slow");
+    let (slow, other) = (thread("a-slow"), thread("b-other"));
+    let mut cfg = config(&dir, "slow");
+    cfg.grants[0].recipients = vec![slow.to_canonical_string(), other.to_canonical_string()];
+    let (sent, order) = mpsc::channel();
+    let (go, resume) = mpsc::channel();
+    let running = service::start_with_carriers(cfg, vec![Box::new(Slow { sent, resume })]).unwrap();
+    let mut client = BridgeClient::connect(running.socket_path()).unwrap();
+    let mut publish = |event: &str, to: &NativeAddress| {
+        let mut request = body(event);
+        request.recipient = to.clone();
+        client.publish(RUN_TOKEN, &request).unwrap();
+        // Later events must be strictly younger for the waiting order.
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let next = || order.recv_timeout(Duration::from_secs(30)).unwrap();
+    publish("slow-1", &slow);
+    assert_eq!(next(), "a-slow");
+    publish("other-1", &other);
+    publish("slow-2", &slow);
+    go.send(()).unwrap();
+    drop(go);
+    assert_eq!([next(), next()], ["b-other", "a-slow"]);
+    running.shutdown();
+    running.join();
 }

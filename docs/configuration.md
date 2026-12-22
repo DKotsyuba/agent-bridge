@@ -480,7 +480,10 @@ AUTO's non-atomic idle check and conservative uncertain-outcome handling.
 A supervisor that launched and owns a live Codex, Claude Code or OpenCode process may publish a
 private socket for it and name the socket in that process's own environment as
 `BRIDGE_NATIVE_OWNER_SOCKET`. Bridge then wakes the recipient through that owner, only
-while the recipient is positively idle, instead of through a legacy route. The variable
+while the recipient is positively idle, instead of through a legacy route. An owner that
+also sets `BRIDGE_NATIVE_OWNER_FEATURES=active_v1` there receives urgent messages during a
+running turn as well (standalone daemon only; the Linux system daemon does not use it yet).
+The locator variable
 is only a locator: Bridge connects only if the socket is a canonical absolute path
 owned by the daemon's user with mode `0600` in a private `0700` directory, and the
 connected process is the exact direct parent (PID, start time and user) of the
@@ -508,7 +511,9 @@ running executable; off Linux the earlier start-second comparison). No owner pat
 - One request (`thread_id`, `call_id`, `text`, `native_pid`, `native_start_time`,
   `wake_only`) and one receipt (`call_id`, `state`, `protocol`, `native_id`, `reason`)
   are exchanged per attempt, framed by a four-byte little-endian length, at most 1 MiB
-  encoded and 98304 bytes of manifest text.
+  encoded and 98304 bytes of manifest text. With `active_v1` the request may also carry
+  `source`, and `wake_only: false` for an urgent message; see the
+  [wire contract](linux-native-owner.md#active-input).
 - The exchange has one absolute 35-second budget. Nothing is sent unless the core
   attempt still has at least 35 seconds left, checked before connecting and again
   immediately before the first byte. After the request is written only a correlated,

@@ -217,6 +217,44 @@ The five required receipt keys are `call_id`, `state`, `protocol`, `native_id`,
 See [the native owner contract](../crates/bridge-adapters/src/owner.rs) for exact
 reason sets. One absolute 35-second exchange budget is not renewed by partial I/O.
 
+### Active input
+
+An owner that can also deliver into a running session sets
+`BRIDGE_NATIVE_OWNER_FEATURES=active_v1` in the native process environment, beside
+the locator. The value must be exactly `active_v1`; any other value counts as
+absent, and an unreadable environment holds. Only the standalone daemon uses the
+feature. The Linux system daemon keeps the six-key request.
+
+Two things change for such an owner:
+
+- `wake_only:false` asks it to deliver now, whether the session is active or idle.
+  Bridge sends it only for an urgent message. All other work keeps `wake_only:true`.
+- `source` is added to both kinds of request:
+  `{"producer":"...","event_id":"...","scope":"..."}`. `scope` is the event's
+  delivery scope key, or `null` when it has none. A request that carries a batch of
+  several events has no `source`. The values are correlation, not authority.
+
+```json
+{"thread_id":"s-1","call_id":"agent-bridge-7-0123456789abcdef","text":"...","native_pid":4242,"native_start_time":1760000000,"wake_only":false,"source":{"producer":"example-producer","event_id":"job-1/steer-1","scope":"job-1"}}
+```
+
+`accepted`, `known_unsent` and `unknown` keep their meaning; an accepted active
+input may name the running turn. A Claude Code owner may answer `wake_only:false`
+with the additional state `written`: it wrote the complete stdin frame and has no
+native reply yet.
+
+```json
+{"call_id":"agent-bridge-7-0123456789abcdef","state":"written","protocol":"claude_input","native_id":null,"reason":null}
+```
+
+`reason` must be null; `protocol` and `native_id` may be null. Bridge stores
+`written` in the existing `hook_emitted` tier with evidence that says "stdin frame
+written". It proves neither acceptance nor context. The same state in reply to
+`wake_only:true` or from another harness is an unusable receipt, so the outcome is
+unknown.
+
+### Owner identity
+
 The current owner peer must be the native process's exact direct parent with
 matching UID, birth and trusted loaded executable: the file at the owner's executable path
 must be the very inode the process runs (a replaced file is refused until the owner is restarted),

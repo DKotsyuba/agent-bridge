@@ -1671,6 +1671,7 @@ mod tests {
             }],
             manifest,
             recipient_note: None,
+            delivery_scope: None,
             deadline_ms: 1,
             lease_expires_ms: None,
             recheck_ms: None,
