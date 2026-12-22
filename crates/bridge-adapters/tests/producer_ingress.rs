@@ -797,9 +797,10 @@ fn publication_line(event_id: &str) -> Vec<u8> {
 /// Reads until the server closes `stream` and asserts it answered nothing
 /// (an orderly close or a reset), within the read timeout.
 fn closed_unanswered(stream: &mut UnixStream) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(3))) {
+        // macOS refuses the option once the peer has closed; reads then end at once.
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
     let mut answer = Vec::new();
     let read = stream.read_to_end(&mut answer);
     assert!(answer.is_empty(), "nothing is answered");

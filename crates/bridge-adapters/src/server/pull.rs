@@ -5041,11 +5041,12 @@ argv.claude-code = ["{exe}", "memory"]
                 lines.extend(flushed_line(digest));
                 hook.write_all(&lines).unwrap();
             }),
+            // The daemon closes at the refused line, so a later write may fail.
             ("third repeat", |hook, line, digest| {
                 for _ in 0..3 {
                     hook.write_all(line).unwrap();
                 }
-                hook.write_all(&flushed_line(digest)).unwrap();
+                let _ = hook.write_all(&flushed_line(digest));
             }),
             ("conflict", |hook, line, digest| {
                 let completion: serde_json::Value = serde_json::from_slice(line).unwrap();
@@ -5054,18 +5055,18 @@ argv.claude-code = ["{exe}", "memory"]
                 results[0].ms += 1;
                 let key = completion["event_key"].as_str().unwrap();
                 hook.write_all(&completion_line(key, results)).unwrap();
-                hook.write_all(&flushed_line(digest)).unwrap();
+                let _ = hook.write_all(&flushed_line(digest));
             }),
             ("not byte-identical", |hook, line, digest| {
                 hook.write_all(&respaced(line)).unwrap();
-                hook.write_all(&flushed_line(digest)).unwrap();
+                let _ = hook.write_all(&flushed_line(digest));
             }),
             ("foreign key", |hook, line, digest| {
                 let completion: serde_json::Value = serde_json::from_slice(line).unwrap();
                 let results = serde_json::from_value(completion["results"].clone()).unwrap();
                 hook.write_all(&completion_line("ev-foreign", results))
                     .unwrap();
-                hook.write_all(&flushed_line(digest)).unwrap();
+                let _ = hook.write_all(&flushed_line(digest));
             }),
             ("no extension", |hook, line, digest| {
                 // The confirmation deadline is 400 ms after the reply was
