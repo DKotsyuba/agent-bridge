@@ -7,13 +7,15 @@
 //! always exits 0. Before any reply is written, Claude Code and Codex failures
 //! can surface a warning through the host’s JSON output contract. All failures
 //! also report to stderr.
+//! OpenCode events come from Bridge's own plugin: the JSON is one line, and a
+//! printed context reply is confirmed only by a second line `applied`.
 //! `bridge-hook <channel-socket> <harness> --pull-gen <G>` additionally offers
-//! opt-in Pull with the decimal hook-set generation `G` (Claude Code and Codex
+//! opt-in Pull with the decimal hook-set generation `G` (built-in harnesses
 //! only); a missing or malformed value runs the plain hook with a notice.
 //! `bridge-hook mcp-proxy <private-directory> <server> <absolute-backend> [args]`
 //! instead runs the protected persistent MCP transport and exits nonzero on failure.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -56,18 +58,23 @@ fn main() -> ExitCode {
         writer: std::io::stdout().lock(),
         attempted: false,
     };
+    let mut stdin = std::io::stdin().lock();
     let mut input = Vec::new();
-    if std::io::stdin()
-        .take(hook_input_read_limit(harness, pull) as u64 + 1)
-        .read_to_end(&mut input)
-        .is_err()
-    {
+    let mut limited = (&mut stdin).take(hook_input_read_limit(harness, pull) as u64 + 1);
+    let read = match harness {
+        Harness::OPENCODE => limited.read_until(b'\n', &mut input),
+        _ => limited.read_to_end(&mut input),
+    };
+    if read.is_err() {
         hook_notice("could not read the hook input");
         stdout.warning(harness, "could not read the hook input");
         return ExitCode::SUCCESS;
     }
     let client = ChannelClient::new(socket, Duration::from_secs(5));
     let run = match pull {
+        _ if harness == Harness::OPENCODE => {
+            client.run_opencode_hook(&input, &mut stdout, &mut stdin, pull)
+        }
         Some(generation) => client.run_hook_with_pull(harness, &input, &mut stdout, generation),
         None => client.run_hook(harness, &input, &mut stdout),
     };

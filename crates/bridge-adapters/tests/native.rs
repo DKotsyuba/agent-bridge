@@ -84,15 +84,6 @@ fn opencode_plugin_call_joins_only_its_actual_owned_session() {
             .lifecycle();
         assert_eq!(actual, expected, "{event}");
     }
-    let mut invalid = lab.config.clone();
-    invalid
-        .harnesses
-        .iter_mut()
-        .find(|policy| policy.harness == Harness::OPENCODE)
-        .unwrap()
-        .inject = true;
-    let owner = bridge_adapters::server::private_directory(lab.socket.parent().unwrap()).unwrap();
-    assert!(bridge_adapters::Registry::new(invalid, owner).is_err());
     harness.hook(
         &lab.socket,
         Harness::OPENCODE,

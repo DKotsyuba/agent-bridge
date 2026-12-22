@@ -182,8 +182,9 @@ An individual configured JavaScript file is ignored by the 2.2.5 loader. Native
 plugins initialize lazily: on the same live server/location initialize the agent
 catalog, then inspect `plugin.list`; require `agent-bridge` with
 `features.server=true` and `state.status=active`. This proves setup, not a model
-call or wake. The plugin supports the exact inspected 2.0.28 and 2.2.5 contracts;
-unknown versions refuse.
+call or wake. The plugin supports the exact inspected 2.0.28, 2.2.5, 2.3.0 and 2.6.6
+contracts; unknown versions refuse. Its optional `inject` option is described in
+[OpenCode context](configuration.md#opencode-context).
 
 Set the `producer_mcp` native stdio server's command/arguments to:
 

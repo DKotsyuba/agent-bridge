@@ -57,8 +57,9 @@ producer ──► bridge-core service (SQLite custody, dispatch, recovery)
   client.
 - `bridge-adapters` and `bridge-interfaces`: native carriers and hooks, and the
   restricted root MCP, operator CLI and packaging.
-  OpenCode uses its lifecycle plugin and a message-only direct-parent owner route;
-  it never drains injected context. Codex and Claude retain their hook paths.
+  OpenCode uses its lifecycle plugin: messages take the direct-parent owner route,
+  and context goes through the plugin, which writes the hook's reply into a tool
+  result or prompt and confirms it. Codex and Claude retain their hook paths.
   Its managed MCP transport preserves the original permission-checked executor and
   persistent backend, adding actual ToolContext metadata over a private channel
   authenticated to the exact native parent process. The backend is execed in

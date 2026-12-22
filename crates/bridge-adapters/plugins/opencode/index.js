@@ -1,6 +1,11 @@
-/** First-party OpenCode 2.0.28/2.2.5 lifecycle and protected native MCP projection.
- * Native input remains owned by the launcher. No prompt rewriting, inference,
- * credentials or model-progress polling occurs here. */
+/** First-party OpenCode lifecycle, protected native MCP projection and, when the
+ * `inject` option asks for it, the only delivery of context into a session.
+ * Native input remains owned by the launcher. No inference, credentials or
+ * model-progress polling occurs here, and the user's prompt text never changes.
+ *
+ * Context has two native points: a completed tool result and an admitted prompt.
+ * OpenCode gives plugins no writable point at session start, on resume or after
+ * compaction, so those are unsupported rather than emulated with a message. */
 import { execFile } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { createHash } from 'node:crypto';
@@ -11,12 +16,40 @@ const MAX_PENDING = 64;
 /** @type {number} Maximum native parent associations retained per process. */
 const MAX_SESSIONS = 4096;
 /** Exact inspected native lifecycle/executor contracts; no version or host spoofing. */
-const NATIVE_VERSIONS = new Set(['2.0.28', '2.2.5']);
+const NATIVE_VERSIONS = new Set(['2.0.28', '2.2.5', '2.3.0', '2.6.6']);
+/** Versions whose tool-result and prompt context points were proven to reach the model. */
+const INJECT_VERSIONS = new Set(['2.3.0', '2.6.6']);
+/** @type {number} Largest context reply line read from the hook, in bytes. */
+const MAX_REPLY = 512 * 1024;
 
 /** Check a native identifier, never a display label.
  * @param {unknown} value Native session/call id. @returns {boolean} Bounded and control-free. */
 function identifier(value) {
   return typeof value === 'string' && value.length > 0 && Buffer.byteLength(value) <= 256 && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+/** Add context after a completed tool's own result. The model reads `content`, or
+ * `output` when there is no content; a string `output` also feeds the interface.
+ * @param {{content?:string|Array<{type:string,text?:string}>,output?:unknown}} result Native result.
+ * @param {string} context Bridge context. @returns {object} A new result; the original stays unchanged. */
+function withContext(result, context) {
+  const { output } = result;
+  let content = result.content;
+  if (!content?.length && output !== undefined) content = typeof output === 'string' ? output : JSON.stringify(output);
+  const parts = typeof content === 'string' ? [{ type: 'text', text: content }] : [...content ?? []];
+  const last = parts.findLastIndex(part => part.type === 'text');
+  if (last < 0) parts.push({ type: 'text', text: context });
+  else parts[last] = { ...parts[last], text: parts[last].text + '\n\n' + context };
+  return { ...result, content: parts, ...(typeof output === 'string' ? { output: output + '\n\n' + context } : {}) };
+}
+
+/** Attach context to an admitted prompt as an inline text file, which OpenCode shows
+ * to the model and keeps with the message. The text itself stays byte-identical,
+ * because native input receipts compare it.
+ * @param {{files?:Array<object>}} prompt Native prompt. @param {string} context Bridge context. */
+function attachContext(prompt, context) {
+  const uri = 'data:text/plain;base64,' + Buffer.from(context).toString('base64');
+  prompt.files = [...prompt.files ?? [], { uri, name: 'agent-bridge-context.txt', description: 'Agent Bridge context' }];
 }
 
 /** @type {{id:string,setup:(ctx:object)=>Promise<()=>Promise<void>>}} Native plugin entrypoint. */
@@ -27,10 +60,14 @@ export default {
    * @returns {Promise<() => Promise<void>>} Disposer that makes readiness unknown.
    * @throws {Error} Before attaching for unsupported versions or component paths. */
   async setup(ctx) {
-    const { channel, hookCommand, contextDirectory, mcpServers = [] } = ctx.options;
+    const { channel, hookCommand, contextDirectory, mcpServers = [], inject } = ctx.options;
     if (!Array.isArray(mcpServers) || mcpServers.some(name => !identifier(name)) || (mcpServers.length && (typeof contextDirectory !== 'string' || !contextDirectory.startsWith('/')))) throw new Error('Invalid managed native MCP projection');
     if (!NATIVE_VERSIONS.has(ctx.app.version) || typeof channel !== 'string' || !channel.startsWith('/') || typeof hookCommand !== 'string' || !hookCommand.startsWith('/')) {
       throw new Error('Agent Bridge requires the pinned lifecycle contract and absolute component paths');
+    }
+    if (inject !== undefined && (!INJECT_VERSIONS.has(ctx.app.version) || !Number.isInteger(inject?.timeoutMs) || inject.timeoutMs < 1600 || inject.timeoutMs > 600000
+      || (inject.pullGeneration !== undefined && (!Number.isSafeInteger(inject.pullGeneration) || inject.pullGeneration < 0)))) {
+      throw new Error('Agent Bridge context needs a proven OpenCode version, timeoutMs 1600..600000 and a decimal pullGeneration');
     }
     /** @type {Map<string,{child:boolean}>} Actual immutable native parent associations. */
     const sessions = new Map();
@@ -43,6 +80,9 @@ export default {
     /** @type {boolean} One queued invalidation replaces unbounded buffering; re-armed once it settles. */
     let overflow = false;
 
+    /** @type {Set<Promise<void>>} Context requests still running. */
+    const contexts = new Set();
+
     /** Invoke the existing bounded hook client without a shell or credentials.
      * @param {object} payload Lifecycle/native call metadata, never tool arguments or prompt text.
      * @returns {Promise<void>} Fail-open observation; never retries message effects. */
@@ -52,6 +92,50 @@ export default {
         child.stdin.on('error', () => {});
         child.stdin.end(JSON.stringify(payload));
       });
+    }
+
+    /** Ask Bridge for the context of one native point and hand it to the session. The
+     * hook confirms delivery only after `applied`, written once `apply` has returned;
+     * closing its input instead leaves the outcome unknown. At `timeoutMs` the hook is
+     * killed and its output dropped, so nothing is applied after the native point.
+     * @param {object} payload Native metadata. @param {(context:string)=>void} apply Synchronous native mutation.
+     * @returns {Promise<void>} Fail-open completion after the hook has exited. */
+    function requestContext(payload, apply) {
+      return new Promise(resolve => {
+        const offer = inject.pullGeneration === undefined ? [] : ['--pull-gen', String(inject.pullGeneration)];
+        const child = execFile(hookCommand, [channel, 'opencode', ...offer], { timeout: inject.timeoutMs, maxBuffer: MAX_REPLY }, () => resolve());
+        /** @type {string|undefined} Bytes before the first line end; undefined once answered. */
+        let reply = '';
+        child.stdin.on('error', () => {});
+        child.stdout.on('data', chunk => {
+          if (reply === undefined) return;
+          reply += chunk;
+          const end = reply.indexOf('\n');
+          if (end < 0) return;
+          let answer = '';
+          try {
+            const context = JSON.parse(reply.slice(0, end)).hookSpecificOutput.additionalContext;
+            if (typeof context === 'string' && context) { apply(context); answer = 'applied\n'; }
+          } catch { /* Unconfirmed: the original result or prompt stays in place. */ }
+          reply = undefined;
+          child.stdin.end(answer);
+        });
+        child.stdin.write(JSON.stringify(payload) + '\n');
+      });
+    }
+
+    /** Offer one native context point of a bound session. Requests of parallel calls
+     * overlap, so a slow producer delays only its own call.
+     * @param {'PostToolUse'|'UserPromptSubmit'} kind Normalized event. @param {string} sessionID Native actor id.
+     * @param {object} call Native call metadata only. @param {(context:string)=>void} apply Synchronous native mutation.
+     * @returns {Promise<void>} Fail-open completion. */
+    async function offerContext(kind, sessionID, call, apply) {
+      const actor = sessions.get(sessionID);
+      if (!active || !actor || contexts.size >= MAX_PENDING) return;
+      const request = requestContext({ hook_event_name: kind, session_id: sessionID, ...(actor.child ? { agent_id: sessionID } : {}), ...call }, apply);
+      contexts.add(request);
+      await request;
+      contexts.delete(request);
     }
 
     /** Read immutable native parent facts. A timeout only discards metadata;
@@ -84,7 +168,7 @@ export default {
      * rejected until it settles, so nothing queues behind it and restores
      * readiness it has just made unknown. A later separated overload may queue another.
      * @param {string} kind Normalized event. @param {string} sessionID Native actor id.
-     * @param {{tool_use_id?:string,tool_name?:string}} [call={}] Native call metadata only.
+     * @param {{tool_use_id?:string,tool_name?:string,source?:string}} [call={}] Native call metadata only.
      * @returns {Promise<void>} Fail-open observation, without an input effect. */
     function observe(kind, sessionID, call = {}) {
       if (!active || !identifier(sessionID)) return Promise.resolve();
@@ -177,9 +261,26 @@ export default {
         wrapped.add(execute); editor.update(tool.id, entry => { entry.execute = execute; });
       }
     }) : undefined;
-    const prompt = await ctx.session.hook('prompt', event => observe('OpenCodeActivity', event.sessionID));
-    const tool = await ctx.tool.hook('execute.before', event => identifier(event.id) && identifier(event.tool)
-      ? observe('PreToolUse', event.sessionID, { tool_use_id: event.id, tool_name: nativeCalls.get(event.tool) ?? event.tool }) : observe('OpenCodeUnknown', event.sessionID));
+    const prompt = await ctx.session.hook('prompt', async event => {
+      await observe('OpenCodeActivity', event.sessionID);
+      if (inject) await offerContext('UserPromptSubmit', event.sessionID, {}, context => attachContext(event.prompt, context));
+    });
+    /** @type {Set<string>} Running code-mode calls. Their nested results return to code, not
+     * to the model; 2.3.0 marks a nested call only by the outer `execute` call's id. */
+    const codeCalls = new Set();
+    const tool = await ctx.tool.hook('execute.before', event => {
+      if (inject && event.tool === 'execute') codeCalls.add(event.id);
+      return identifier(event.id) && identifier(event.tool)
+        ? observe('PreToolUse', event.sessionID, { tool_use_id: event.id, tool_name: nativeCalls.get(event.tool) ?? event.tool }) : observe('OpenCodeUnknown', event.sessionID);
+    });
+    /** @type {{dispose:()=>Promise<void>}|undefined} Completed-result context point. */
+    const result = inject ? await ctx.tool.hook('execute.after', async event => {
+      const nested = event.codemode === true || (event.tool !== 'execute' && codeCalls.has(event.id));
+      if (event.tool === 'execute') codeCalls.delete(event.id);
+      if (nested || event.status !== 'completed' || !identifier(event.id) || !identifier(event.tool)) return;
+      await offerContext('PostToolUse', event.sessionID, { tool_use_id: event.id, tool_name: nativeCalls.get(event.tool) ?? event.tool },
+        context => { event.result = withContext(event.result, context); });
+    }) : undefined;
     const events = await ctx.event.subscribe();
     const iterator = events[Symbol.asyncIterator]();
     /** @type {()=>void} Ends the one currently pending read, or a no-op between reads. */
@@ -190,7 +291,7 @@ export default {
      * @returns {Promise<void>} Completion shared by feed loss and disposal. */
     function finalize() {
       active = false;
-      return finalization ??= serial.then(invalidate);
+      return finalization ??= Promise.all([serial, ...contexts]).then(invalidate);
     }
     /** @type {Promise<void>} Owned local native subscription; no progress polling. */
     const feed = (async () => {
@@ -210,6 +311,7 @@ export default {
         if (event.type === 'session.created') await observe('OpenCodeUnknown', sessionID);
         else if (event.type === 'session.execution.started' || (event.type === 'session.status' && ['busy', 'retry'].includes(event.data?.status?.type))) await observe('OpenCodeActivity', sessionID);
         else if (['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted'].includes(event.type)) await observe('Stop', sessionID);
+        else if (inject && event.type === 'session.compaction.ended') await observe('SessionStart', sessionID, { source: 'compact' });
         else if (event.type === 'session.deleted') await observe('SessionEnd', sessionID);
       }
     })().catch(() => {}).finally(async () => { if (active) await finalize(); });
@@ -224,7 +326,7 @@ export default {
       stopFeed();
       /** @type {{error:unknown}|undefined} First cleanup failure, surfaced after all stages. */
       let failure;
-      for (const stage of [() => transport?.dispose(), () => prompt.dispose(), () => tool.dispose(), () => iterator.return?.(), () => feed, finalize]) {
+      for (const stage of [() => transport?.dispose(), () => prompt.dispose(), () => tool.dispose(), () => result?.dispose(), () => iterator.return?.(), () => feed, finalize]) {
         try { await stage(); } catch (error) { failure ??= { error }; }
       }
       if (failure) throw failure.error;

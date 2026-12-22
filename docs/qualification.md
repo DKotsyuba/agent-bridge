@@ -113,6 +113,23 @@ reports the exact resolved plugin entrypoint path and SHA-256 as `plugin_binding
 supervisors must use that binding. Package lifecycle checks are separate evidence
 and do not promote this installed plugin to native qualification.
 
+### OpenCode context delivery
+
+Observed on 2026-12-22 on Linux x86_64 with the real OpenCode 2.3.0 and 2.6.6
+executables, a debug build of this source, Bridge's plugin, a protected MCP server
+and Agent LSP with a scripted language server. The model was a local stub; no
+account or provider was used. On both versions:
+
+- the diagnostics of two parallel edits, and of an edit in a child session, were in
+  the tool results of the model's next request, each once and with its own call;
+- the daemon logged no `pull_unconfirmed`;
+- calls to the MCP server, which both versions make from code mode, carried the
+  native session and call id through the protected transport.
+
+Reading the plugin interface of both versions and a run with a probe plugin found
+no writable point at session start, resume or after a compaction. Not covered: a real model, Push context
+in a real OpenCode process (the stand-in host test covers it), and macOS.
+
 ### ZCode connected by a profile only
 
 An owner-operated ZCode 3.16.3 session was connected to the installed local
@@ -248,6 +265,18 @@ and changes to Run's existing `state.db-shm`.
 The grep nudge scenarios cover Claude Code and Codex, roots and children. The Codex
 payloads are synthetic: the shell tool name `Bash` and a string `tool_input.command`
 have not been observed on a real Codex build.
+
+### OpenCode with the real Agent LSP
+
+`tests/opencode_inject.rs` contains one more ignored test. It needs a debug build
+of an Agent LSP checkout and covers both settings of its delivery switch, both
+plugin orders, parallel edits, a child session, a stopped Bridge and a producer
+that misses its deadline:
+
+```sh
+BRIDGE_JOINT_LSP_ROOT=/ABS/agent-lsp BRIDGE_TEST_NODE=/ABS/node \
+  cargo +1.98.1 test --offline -p bridge-adapters --test it -- --ignored opencode_joint
+```
 
 ## Pull shadow comparison report
 

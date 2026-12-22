@@ -308,7 +308,7 @@ message = true                          # the message carrier is supported
 [[adapters.harnesses]]
 harness = "OpenCode"
 namespace = "opencode-main"
-inject = false                          # no OpenCode context injection
+inject = false                          # true: see "OpenCode context"
 message = true                          # requires native owner + lifecycle plugin
 
 [[adapters.harnesses]]                  # a harness Bridge ships no code for (a profile)
@@ -494,8 +494,8 @@ running executable; off Linux the earlier start-second comparison). No owner pat
 `owner_relays` entry from an earlier release is ignored and authorizes nothing.
 
 - Codex and Claude without an owner keep their legacy routes. OpenCode has no
-  legacy carrier: it requires the owner and first-party lifecycle plugin, and is
-  message-only (`opencode_input`), with no injection or context path. Configure
+  legacy carrier: messages (`opencode_input`) require the owner and the first-party
+  lifecycle plugin; context goes through that [plugin](#opencode-context). Configure
   the supervisor with the install activation's exact resolved `plugin_binding`
   path and SHA-256, not a source-tree file or the moving `current` symlink.
 - A Codex binding that still shows active after a missed idle hook gets a
@@ -656,7 +656,7 @@ config = "/absolute/canonical/path/pull.toml"
 
 - The standalone daemon reads `[pull]` for deliver and shadow plans. Linux `--system` account workers read it too, after UID drop and for their own account, as described under [Linux system service](#linux-system-service); they keep `[[producer_ingress]]` refused.
 - The file (at most 256 KiB), every enabled producer's `argv[0]` (a regular executable, and the hook additionally refuses setuid or setgid files before starting it) and every ancestor directory of both must be owned by the daemon user or root and must not be group- or world-writable. Paths must be absolute and canonical (no symbolic links). An invalid or untrusted file stops the standalone daemon before anything is served (`pull_config_invalid`); a system account logs the same and runs with Pull off.
-- A hook keeps its current behavior unless its command is `bridge-hook <channel> <harness> --pull-gen <G>` with a decimal `u64` generation `G` listed in `deliver_generations` or `shadow_generations`. Only Claude Code and Codex offer Pull; a missing or malformed `--pull-gen` value offers nothing (with a stderr notice). Configuring `[pull]` or adding `--pull-gen <G>` neither installs nor activates hooks in working applications; installation remains an explicit separate operator step. See the [Pull v1 contract](../crates/bridge-protocol/docs/pull-v1.md).
+- A hook keeps its current behavior unless its command is `bridge-hook <channel> <harness> --pull-gen <G>` with a decimal `u64` generation `G` listed in `deliver_generations` or `shadow_generations`. Claude Code, Codex and OpenCode offer Pull (OpenCode through the [plugin option](#opencode-context)); a missing or malformed `--pull-gen` value offers nothing (with a stderr notice). Configuring `[pull]` or adding `--pull-gen <G>` neither installs nor activates hooks in working applications; installation remains an explicit separate operator step. See the [Pull v1 contract](../crates/bridge-protocol/docs/pull-v1.md).
 
 ```toml
 version = 1
@@ -682,8 +682,8 @@ argv.claude-code = ["/usr/local/bin/example-producer", "pull"]
 |---|---|
 | `version` | Exactly 1. Unknown keys are refused in every table. |
 | `deliver_generations`, `shadow_generations` | Distinct, disjoint sets of at most 16 hook-set generations. Deliver plans deliver items; shadow plans only validate and log replies, deliver no Pull items and write no Pull cookies, while retaining bounded in-memory context generation and deduplication state. |
-| `budget_bytes` | Total item text of one event, 1–24576 (default 24576). One reply also stays within the [hook context limit](#hook-context-limit), which is lower: 10,000 bytes for items, Push and separators together. |
-| `[harness.<name>]` | `claude-code` or `codex`; OpenCode has no Pull. `events` lists pull events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`); `host_timeout_ms` gives each listed event's native hook timeout, 1600–600000. The host timeout starts before the daemon accepts the connection: the event ceiling is that timeout minus 1500 ms and at most 60000 ms (for a [system account](#linux-system-service), a root `UserPromptSubmit` or `PostToolUse` keeps a further 3250 ms), and a plan gets only what remains after admission and planning (less than 100 ms of the event ceiling left yields no plan). |
+| `budget_bytes` | Total item text of one event, 1–24576 (default 24576). One reply also stays within the [hook context limit](#hook-context-limit), which is lower for Claude Code and Codex: 10,000 bytes for items, Push and separators together. |
+| `[harness.<name>]` | `claude-code`, `codex` or `opencode` (only `UserPromptSubmit` and `PostToolUse`). `events` lists pull events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`); `host_timeout_ms` gives each listed event's native hook timeout, 1600–600000. The host timeout starts before the daemon accepts the connection: the event ceiling is that timeout minus 1500 ms and at most 60000 ms (for a [system account](#linux-system-service), a root `UserPromptSubmit` or `PostToolUse` keeps a further 3250 ms), and a plan gets only what remains after admission and planning (less than 100 ms of the event ceiling left yields no plan). |
 | `[[producer]]` | `name` (`[a-z][a-z0-9-]{0,63}`, unique); `order` (delivery order, ties by name); `events`; `roles` (default `["root"]`; `"child"` is an explicit opt-in); `fields`; `deadline_ms` (1–60000); `max_bytes` (1–`budget_bytes`); `enabled` (default `true`); `argv.<harness>` (1–32 entries of at most 1024 bytes, run directly by the hook as the hook's own user, never through a shell); `tools.<harness>` (required for tool events, refused otherwise: exact native tool names or `"*"`). |
 
 For each harness and event at most five enabled producers may be configured, and their `max_bytes` may sum to at most `budget_bytes`. At most 16 producers are allowed in total, and at most 64 plans may wait at once per mode (beyond that, hooks are served without Pull for that mode).
@@ -737,6 +737,60 @@ Other harnesses keep only the general reply bound.
 A Codex hook whose own `additionalContextLimit` is set below 2,500 cuts replies
 that Bridge considers whole. Leave it unset for the Bridge hook.
 
+### OpenCode context
+
+Bridge's plugin can add Push and Pull context to completed tool results and to
+prompts of OpenCode 2.3.0 and 2.6.6, for root and child sessions. Three settings
+belong together:
+
+```toml
+# daemon configuration
+[[adapters.harnesses]]
+harness = "OpenCode"
+namespace = "opencode-main"
+inject = true
+message = true
+```
+
+```toml
+# pull configuration
+deliver_generations = [2]
+
+[harness.opencode]
+events = ["PostToolUse"]
+host_timeout_ms = { PostToolUse = 15000 }
+
+[[producer]]
+name = "agent-lsp"
+order = 50
+events = ["PostToolUse"]
+roles = ["root", "child"]
+tools.opencode = ["*"]
+fields = ["session_id", "tool_name", "tool_use_id"]
+deadline_ms = 11500
+max_bytes = 8192
+argv.opencode = ["/ABS/bin/agent-lsp", "hook", "bridge-pull"]
+```
+
+```json
+"options": {
+  "channel": "/ABS/state/native/c.sock",
+  "hookCommand": "/ABS/bridge/bin/bridge-hook",
+  "inject": { "timeoutMs": 15000, "pullGeneration": 2 }
+}
+```
+
+- `inject.timeoutMs` (1600–600000) is the native hook timeout: the plugin holds the
+  tool result or prompt at most that long, then stops the hook and changes nothing.
+  Set `host_timeout_ms` to the same value.
+- `inject.pullGeneration` is the hook-set generation; without it only Push context
+  is delivered. Without `inject` the plugin only observes, as before.
+- The plugin refuses `inject` on any other OpenCode version and with invalid values.
+- The OpenCode process needs an absolute `OPENCODE_DB`; without it Bridge does not
+  know the session's store and delivers nothing.
+- Session start, resume and compaction have no writable point in OpenCode and are
+  not supported. See [OpenCode context hooks](../crates/bridge-adapters/docs/producer-native-v1.md#opencode-context-hooks).
+
 ### Pull result log lines
 
 The daemon writes one `pull_result` line per planned producer with `producer`,
@@ -744,7 +798,7 @@ The daemon writes one `pull_result` line per planned producer with `producer`,
 fields, so that shadow results can be compared with the context the direct hooks
 injected (see [the shadow report](qualification.md#pull-shadow-comparison-report)):
 
-- `session_digest`: the native root session (Claude Code) or thread (Codex) id;
+- `session_digest`: the native root session (Claude Code), thread (Codex) or own session (OpenCode) id;
 - `tool_use_digest`: the call id of a `PreToolUse` or `PostToolUse` event, else `none`;
 - `item_digests`: one digest per reply item text without its trailing
   whitespace, comma-separated in item order, or `none` without items.

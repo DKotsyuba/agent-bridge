@@ -83,14 +83,15 @@ may be equal for different callers without collapsing their authority.
 ### OpenCode managed lifecycle
 
 The first-party [lifecycle plugin](../plugins/opencode/index.js) targets OpenCode
-2.0.28. Its native prompt and tool hooks observe actual session/call IDs; its
+2.0.28, 2.2.5, 2.3.0 and 2.6.6. Its native prompt and tool hooks observe actual session/call IDs; its
 execution event subscription reports activity, terminal execution and deletion.
 Session discovery starts `Unknown`; only a genuine terminal execution becomes
 `Inactive`. Lost subscriptions and disposal invalidate readiness. Parent facts
 come from `session.get`, never display labels or model arguments. The actual
 process's absolute `OPENCODE_DB` parent identifies its private store.
 
-OpenCode policies support `message` only; `inject=true` is rejected. A child
+With `inject = true` in the policy and the plugin's `inject` option, OpenCode
+sessions receive context as described in [OpenCode context hooks](#opencode-context-hooks). A child
 session never has the `message` capability, including a binding renewed from an
 older one that had it (the capability is withdrawn at renewal). A child's own
 `SessionEnd` retires its binding to `Unknown`, and a child `Stop` never makes it
@@ -131,7 +132,7 @@ actual configured native MCP definitions to Bridge's normalized `mcp__server__to
 hook classification; it never guesses MCP origin from an arbitrary name prefix.
 Actual native session and call IDs stay unchanged.
 Parsing these fields grants no authority. Standalone OpenCode
-root MCP registration, child message wake and context injection are unqualified.
+root MCP registration and child message wake are unqualified.
 
 Synthetic plugin checks run with `node --expose-gc --test
 crates/bridge-adapters/plugins/opencode/index.test.js`; they use no native host.
@@ -270,12 +271,41 @@ linkage, endpoint renewal and issuer boot loss. Existing native message/inject
 regression remains covered. Controlled implementation mutations must fail these
 public checks and restoration must pass again.
 
+## OpenCode context hooks
+
+OpenCode has no hook commands. Bridge's plugin starts `bridge-hook <channel>
+opencode [--pull-gen <G>]` at two native points, waits for it, and is the only code
+that writes the reply into the session:
+
+| Native point | Bridge event | Where the context goes |
+|---|---|---|
+| `ctx.tool.hook('execute.after')`, completed calls | `PostToolUse` | after the call's own result, in its last text part |
+| `ctx.session.hook('prompt')` | `UserPromptSubmit` | an inline text file attached to the prompt; the prompt text stays byte-identical |
+
+The reply has the form of the other harnesses (`hookSpecificOutput.additionalContext`).
+Printing it proves nothing here, so the exchange has one more step. The hook reads
+one line of JSON from stdin, prints and flushes a context reply, and reads the next
+line. Only the exact line `applied`, which the plugin writes after it changed the
+result or prompt, makes the hook send `flushed`. Any other line, end of input, or a
+hook killed at the plugin's `timeoutMs` leaves the outcome unknown, and the context
+is not repeated. A plugin that ignores replies therefore never confirms one.
+
+Not supported, because OpenCode 2.3.0 and 2.6.6 only announce them and offer nothing
+a plugin can change: session start, resume and the time after a compaction. A pull
+configuration that names `SessionStart` or `PreToolUse` for `opencode` is refused.
+Bridge never replaces them with a separate message. A finished compaction of a root
+session still starts a new context generation, so producers can repeat their context
+at the next prompt or tool.
+
+Failed calls get no context. Calls nested in OpenCode's code mode return to a
+program, not to the model, so they are skipped; the outer `execute` call is served.
+
 ## Opt-in Pull hook exchange
 
 `bridge-hook <channel> <harness> --pull-gen <G>` offers [Pull v1](../../bridge-protocol/docs/pull-v1.md)
 with the decimal hook-set generation `G`; without the flag, or with a missing or
-malformed value, the hook line and every reply are handled exactly as before. Only
-Claude Code and Codex offer Pull. The hook first verifies the channel as for every
+malformed value, the hook line and every reply are handled exactly as before. Claude
+Code, Codex and OpenCode offer Pull; profile-only harnesses do not. The hook first verifies the channel as for every
 hook (private directory, listener of the same user). A daemon without Pull, or
 without a plan for the event, answers the offer like any hook; a hook token still
 answers an unplanned `PreToolUse` only. Daemon configuration is described in
