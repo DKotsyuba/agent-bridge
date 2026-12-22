@@ -23,8 +23,9 @@ source, and the crates are not published to crates.io.
   boundary. The owner opts in with `BRIDGE_NATIVE_OWNER_FEATURES=active_v1` and
   then receives `wake_only: false` for urgent messages and a `source` object
   naming the event. A Claude Code owner may answer `written`, recorded in the
-  `hook_emitted` tier. Without the variable, and in the Linux system daemon,
-  requests and delivery are unchanged.
+  `hook_emitted` tier. In the Linux system service the worker of the recipient's
+  account contacts the owner. Without the variable requests and delivery are
+  unchanged.
 - Context delivery into OpenCode 2.3.0 and 2.6.6, for root and child sessions: with
   `inject = true` in the harness policy and the plugin's new `inject` option, Push
   and Pull context is added to completed tool results and prompts. The plugin

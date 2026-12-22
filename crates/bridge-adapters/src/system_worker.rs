@@ -13,12 +13,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use bridge_core::dispatch::{
-    AttemptRecord, AttemptState, Attestation, DispatchCarrier, DispatchTiming, EffectiveMode,
-    InjectDrain, Invoked, MAX_HOOK_RESERVED_WIRE_BYTES, Outcome, Selection,
+    AttemptFence, AttemptRecord, AttemptState, Attestation, DispatchCarrier, DispatchTiming,
+    EffectiveMode, InjectDrain, Invoked, MAX_HOOK_RESERVED_WIRE_BYTES, Outcome, Selection,
 };
 use bridge_core::recovery::EvidenceTier;
 use bridge_core::service::{self, DaemonInfo, current_unix_millis};
-use bridge_core::{Harness, NativeAddress};
+use bridge_core::{CoreError, Harness, NativeAddress};
 use serde::Deserialize;
 
 use crate::claude::{ClaudeLaterCarrier, ClaudeTiming};
@@ -78,6 +78,7 @@ fn attestation_hold_reason(reason: &str) -> &'static str {
         | "native owner socket is not connectable" => "native owner socket unavailable",
         "native owner locator is not valid UTF-8"
         | "native harness environment is unreadable, owner route not excluded"
+        | "native owner features are unreadable"
         | "managed owner harness identity unavailable"
         | "managed owner harness identity changed"
         | "native owner peer is unidentified"
@@ -133,6 +134,7 @@ fn facts(attestation: &Attestation, note: Option<&RecipientNote>) -> BindingFact
         capabilities: attestation.capabilities(),
         proof_ref: attestation.proof_ref().to_owned(),
         multi_event_frames: attestation.multi_event_frames(),
+        active_input: attestation.active_input(),
         recipient_note_bytes: note.map_or(0, RecipientNote::framed_bytes),
     }
 }
@@ -147,7 +149,11 @@ fn verified(binding: &BindingFacts) -> Result<Attestation, &'static str> {
         binding.capabilities,
         binding.proof_ref.clone(),
     )
-    .map(|attestation| attestation.with_multi_event_frames(binding.multi_event_frames))
+    .map(|attestation| {
+        attestation
+            .with_multi_event_frames(binding.multi_event_frames)
+            .with_active_input(binding.active_input)
+    })
     .map_err(|_| "invalid binding")
 }
 
@@ -623,7 +629,7 @@ impl Worker {
         };
         if fresh != expected
             || attempt.actor != fresh.actor_id()
-            || attempt.proof_ref != fresh.proof_ref()
+            || !attempt.same_binding(fresh.proof_ref())
             || attempt.deadline_ms <= current_unix_millis()
             || self.link.is_closed()
             || self.phase.load(Ordering::SeqCst) != ACTIVE
@@ -744,21 +750,17 @@ impl Worker {
                 now_ms,
                 lease_ms,
                 handoff_ms,
-            } => match verified(&binding) {
-                Ok(attestation) => selection(self.running.with_storage(|storage| {
-                    storage.reserve_next_with_note_budget(
-                        &attestation,
-                        EffectiveMode::Message,
-                        now_ms,
-                        &DispatchTiming {
-                            lease_ms,
-                            handoff_ms,
-                        },
-                        binding.recipient_note_bytes,
-                    )
-                })),
-                Err(_) => Response::Failed {},
-            },
+            } => self.running.with_storage(|storage| {
+                reserve_message(
+                    storage,
+                    &binding,
+                    now_ms,
+                    &DispatchTiming {
+                        lease_ms,
+                        handoff_ms,
+                    },
+                )
+            }),
             Request::DrainInject {
                 binding,
                 tool_boundary,
@@ -783,35 +785,22 @@ impl Worker {
                 fence,
                 binding,
                 now_ms,
-            } => match verified(&binding) {
-                Ok(attestation) => match self
-                    .running
-                    .with_storage(|storage| storage.mark_invoking(&fence, &attestation, now_ms))
-                {
-                    Ok(Invoked::Invoking(attempt)) => Response::Attempt {
-                        attempt: Some(attempt),
-                    },
-                    Ok(Invoked::Released(reason)) => Response::Released { reason },
-                    Err(_) => Response::Failed {},
-                },
-                Err(_) => Response::Failed {},
-            },
+            } => self
+                .running
+                .with_storage(|storage| mark_invoking(storage, &fence, &binding, now_ms)),
             Request::ReadAttempt { attempt_seq } => match self
                 .running
                 .with_storage(|storage| storage.attempt(attempt_seq))
             {
                 Ok(attempt) => Response::Attempt {
                     attempt: attempt.map(Box::new),
+                    delivery_scope: None,
                 },
                 Err(_) => Response::Failed {},
             },
-            Request::ReleaseAttempt { fence } => response(self.running.with_storage(|storage| {
-                storage.release_attempt(
-                    &fence,
-                    "coordinator released before native handoff",
-                    current_unix_millis(),
-                )
-            })),
+            Request::ReleaseAttempt { fence } => self
+                .running
+                .with_storage(|storage| release_attempt(storage, &fence)),
             Request::RecordOutcome {
                 fence,
                 outcome,
@@ -861,9 +850,13 @@ impl Worker {
                 ticket,
                 binding,
                 mut attempt,
-            } => Response::Outcome {
-                outcome: self.send(source_uid, ticket, binding, &mut attempt).into(),
-            },
+                delivery_scope,
+            } => {
+                attempt.delivery_scope = delivery_scope;
+                Response::Outcome {
+                    outcome: self.send(source_uid, ticket, binding, &mut attempt).into(),
+                }
+            }
             _ => Response::Failed {},
         }
     }
@@ -903,14 +896,73 @@ fn response<T, E>(result: Result<T, E>) -> Response {
     }
 }
 
-/// Preserves idle, held and frozen attempt states in the wire reply.
-fn selection(result: Result<Selection, bridge_core::CoreError>) -> Response {
-    match result {
-        Ok(Selection::Attempt(attempt)) => Response::Attempt {
+/// Reserves the next message-path attempt against facts from the fixed parent.
+///
+/// A binding renewed since those facts were read reserves nothing.
+pub(super) fn reserve_message(
+    storage: &mut bridge_core::Storage,
+    binding: &BindingFacts,
+    now_ms: u64,
+    timing: &DispatchTiming,
+) -> Response {
+    let Ok(attestation) = verified(binding) else {
+        return Response::Failed {};
+    };
+    let attempt = match storage.reserve_next_with_note_budget(
+        &attestation,
+        EffectiveMode::Message,
+        now_ms,
+        timing,
+        binding.recipient_note_bytes,
+    ) {
+        Ok(Selection::Attempt(attempt)) => Some(attempt),
+        Ok(Selection::Idle) | Err(CoreError::Fence(_)) => None,
+        Ok(Selection::Held(reason)) => return Response::Held { reason },
+        Err(_) => return Response::Failed {},
+    };
+    Response::Attempt {
+        attempt,
+        delivery_scope: None,
+    }
+}
+
+/// Marks a reserved attempt invoking and returns it with its delivery scope.
+///
+/// A core fence refusal, such as a scope retired since the reservation, proves
+/// that nothing was invoked, so it is a release and not a worker failure.
+pub(super) fn mark_invoking(
+    storage: &mut bridge_core::Storage,
+    fence: &AttemptFence,
+    binding: &BindingFacts,
+    now_ms: u64,
+) -> Response {
+    let Ok(attestation) = verified(binding) else {
+        return Response::Failed {};
+    };
+    match storage.mark_invoking(fence, &attestation, now_ms) {
+        Ok(Invoked::Invoking(attempt)) => Response::Attempt {
+            delivery_scope: attempt.delivery_scope.clone(),
             attempt: Some(attempt),
         },
-        Ok(Selection::Idle) => Response::Attempt { attempt: None },
-        Ok(Selection::Held(reason)) => Response::Held { reason },
+        Ok(Invoked::Released(reason)) => Response::Released { reason },
+        Err(CoreError::Fence(_)) => Response::Released {
+            reason: "the reservation ended before invocation".into(),
+        },
+        Err(_) => Response::Failed {},
+    }
+}
+
+/// Releases a reservation; one that already ended needs no release.
+pub(super) fn release_attempt(
+    storage: &mut bridge_core::Storage,
+    fence: &AttemptFence,
+) -> Response {
+    match storage.release_attempt(
+        fence,
+        "coordinator released before native handoff",
+        current_unix_millis(),
+    ) {
+        Ok(()) | Err(CoreError::Fence(_)) => Response::Ok {},
         Err(_) => Response::Failed {},
     }
 }
@@ -1131,14 +1183,16 @@ pub(crate) fn run(
         Arc::clone(&delivery),
         ClaudeTiming::default(),
     )
-    .map_err(|_| "carrier unavailable")?;
+    .map_err(|_| "carrier unavailable")?
+    .with_active_input();
     let codex = CodexQueueCarrier::new(
         Arc::clone(&registry),
         config.adapters.sandbox,
         DEFAULT_HELPER_TIMEOUT,
     )
+    .with_active_input()
     .with_desktop_directory(channel_dir.to_path_buf());
-    let owner = OwnerOnlyCarrier::new(Arc::clone(&registry));
+    let owner = OwnerOnlyCarrier::new(Arc::clone(&registry)).with_active_input();
     let running =
         Arc::new(service::start_coordinated(config.core).map_err(|_| "custody unavailable")?);
     let max_epoch = match running.with_storage(|storage| storage.max_endpoint_epoch()) {

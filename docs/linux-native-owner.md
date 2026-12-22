@@ -223,8 +223,12 @@ reason sets. One absolute 35-second exchange budget is not renewed by partial I/
 An owner that can also deliver into a running session sets
 `BRIDGE_NATIVE_OWNER_FEATURES=active_v1` in the native process environment, beside
 the locator. The value must be exactly `active_v1`; any other value counts as
-absent, and an unreadable environment holds. Only the standalone daemon uses the
-feature. The Linux system daemon keeps the six-key request.
+absent, and an unreadable environment holds.
+
+In the Linux system service only the worker of the recipient's account contacts
+the owner. The contract is the same, with one difference in names: `source.producer`
+is unique only within the publishing account. There `call_id` also holds that
+account's UID: `agent-bridge-<uid>-<attempt>-<hash>`.
 
 Two things change for such an owner:
 

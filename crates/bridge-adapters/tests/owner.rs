@@ -1533,9 +1533,8 @@ fn active_input_hands_over_only_urgent_work_during_a_turn() {
     }
 }
 
-/// Without the exact feature, or with a carrier that did not opt in (the
-/// system worker), a running recipient gets nothing and an idle one gets the
-/// plain six-key request.
+/// Without the exact feature, or with a carrier that did not opt in, a running
+/// recipient gets nothing and an idle one gets the plain six-key request.
 #[test]
 fn without_negotiated_active_input_nothing_changes() {
     for (features, opt_in) in [

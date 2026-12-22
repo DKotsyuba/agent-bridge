@@ -363,6 +363,8 @@ validated shadow replies and ordinary Push output. A second startup switches one
 account to deliver while the other stays on shadow: the first gets its item once,
 ahead of Push, and its cookie appears only in its own database. A third
 startup gives the other account an unusable Pull file: that account keeps Push,
-and the first one is offered its stored cookie as another context. Logs stay in
-the lab root. Discard the VM after collecting the result. The harness is the
+and the first one is offered its stored cookie as another context. A fourth
+startup turns on messages: an urgent message of the second account enters a running
+turn of the first one once, through a scripted native owner that the second account
+cannot open. Logs stay in the lab root. Discard the VM after collecting the result. The harness is the
 repository's synthetic Claude stand-in.

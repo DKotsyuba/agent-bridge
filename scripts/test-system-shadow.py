@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise real Linux system-mode Pull, shadow then deliver, in a disposable systemd VM."""
+"""Exercise real Linux system-mode Pull and native owner delivery in a disposable systemd VM."""
 
 import argparse
 import grp
@@ -213,6 +213,18 @@ max_bytes = 4096
 argv.claude-code = {json.dumps(args)}
 """, self.uid)
 
+    def enable_messages(self):
+        """Allow messages between both accounts and turn on this account's message route."""
+        path = self.state / "daemon.toml"
+        text = path.read_text()
+        path.unlink()
+        for old, new in ((f'recipients = ["{self.address}"]', 'recipients = ["*"]'),
+                         ('modes = ["inject"]', 'modes = ["inject", "message"]'),
+                         ("message = false", "message = true")):
+            require(text.count(old) == 1, "unexpected daemon configuration")
+            text = text.replace(old, new)
+        write(path, text, self.uid)
+
     def system_entry(self):
         """Render the coordinator's account and scope fields."""
         return f"""\
@@ -238,9 +250,17 @@ namespace = "shadow-{self.label}"
         })
 
     @contextmanager
-    def harness(self):
-        """Own one marked native fixture process for the complete hook sequence."""
-        with subprocess.Popen([ROOT / "bin/claude", "harness"], **self.credentials(),
+    def harness(self, owner=None):
+        """Own one marked native fixture process for the complete hook sequence.
+
+        With the directory `owner`, a scripted native owner that takes input
+        during a turn is its parent and forwards the hooks.
+        """
+        role = ["harness"] if owner is None else ["owner", owner]
+        credentials = self.credentials()
+        if owner is not None:
+            credentials["env"].update(BRIDGE_NATIVE_OWNER_FEATURES="active_v1")
+        with subprocess.Popen([ROOT / "bin/claude", *role], **credentials,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               text=True, start_new_session=True) as process:
             try:
@@ -253,17 +273,21 @@ namespace = "shadow-{self.label}"
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=3)
 
-    def exchange(self, process, event, generation):
-        """Run one real hook and return its output after the account isolation checks."""
-        request = {"cmd": "hook", "bin": str(self.home / f"hook-{generation}"),
-                   "socket": str(self.channel), "harness": "claude-code",
-                   "payload": {"hook_event_name": event, "session_id": self.session}}
+    def ask(self, process, request):
+        """Send one command to the native fixture and return its reply."""
         process.stdin.write(json.dumps(request) + "\n")
         process.stdin.flush()
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
-            require(selector.select(timeout=15), f"{self.name} hook timed out")
-        reply = json.loads(process.stdout.readline())
+            require(selector.select(timeout=15), f"{self.name} {request['cmd']} timed out")
+        return json.loads(process.stdout.readline())
+
+    def exchange(self, process, event, generation):
+        """Run one real hook and return its output after the account isolation checks."""
+        reply = self.ask(process, {
+            "cmd": "hook", "bin": str(self.home / f"hook-{generation}"),
+            "socket": str(self.channel), "harness": "claude-code",
+            "payload": {"hook_event_name": event, "session_id": self.session}})
         require(reply["status"] == 0, f"{self.name} hook failed")
         for label, _, _ in ACCOUNTS:
             if label != self.label:
@@ -307,11 +331,18 @@ print("\\n".join(" ".join(map(str, row)) for row in rows))
         require(result.returncode == 0 and "Published" in json.loads(result.stdout),
                 f"{self.name} ordinary Push admission failed")
 
-    def push_status(self):
+    def publish_urgent(self, recipient, event, text):
+        """Publish one urgent message to the session of another account."""
+        result = command(ROOT / "bin/claude", "publish", self.core, self.state / "token",
+                         recipient.address, "urgent", event, text, **self.credentials())
+        require(result.returncode == 0 and "Published" in json.loads(result.stdout),
+                f"{self.name} urgent message admission failed")
+
+    def push_status(self, event=None):
         """Read closed custody state and attempt count without exposing status notes."""
         try:
             result = command(ROOT / "bin/claude", "status", self.core, self.state / "token",
-                             f"push-{self.label}", timeout=5, **self.credentials())
+                             event or f"push-{self.label}", timeout=5, **self.credentials())
             delivery = json.loads(result.stdout)["Status"]["delivery"]
             state, attempts = delivery["delivery"], delivery["attempts_made"]
             if (result.returncode == 0 and state in {
@@ -350,8 +381,8 @@ print("\\n".join(" ".join(map(str, row)) for row in rows))
             f"state={state}, attempts={attempts}; {followup}"
         )
 
-    def reject_foreign_channel(self, foreign):
-        """Require the kernel to deny this user access to the other native channel."""
+    def reject_foreign_socket(self, path):
+        """Require the kernel to deny this user access to a socket of the other account."""
         probe = """\
 import errno, socket, sys
 try:
@@ -361,8 +392,8 @@ except OSError as error:
     sys.exit(0 if error.errno in (errno.EACCES, errno.EPERM) else 2)
 sys.exit(1)
 """
-        result = command(PYTHON, "-I", "-c", probe, foreign.channel, **self.credentials())
-        require(result.returncode == 0, "foreign native channel did not deny access")
+        result = command(PYTHON, "-I", "-c", probe, path, **self.credentials())
+        require(result.returncode == 0, "a socket of another account did not deny access")
 
 
 @contextmanager
@@ -527,13 +558,45 @@ def check_deliver(accounts, log, phase, first_seen):
     return processes
 
 
+def check_owner(accounts, log):
+    """Prove an urgent message of account b enters a's running turn once, through a's owner.
+
+    The owner accepts only a's user, so a's worker must be the one that connects.
+    Returns the ready process incarnations.
+    """
+    processes = wait_ready(accounts, log)
+    first, second = accounts
+    owner = first.home / "owner"
+    directory(owner, first.uid)
+    with first.harness(owner) as process:
+        first.ask(process, {"cmd": "owner_script", "mode": "claude_written"})
+        second.reject_foreign_socket(owner / "o.sock")
+        first.exchange(process, "UserPromptSubmit", second.generation)
+        second.publish_urgent(first, "urgent", "URGENT_TEXT")
+        wait_for(lambda: second.push_status("urgent") == ("hook_submitted", 1),
+                 "the urgent message did not reach the native owner")
+        # Two later hooks of the same turn find nothing left to hand over.
+        for event in ("PostToolUse", "UserPromptSubmit"):
+            stdout, _ = first.exchange(process, event, second.generation)
+            require(not stdout, "the urgent message was handed over again")
+        frames = first.ask(process, {"cmd": "owner_log"})["frames"]
+    require(len(frames) == 1 and "URGENT_TEXT" in frames[0]["text"],
+            "the owner did not receive the urgent message exactly once")
+    require(frames[0]["wake_only"] is False
+            and frames[0]["call_id"].startswith(f"agent-bridge-{second.uid}-")
+            and frames[0]["source"] == {
+                "producer": f"lab-{second.label}", "event_id": "urgent", "scope": None},
+            "the owner request does not name its publisher")
+    return processes
+
+
 def check_shadow(accounts, log, push_profile):
     """Prove shadow and Push coexist, and return the ready process incarnations."""
     processes = wait_ready(accounts, log)
     with ExitStack() as stack:
         harnesses = [stack.enter_context(account.harness()) for account in accounts]
         for account, process, other in zip(accounts, harnesses, reversed(accounts)):
-            account.reject_foreign_channel(other)
+            account.reject_foreign_socket(other.channel)
             account.hook(process, "SessionStart", account.generation)
             account.hook(process, "UserPromptSubmit", other.generation)
         require(not any(account.marker.exists() for account in accounts),
@@ -553,7 +616,7 @@ def check_shadow(accounts, log, push_profile):
 
 
 def main():
-    """Prepare a fresh VM lab and exercise shadow, a staged deliver switch and a bad file."""
+    """Prepare a fresh VM lab and exercise shadow, deliver, a bad file and a native owner."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path)
     parser.add_argument("--push-profile", choices=("prequeued", "immediate"), default="prequeued")
@@ -598,7 +661,13 @@ def main():
                 "the refused Pull file was not reported once")
     check_stopped(processes, log)
     require(first.cookies() == expected, "the restart lost the delivered cookie")
-    print("PASS: two-UID system shadow and deliver Pull, Push, isolation, restart and a bad file")
+    for account in accounts:
+        account.enable_messages()
+    with coordinator("owner") as log:
+        processes = check_owner(accounts, log)
+    check_stopped(processes, log)
+    print("PASS: two-UID system shadow and deliver Pull, Push, isolation, restart, a bad file "
+          "and an urgent message through a native owner")
 
 
 if __name__ == "__main__":

@@ -482,7 +482,7 @@ private socket for it and name the socket in that process's own environment as
 `BRIDGE_NATIVE_OWNER_SOCKET`. Bridge then wakes the recipient through that owner, only
 while the recipient is positively idle, instead of through a legacy route. An owner that
 also sets `BRIDGE_NATIVE_OWNER_FEATURES=active_v1` there receives urgent messages during a
-running turn as well (standalone daemon only; the Linux system daemon does not use it yet).
+running turn as well, from the standalone daemon and the Linux system service alike.
 The locator variable
 is only a locator: Bridge connects only if the socket is a canonical absolute path
 owned by the daemon's user with mode `0600` in a private `0700` directory, and the

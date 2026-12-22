@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use crate::common::{ChildGuard, HOST, Harnessed, TempDir, eventually, fixture_exe, hook_exe};
 
 /// The one native session of every account; the namespaces tell them apart.
-const SESSION: &str = "ses-system";
+pub(crate) const SESSION: &str = "ses-system";
 
 /// Module-qualified exact name of a test in this integration binary.
 fn exact_test(name: &str) -> String {
@@ -43,7 +43,7 @@ fn write(path: &Path, text: &str, mode: u32) {
 }
 
 /// Creates one private directory.
-fn private(path: &Path) {
+pub(crate) fn private(path: &Path) {
     bridge_adapters::server::private_directory(path).unwrap();
 }
 
@@ -176,21 +176,34 @@ fn system_deliver_raw_peer() {
 }
 
 /// One account's files.
-struct Account {
+pub(crate) struct Account {
     /// Synthetic UID known to the coordinator.
-    uid: u32,
+    pub(crate) uid: u32,
     /// Native store namespace, also the account's name.
-    name: &'static str,
+    pub(crate) name: &'static str,
+    /// The account's one harness.
+    pub(crate) harness: Harness,
     /// The account's home.
-    home: PathBuf,
+    pub(crate) home: PathBuf,
 }
 
 impl Account {
-    /// Creates the private home and its configuration; `pull` is the text of
-    /// the account's Pull file.
-    fn create(root: &Path, uid: u32, name: &'static str, pull: &str) -> Account {
+    /// Creates the private home and its configuration. `pull` is the text of
+    /// the account's Pull file; an account without one also has the message route.
+    fn create(
+        root: &Path,
+        uid: u32,
+        name: &'static str,
+        harness: Harness,
+        pull: Option<&str>,
+    ) -> Account {
         let home = root.join(name);
-        let account = Account { uid, name, home };
+        let account = Account {
+            uid,
+            name,
+            harness,
+            home,
+        };
         let state = account.state();
         for path in [&account.home, &state, &state.join("ch"), &account.store()] {
             private(path);
@@ -205,7 +218,10 @@ impl Account {
             0o700,
         );
         write(&state.join("token"), &account.token(), 0o600);
-        write(&state.join("pull.toml"), pull, 0o600);
+        let pull_section = pull.map_or(String::new(), |pull| {
+            write(&state.join("pull.toml"), pull, 0o600);
+            format!("[pull]\nconfig = \"{}/pull.toml\"", state.display())
+        });
         write(
             &state.join("interfaces.toml"),
             &format!("[root]\nsocket = \"{}\"\n", socket.display()),
@@ -223,8 +239,9 @@ token = "{token}"
 publisher = "{name}"
 recipients = ["*"]
 kinds = ["bridge.probe"]
-modes = ["inject"]
+modes = ["inject", "message"]
 policies = ["keep_all"]
+producer_v1 = {{ direct_address = true, delivery_scopes = true }}
 [[grant]]
 token = "operator-{token}"
 publisher = "operator-{name}"
@@ -233,22 +250,24 @@ kinds = []
 modes = []
 policies = []
 admin = true
-[pull]
-config = "{state}/pull.toml"
+{pull_section}
 [adapters]
 channel = "{state}/ch/c.sock"
 host_id = "{HOST}"
+sandbox = "{state}/no-confinement"
 [[adapters.harnesses]]
-harness = "ClaudeCode"
+harness = {harness}
 namespace = "{name}"
 inject = true
-message = false
+message = {message}
 executable_markers = ["bridge-fixture"]
 [[adapters.relays]]
 path = "{relay}"
 sha256 = "{digest}"
 "#,
                 state = state.display(),
+                harness = json!(harness),
+                message = pull.is_none(),
                 token = account.token(),
                 relay = relay.display(),
                 digest = file_sha256(&relay).unwrap(),
@@ -264,34 +283,34 @@ sha256 = "{digest}"
     }
 
     /// The account's private Bridge directory.
-    fn state(&self) -> PathBuf {
+    pub(crate) fn state(&self) -> PathBuf {
         self.home.join(".agent-bridge")
     }
 
     /// The account's native store.
-    fn store(&self) -> PathBuf {
+    pub(crate) fn store(&self) -> PathBuf {
         self.home.join("store")
     }
 
     /// The account's native channel socket.
-    fn channel(&self) -> PathBuf {
+    pub(crate) fn channel(&self) -> PathBuf {
         self.state().join("ch/c.sock")
     }
 
     /// The synthetic publisher token.
-    fn token(&self) -> String {
+    pub(crate) fn token(&self) -> String {
         format!("synthetic-token-{}-0123456789", self.name)
     }
 
     /// The canonical address of the account's session.
-    fn address(&self) -> String {
-        NativeAddress::new(HOST, Harness::CLAUDE_CODE, self.name, SESSION)
+    pub(crate) fn address(&self) -> String {
+        NativeAddress::new(HOST, self.harness, self.name, SESSION)
             .unwrap()
             .to_canonical_string()
     }
 
     /// Reads the account's own database.
-    fn storage(&self) -> Storage {
+    pub(crate) fn storage(&self) -> Storage {
         Storage::open(self.state().join("db"), bridge_core::Limits::new(100)).unwrap()
     }
 
@@ -311,7 +330,7 @@ sha256 = "{digest}"
     }
 
     /// The newest attempt state and attempt count of an event this account sent.
-    fn push_state(&self, event: &str) -> (String, u32) {
+    pub(crate) fn push_state(&self, event: &str) -> (String, u32) {
         let evidence = self.storage().delivery_evidence(self.name, event).unwrap();
         evidence.map_or(("none".into(), 0), |evidence| {
             (evidence.attempt_state, evidence.attempts_made)
@@ -473,11 +492,11 @@ argv.claude-code = ["{}"]
 const BOTH: &str = "deliver_generations = [12]\nshadow_generations = [11]";
 
 /// A running unit: the coordinator and one worker process per account.
-struct Unit {
+pub(crate) struct Unit {
     /// Root of every account's files (removed last).
     root: TempDir,
     /// The accounts.
-    accounts: [Account; 2],
+    pub(crate) accounts: [Account; 2],
     /// The coordinator; `None` while the unit is down.
     coordinator: Option<FixtureCoordinator>,
     /// One worker per account, in order.
@@ -487,15 +506,33 @@ struct Unit {
 }
 
 impl Unit {
-    /// Starts accounts `a` and `b` with their Pull files.
+    /// Starts Claude Code accounts `a` and `b` with their Pull files.
     fn start(pull: impl Fn(&Path) -> [String; 2]) -> Unit {
         let root = TempDir::new("system");
         std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o700)).unwrap();
         let [first, second] = pull(&root.0);
+        let harness = Harness::CLAUDE_CODE;
         let accounts = [
-            Account::create(&root.0, 2001, "a", &first),
-            Account::create(&root.0, 2002, "b", &second),
+            Account::create(&root.0, 2001, "a", harness, Some(&first)),
+            Account::create(&root.0, 2002, "b", harness, Some(&second)),
         ];
+        Self::over(root, accounts)
+    }
+
+    /// Starts accounts `a` and `b` of these harnesses with the message route
+    /// and without Pull.
+    pub(crate) fn start_messaging([first, second]: [Harness; 2]) -> Unit {
+        let root = TempDir::new("system");
+        std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let accounts = [
+            Account::create(&root.0, 2001, "a", first, None),
+            Account::create(&root.0, 2002, "b", second, None),
+        ];
+        Self::over(root, accounts)
+    }
+
+    /// Runs the first generation over prepared accounts.
+    fn over(root: TempDir, accounts: [Account; 2]) -> Unit {
         let mut unit = Unit {
             root,
             accounts,
@@ -508,7 +545,7 @@ impl Unit {
     }
 
     /// Starts one new generation of workers and coordinator over the same files.
-    fn up(&mut self) {
+    pub(crate) fn up(&mut self) {
         self.generation += 1;
         let log = std::fs::File::options()
             .create(true)
@@ -541,7 +578,7 @@ impl Unit {
             ends.push(FixtureAccount {
                 uid: account.uid,
                 host: HOST.into(),
-                harness: Harness::CLAUDE_CODE.as_str().into(),
+                harness: account.harness.as_str().into(),
                 namespace: account.name.into(),
                 stream: coordinator,
             });
@@ -551,16 +588,21 @@ impl Unit {
     }
 
     /// SIGKILLs every worker, then ends the coordinator, as a dying unit does.
-    fn kill(&mut self) {
+    pub(crate) fn kill(&mut self) {
         self.workers.clear();
         self.coordinator = None;
     }
 
-    /// Closes the link of account `a`, then waits for the generation to end:
-    /// the coordinator fails and every worker exits by itself.
+    /// Closes the link of account `a`; see [`Unit::cut_link_of`].
     fn cut_link(&mut self) {
+        self.cut_link_of(0);
+    }
+
+    /// Closes the link of one account, then waits for the generation to end:
+    /// the coordinator fails and every worker exits by itself.
+    pub(crate) fn cut_link_of(&mut self, index: usize) {
         let coordinator = self.coordinator.take().unwrap();
-        coordinator.disconnect(self.accounts[0].uid);
+        coordinator.disconnect(self.accounts[index].uid);
         assert!(eventually(10_000, || coordinator.failed()));
         for worker in &mut self.workers {
             assert!(eventually(10_000, || worker.try_wait().unwrap().is_some()));
@@ -569,7 +611,7 @@ impl Unit {
     }
 
     /// Everything the workers logged.
-    fn log(&self) -> String {
+    pub(crate) fn log(&self) -> String {
         std::fs::read_to_string(self.root.0.join("unit.log")).unwrap_or_default()
     }
 }

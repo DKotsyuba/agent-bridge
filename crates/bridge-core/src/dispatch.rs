@@ -388,6 +388,11 @@ impl Attestation {
         self
     }
 
+    /// Whether the adapter opted this route into active input.
+    pub fn active_input(&self) -> bool {
+        self.active_input
+    }
+
     /// Whether this is a running recipient whose owner accepts input now.
     pub(crate) fn takes_active_input(&self) -> bool {
         self.active_input && self.lifecycle == Lifecycle::Active
