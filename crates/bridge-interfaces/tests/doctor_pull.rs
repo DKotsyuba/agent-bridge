@@ -343,6 +343,9 @@ fn an_invalid_pull_file_fails_with_the_loaders_reason() {
         bridge_adapters::server::pull::PullConfig::load(&lab.root.join("etc/pull.toml"), uid)
             .unwrap_err();
     assert_eq!(config.detail["reason"], reason);
+    // A system account keeps running with Pull off.
+    let note = config.detail["note"].as_str().unwrap();
+    assert!(note.contains("Pull off"), "{note}");
     assert_eq!(doctor::exit_code(&checks), 2);
     assert!(!serde_json::to_string(&checks).unwrap().contains(SECRET));
 }
@@ -404,6 +407,7 @@ fn a_deadline_that_does_not_fit_the_host_timeout_warns() {
     assert_eq!(event["reserved_ms"], 1_500);
     assert_eq!(event["deadline_cut"], json!(["memory"]));
     assert_eq!(event["very_small"], true);
+    assert_eq!(event["system_producer_ms"], 0);
     // A deadline that fits still warns for the small remainder only.
     lab.pull(2_000, 400, &lab.producer());
     let checks = lab.doctor();

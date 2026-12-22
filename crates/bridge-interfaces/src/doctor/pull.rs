@@ -113,7 +113,7 @@ fn config_check(inspection: &PullInspection, uid: u32, push: &mut Push<'_>) {
             "pull.config",
             "fail",
             json!({"reason": reason, "checked_as_uid": uid,
-                   "note": "the daemon refuses to start with this file (pull_config_invalid)"}),
+                   "note": "refused as pull_config_invalid: a standalone daemon does not start with this file; an account of the Linux system service runs Push with Pull off"}),
         );
         return;
     }
@@ -200,14 +200,15 @@ fn budget_check(summary: &PullSummary, push: &mut Push<'_>) {
             warned |= small || !cut.is_empty();
             json!({"harness": budget.harness, "event": budget.event,
                    "host_timeout_ms": budget.host_timeout_ms, "reserved_ms": budget.reserved_ms,
-                   "producer_ms": budget.producer_ms, "deadline_cut": cut, "very_small": small})
+                   "producer_ms": budget.producer_ms,
+                   "system_producer_ms": budget.system_producer_ms, "deadline_cut": cut, "very_small": small})
         })
         .collect();
     push(
         "pull.budget",
         if warned { "warn" } else { "ok" },
         json!({"events": events,
-               "note": "producer_ms is an upper bound: admission time is taken from it too. For deadline_cut or very_small raise the host hook timeout and host_timeout_ms together, or lower deadline_ms"}),
+               "note": "producer_ms is an upper bound: admission time is taken from it too. An account of the Linux system service gets system_producer_ms instead, which the status does not consider. For deadline_cut or very_small raise the host hook timeout and host_timeout_ms together, or lower deadline_ms"}),
     );
 }
 
