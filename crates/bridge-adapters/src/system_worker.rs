@@ -333,7 +333,7 @@ impl DeliverySink for RemoteDelivery {
                 binding: facts(attestation, self.recipient_note.as_ref()),
                 now_ms,
             },
-            Duration::from_secs(5),
+            crate::system::BINDING_TIMEOUT,
         ) {
             Ok(Response::Ok {}) => Ok(()),
             _ => {
@@ -1078,7 +1078,7 @@ fn prepare_new_database(path: &Path, home: &Path, uid: u32) -> Result<(), &'stat
 
 /// The account's Pull configuration. A file that is refused, also because a
 /// producer executable is no longer trusted, is logged and turns Pull off for
-/// this account: a lost worker would stop Push for every account.
+/// this account: a worker that refused to start would also stop its Push.
 fn pull_config(path: &Path, uid: u32) -> Option<PullConfig> {
     PullConfig::load(path, uid)
         .inspect_err(|detail| {

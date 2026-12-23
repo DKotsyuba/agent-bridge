@@ -38,7 +38,7 @@ pub(crate) enum Frame {
 }
 
 /// Unverified binding data; it cannot itself grant an attestation.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BindingFacts {
     /// Logical target address.

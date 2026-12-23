@@ -237,8 +237,8 @@ fn an_owner_without_the_feature_waits_for_idle() {
 /// Ends the unit while the owner of account `a` holds a request.
 type Cut = fn(&mut Unit);
 
-/// A unit that dies, or loses the link of either account, while the owner holds
-/// an active request leaves an uncertain attempt: neither the next generation,
+/// A unit that dies, or an account whose link is lost, while the owner holds an
+/// active request leaves an uncertain attempt: neither the next worker,
 /// a later tool boundary nor the end of the turn sends the message again.
 #[test]
 fn a_cut_during_an_active_hand_off_never_repeats_it() {
@@ -269,8 +269,18 @@ fn a_cut_during_an_active_hand_off_never_repeats_it() {
         // A message published afterwards is delivered, so the recipient was served.
         let after = format!("after-{event}");
         publish(&unit.accounts[1], &unit.accounts[0], &after, false, None);
+        if event == "source-link" {
+            // The recipient's worker lives and stays reserved until its owner
+            // exchange ends after 35 seconds; then it reports to the new source.
+            let held = || unit.accounts[1].push_state(&after).1 == 0;
+            assert!(eventually(45_000, || !held()), "{}", unit.log());
+        }
         settled(&unit, &unit.accounts[1], &after, "native_accepted");
-        assert_eq!(unit.accounts[1].push_state(event), ("invoking".into(), 1));
+        let expected = match event {
+            "source-link" => "outcome_unknown",
+            _ => "invoking",
+        };
+        settled(&unit, &unit.accounts[1], event, expected);
     }
     // The product maintenance past the deadline retains the uncertainty.
     unit.kill();
@@ -311,9 +321,16 @@ fn tool_boundaries_and_the_owner_never_hand_over_the_same_message() {
             boundary(&mut native);
             events.iter().all(|event| from.push_state(event).1 == 1)
         }));
-        for event in &events {
+        // An attempt counts from its reservation, before the owner has the text.
+        let mut handed = |event: &String| {
             let by_hook = hooked.matches(&format!("TEXT_{event}")).count();
-            assert_eq!(by_hook + copies(&mut native, event), 1, "{event}");
+            by_hook + copies(&mut native, event)
+        };
+        for event in &events {
+            assert!(eventually(20_000, || handed(event) > 0), "{event} was lost");
+        }
+        for event in &events {
+            assert_eq!(handed(event), 1, "{event}");
         }
     }
 }
