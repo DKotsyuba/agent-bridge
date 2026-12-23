@@ -87,9 +87,9 @@
 //! lock is held while the store is used.
 //!
 //! Items go ahead of Push, so for a harness with a context limit Push gets a
-//! turn of its own ([`PushTurn`]): after [`PUSH_TURN_AFTER`] deliver plans
+//! turn of its own (`PushTurn`): after `PUSH_TURN_AFTER` deliver plans
 //! without a Push drain that had the whole reply, the next hook that may drain
-//! and whose producers all offer their text again ([`Producer::repeats`])
+//! and whose producers all offer their text again (`Producer::repeats`)
 //! drains Push before it plans. Frames taken there make up the whole reply and
 //! no producer runs, so every cookie stays as it was; without a frame the hook
 //! is planned as usual. The count is in memory only, and a shadow plan never
