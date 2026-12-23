@@ -15,7 +15,9 @@ source, and the crates are not published to crates.io.
   route, lives as long as its connection and names the only producers the session
   accepts; every other one is refused as `recipient_restricted`. It works in the
   standalone daemon and the Linux system service. An earlier release refuses the
-  offer. No setting or schema changed. See
+  offer. No setting or schema changed. An account whose worker was away gets the
+  producer names narrowed to its own store like every other one, and a session that
+  also has Bridge hooks keeps its inject path. See
   [Supervised sessions](docs/linux-native-owner.md#supervised-sessions).
 
 ### Fixed

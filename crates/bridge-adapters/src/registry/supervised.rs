@@ -211,7 +211,9 @@ impl Registry {
     /// Admits one proven registration, replacing an older one of the same harness.
     ///
     /// The epoch of a live binding of the same harness is taken over, because both
-    /// name one endpoint and core fences the lower of two epochs. Returns the
+    /// name one endpoint and core fences the lower of two epochs. The inject
+    /// capability comes with it: every attestation of an endpoint replaces its
+    /// capabilities in custody, and the harness's hooks still drain. Returns the
     /// attestation to record in custody and the id for the connection's later
     /// calls.
     ///
@@ -253,6 +255,9 @@ impl Registry {
             _ => next_epoch(self.epoch_floor, newest, now_ms)
                 .map_err(CorrelationError::Unavailable)?,
         };
+        binding.capabilities.inject = self.bindings.get(&key).is_some_and(|hook| {
+            !hook.retired && hook.epoch == binding.epoch && hook.capabilities.inject
+        });
         self.registrations += 1;
         let id = self.registrations;
         if let Some(supervision) = &mut binding.supervised {

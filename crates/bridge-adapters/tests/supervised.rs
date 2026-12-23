@@ -288,7 +288,8 @@ fn a_restart_needs_a_new_registration_and_keeps_foreign_events_out() {
 
 /// A hook of the same harness, such as a `SessionStart` for a memory brief,
 /// neither makes a running session look idle nor lifts the producer limit,
-/// whether it fires before or after the registration.
+/// whether it fires before or after the registration. The session keeps the inject
+/// path of its hooks, also after messages were delivered.
 #[test]
 fn a_hook_of_the_same_harness_does_not_override_the_registration() {
     let cases = [
@@ -316,13 +317,21 @@ fn a_hook_of_the_same_harness_does_not_override_the_registration() {
         quiet.quiet_at(0);
         quiet.accept(PUBLISHERS[0], "urgent", "urgent-1");
         quiet.delivered(1, "urgent-1", false);
-        // A context point would hand out foreign work without the limit.
-        start(&mut quiet, "UserPromptSubmit");
+        // Core still knows the inject path, before any later hook. A context point
+        // drains it, and would hand out foreign work without the limit.
+        quiet.accept(PUBLISHERS[0], "inject", "inject-1");
+        let prompt = hook("UserPromptSubmit", SESSION);
+        let reply = quiet.native.hook(&channel, harness, prompt);
+        assert_eq!(reply["status"], 0, "{reply}");
+        let context = reply["stdout"].as_str().unwrap();
+        assert!(context.contains("TEXT_inject-1"), "{reply}");
+        assert!(!context.contains("foreign"), "{reply}");
         let reply = quiet.publish(PUBLISHERS[1], "auto", "foreign-auto");
         assert_eq!(reply["Error"]["class"], "forbidden", "{reply}");
         quiet.turn("idle");
         quiet.delivered(2, "normal-1", true);
         quiet.quiet_at(2);
+        quiet.accept(PUBLISHERS[0], "inject", "inject-2");
     });
 }
 

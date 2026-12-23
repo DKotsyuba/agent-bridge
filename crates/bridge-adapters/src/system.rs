@@ -2544,7 +2544,7 @@ mod tests {
     }
 
     /// Builds one fixed-address binding without a live native process.
-    fn binding() -> BindingFacts {
+    pub(super) fn binding() -> BindingFacts {
         BindingFacts {
             address: NativeAddress::new("host", Harness::CLAUDE_CODE, "store/one", "session")
                 .unwrap(),

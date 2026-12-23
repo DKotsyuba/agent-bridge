@@ -308,13 +308,15 @@ the account `producer_uid`; the standalone daemon accepts only its own account.
 Bridge refuses a new event of any other publisher before acceptance, as
 `forbidden` with the reason `recipient_restricted`. It also
 leaves other publishers out of every selection for the session, on the message
-and on the hook path, which covers an event accepted before the registration.
-Such an event stays queued under the address's ordinary rules.
+and on the hook path, which covers an event accepted while no registration
+existed. Such an event stays queued under the address's ordinary rules: it can be
+selected later if the session has Bridge hooks and no registration at that moment.
 
 **State.** A registration lives in memory and belongs to its connection. End of
 file, a malformed line or a Bridge restart removes it. While it exists it decides
 the lifecycle, socket and features of the address; hooks of the same harness do
-not change them. Hook bindings and their route journal stay as they are.
+not change them. The inject capability is that of the harness's own hooks. Hook
+bindings and their route journal stay as they are.
 
 **Races.**
 
@@ -332,7 +334,8 @@ not change them. Hook bindings and their route journal stay as they are.
 - *Bridge restarts.* The owner registers again. Until then the session is
   unknown, or has only the binding of its own hooks. Events wait in custody.
 - *A producer publishes before the registration or while Bridge restarts.* The
-  event is accepted for an unknown recipient. Selection still leaves it out.
+  event is accepted for an unknown recipient. Selection leaves an event of another
+  producer out as long as a registration exists; see **Producers**.
 
 Registrations do not use the serving slots of the channel. At most 256 exist at
 once; a further one gets the typed `capacity_exhausted` refusal. In the Linux

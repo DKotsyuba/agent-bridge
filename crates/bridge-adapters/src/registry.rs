@@ -4168,10 +4168,12 @@ impl Registry {
             }
             return Err(CorrelationError::Unavailable(error));
         }
-        // Both name one endpoint, and core fences the lower epoch. The hook's own
-        // attestations below keep the registration's producer limit.
+        // Both name one endpoint with one set of capabilities in custody, and core
+        // fences the lower epoch. The hook's own attestations below keep the
+        // registration's producer limit.
         let producers = self.supervised.get_mut(&key).and_then(|session| {
             session.epoch = session.epoch.max(binding.epoch);
+            session.capabilities.inject = binding.capabilities.inject && !binding.retired;
             session.accepted_producers()
         });
 
