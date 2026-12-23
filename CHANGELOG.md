@@ -20,6 +20,18 @@ source, and the crates are not published to crates.io.
   cookies stay as they were. This also delivers a message above 10,000 bytes. A
   `PostToolUse` producer takes part only with `repeats = true`. No wire or schema
   changed. See [Push turn](docs/configuration.md#push-turn).
+- One slow or lost account no longer stops the Linux system service. Every late or
+  failed call to one account's worker used to end the service for all accounts,
+  and calls to several accounts shared one deadline: 2.4 seconds for a hook drain
+  and 4 seconds for a session binding, also while sessions were restored at
+  start. A disk or processor stall of that length was enough, and so were synced
+  commits of one second each on a saturated disk. Now each account has its own
+  bound that allows for such commits, a lost worker is replaced alone with a
+  doubling delay, and `status.json` reports `ready` only while every configured
+  account serves (`degraded` after a loss). A hook that runs out of time leaves the asked account
+  alone, and frames reserved too late for it stay queued. A session that starts
+  again while an earlier hook still holds unconfirmed frames waits for that hook.
+- The coordinator logs why it lost an account (`system_account_lost`).
 
 ## [0.12.1] - 2026-12-22
 

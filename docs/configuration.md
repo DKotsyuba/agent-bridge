@@ -50,6 +50,27 @@ unverified native recipient is held rather than guessed; an uncertain hand-off
 is not automatically repeated. Linux Codex `auto` cannot promise an atomic
 idle-only native operation.
 
+Accounts fail separately. A worker that dies, loses its connection or does not
+answer in time is killed with its relay and started again after 0.5 seconds; the
+delay doubles with each further failure up to 60 seconds and starts over once a
+worker has served for a minute. The other accounts keep their workers. Messages
+to the missing account wait with a visible hold, and a hand-off that its worker
+had in progress becomes a retained unknown outcome, never a repeat. An account
+that cannot start at all is tried at that rate without end. The whole service
+stops only on a stop signal or a fault of the coordinator itself.
+
+A start takes synced commits for every stored session in every account, so a
+saturated disk can delay `ready` by minutes.
+
+The coordinator logs each loss as `system_account_lost` with the `uid`, the first
+known cause (`detail`) and the delay (`restart_ms`). A worker that loses the
+coordinator logs `system_worker_failed` with `coordinator connection lost`: that
+is the consequence, so look for the cause in the coordinator's own entries, which
+only root and journal readers see. `/run/agent-bridge/status.json` reports
+`ready` only while every configured account has passed every startup phase,
+`starting` before that and `degraded` after a later loss, each with the state of
+every account.
+
 Each account's own daemon configuration may optionally include `[pull]` with
 `config = "/ABS/path/pull.toml"`. The account worker, running as the account
 user after UID drop, loads and validates that file itself with the same
