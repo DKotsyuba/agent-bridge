@@ -19,7 +19,7 @@ or a different configuration is unqualified until its probes are run again.
 
 | | |
 |---|---|
-| Source | `main` (Cargo version `0.12.2`, distinct from published `v0.12.2` release archives), producer API v1 (wire contract revision 4, core and native contracts revision 3), storage schema 11 |
+| Source | `main` (Cargo version `0.13.0`, distinct from published `v0.13.0` release archives), producer API v1 (wire contract revision 4, core and native contracts revision 3), storage schema 11 |
 | Platforms | macOS Apple silicon (`aarch64-apple-darwin`, supported release target); Linux x86_64 and ARM64 (source and local-bundle candidates) |
 | Toolchain | Rust 1.98.1 |
 
@@ -28,7 +28,7 @@ and source revisions (`0.2.0` through `0.5.1` candidates). Native host
 qualification has **not** been re-run for later features (`bounded_delivery`,
 urgent `PostToolUse` delivery, multi-event `keep_all` batching, managed
 attempt-binding / owner v2, storage schemas 7–11, or current `main`), and those
-earlier observations do not qualify published `v0.12.2` or `main`.
+earlier observations do not qualify published `v0.13.0` or `main`.
 
 ## Platform
 
