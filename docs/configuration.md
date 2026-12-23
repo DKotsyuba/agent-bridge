@@ -684,7 +684,7 @@ argv.claude-code = ["/usr/local/bin/example-producer", "pull"]
 | `deliver_generations`, `shadow_generations` | Distinct, disjoint sets of at most 16 hook-set generations. Deliver plans deliver items; shadow plans only validate and log replies, deliver no Pull items and write no Pull cookies, while retaining bounded in-memory context generation and deduplication state. |
 | `budget_bytes` | Total item text of one event, 1–24576 (default 24576). One reply also stays within the [hook context limit](#hook-context-limit), which is lower for Claude Code and Codex: 10,000 bytes for items, Push and separators together. |
 | `[harness.<name>]` | `claude-code`, `codex` or `opencode` (only `UserPromptSubmit` and `PostToolUse`). `events` lists pull events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`); `host_timeout_ms` gives each listed event's native hook timeout, 1600–600000. The host timeout starts before the daemon accepts the connection: the event ceiling is that timeout minus 1500 ms and at most 60000 ms (for a [system account](#linux-system-service), a root `UserPromptSubmit` or `PostToolUse` keeps a further 3250 ms), and a plan gets only what remains after admission and planning (less than 100 ms of the event ceiling left yields no plan). |
-| `[[producer]]` | `name` (`[a-z][a-z0-9-]{0,63}`, unique); `order` (delivery order, ties by name); `events`; `roles` (default `["root"]`; `"child"` is an explicit opt-in); `fields`; `deadline_ms` (1–60000); `max_bytes` (1–`budget_bytes`); `enabled` (default `true`); `argv.<harness>` (1–32 entries of at most 1024 bytes, run directly by the hook as the hook's own user, never through a shell); `tools.<harness>` (required for tool events, refused otherwise: exact native tool names or `"*"`). |
+| `[[producer]]` | `name` (`[a-z][a-z0-9-]{0,63}`, unique); `order` (delivery order, ties by name); `events`; `roles` (default `["root"]`; `"child"` is an explicit opt-in); `fields`; `deadline_ms` (1–60000); `max_bytes` (1–`budget_bytes`); `enabled` (default `true`); `argv.<harness>` (1–32 entries of at most 1024 bytes, run directly by the hook as the hook's own user, never through a shell); `tools.<harness>` (required for tool events, refused otherwise: exact native tool names or `"*"`); `repeats` (optional; see [Push turn](#push-turn)): whether the producer offers text that was not delivered again at a later event. Absent means yes at `UserPromptSubmit` and no at `PostToolUse`; `true` is refused with `tool_projection`. |
 
 For each harness and event at most five enabled producers may be configured, and their `max_bytes` may sum to at most `budget_bytes`. At most 16 producers are allowed in total, and at most 64 plans may wait at once per mode (beyond that, hooks are served without Pull for that mode).
 
@@ -735,18 +735,61 @@ Other harnesses keep only the general reply bound.
   the full text, and Bridge logs `hook_reply_oversized` with the size. While a
   reply carries items, such an event waits and is logged as `push_deferred` with
   code `larger_than_hook_reply`.
-- **Known limit:** items go first at every context point, and nothing bounds how
-  long an event can wait behind them. If producers fill the reply at every point,
-  an event that does not fit beside them is never sent through a hook; an event
-  above 10,000 bytes is never sent while any item is present. Bridge does not
-  drop an item to let it through, because a producer need not offer a dropped
-  item again (a session-start brief or a result for one tool call may have no
-  later event). Repeated `push_deferred` lines show this case; lower the
-  `max_bytes` of the producers of that event to make room. Messages taken by an
-  idle or running-turn owner route do not use the hook reply.
+- An event that does not fit beside the items waits for the next
+  [Push turn](#push-turn). Messages taken by an idle or running-turn owner route
+  do not use the hook reply.
 
 A Codex hook whose own `additionalContextLimit` is set below 2,500 cuts replies
 that Bridge considers whole. Leave it unset for the Bridge hook.
+
+#### Push turn
+
+Items go first, so for Claude Code and Codex Bridge bounds how long they can hold
+a message back. The bound is a count of hooks, not a time: without a hook nothing
+can be delivered, and with one the count is reached.
+
+- **When.** Bridge counts, per session, the deliver plans it sent to hooks that
+  may carry Push (`UserPromptSubmit` and `PostToolUse` of the root) since Push
+  last had a whole reply. After three, the next suitable hook is a Push turn:
+  Bridge drains Push before it plans. If a message is eligible, the reply carries
+  Push alone, up to the limit or one longer event, and no producer runs
+  (`pull_skipped` with code `push_turn`). If none is, the hook is planned as
+  usual, so an empty queue costs one more drain in four hooks and no item.
+- **Suitable** is a hook whose producers all offer their text again later. At
+  `UserPromptSubmit` Bridge assumes that, because a request never carries the
+  prompt; set `repeats = false` for a producer that cannot. The text of a
+  `PostToolUse` producer may be the result of that one call, so there every
+  producer of the call must set `repeats = true`. A producer with a
+  `tool_projection` never repeats. A tool call without a matching producer always
+  gives Push the whole reply. `SessionStart` and `PreToolUse` carry no Push, so
+  their items never give way.
+- **What producers see.** Nothing: they are not started, no cookie changes, and
+  the next request names the same `last_delivered` as before. After a Push turn
+  the producers get the next plan at that event, so waiting messages cannot shut
+  them out either.
+- **Urgent messages** follow the same rule. They are first in the queue, but only
+  `PostToolUse` takes them, so a Push turn at a prompt does not restart the count
+  for `PostToolUse`.
+- **Exactly once.** A Push turn reserves, sends and confirms like a hook without
+  Pull. If the hook leaves before a reply byte is written, the message stays
+  queued and the turn stays due. A hook within the message's retry delay finds
+  nothing eligible and restarts the count.
+- **Shadow plans** deliver nothing and leave Push the whole reply. They do not
+  count and never give way.
+- **Restart and older hooks.** The count is in memory: a restart begins it again,
+  which adds at most three plans. The hook sees an ordinary reply to its offer, so
+  earlier `bridge-hook` builds need no change. An earlier daemon refuses a file
+  with `repeats`; remove the key before a rollback.
+
+One turn carries one reply, so a backlog of long messages takes one turn each, in
+queue order.
+
+**Known limit:** a producer that answers every `PostToolUse` without
+`repeats = true` holds a message that does not fit back until a Push turn at a
+prompt, and an urgent message for as long as it answers. A producer with
+`repeats = false` does the same at `UserPromptSubmit`. Repeated `push_deferred`
+lines show this. Set `repeats = true` if it holds, or lower the `max_bytes` of
+these producers; the latter does not help an event above 10,000 bytes.
 
 ### OpenCode context
 

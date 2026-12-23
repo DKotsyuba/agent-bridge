@@ -314,7 +314,8 @@ with the decimal hook-set generation `G`; without the flag, or with a missing or
 malformed value, the hook line and every reply are handled exactly as before. Claude
 Code, Codex and OpenCode offer Pull; profile-only harnesses do not. The hook first verifies the channel as for every
 hook (private directory, listener of the same user). A daemon without Pull, or
-without a plan for the event, answers the offer like any hook; a hook token still
+without a plan for the event, answers the offer like any hook, also when a waiting
+message takes a [Push turn](../../../docs/configuration.md#push-turn); a hook token still
 answers an unplanned `PreToolUse` only. Daemon configuration is described in
 [Opt-in Pull](../../../docs/configuration.md#opt-in-pull).
 

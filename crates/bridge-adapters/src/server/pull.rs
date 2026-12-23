@@ -85,6 +85,15 @@
 //! plans write nothing. A cookie that cannot be read plans as
 //! absent, and one that cannot be written stays as it was. No registry or memory
 //! lock is held while the store is used.
+//!
+//! Items go ahead of Push, so for a harness with a context limit Push gets a
+//! turn of its own (`PushTurn`): after `PUSH_TURN_AFTER` deliver plans
+//! without a Push drain that had the whole reply, the next hook that may drain
+//! and whose producers all offer their text again (`Producer::repeats`)
+//! drains Push before it plans. Frames taken there make up the whole reply and
+//! no producer runs, so every cookie stays as it was; without a frame the hook
+//! is planned as usual. The count is in memory only, and a shadow plan never
+//! adds to it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Read, Write};
@@ -95,6 +104,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bridge_core::Harness;
+use bridge_core::dispatch::AttemptRecord;
 use bridge_core::framing::hook_context_bytes;
 use bridge_core::pull_cookies::{PullCookieWrite, StoredPullCookie};
 use bridge_core::service::log_event;
@@ -105,8 +115,8 @@ use bridge_protocol::pull::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ChannelRequest, ChannelResponse, ChannelState, Custody, client_gone, lock_registry, read_line,
-    sha256_hex, with_custody,
+    ChannelRequest, ChannelResponse, ChannelState, Custody, DeliveryRef, client_gone,
+    lock_registry, read_line, sha256_hex, with_custody,
 };
 use crate::registry::{ActorRole, HookAdmission, HookKind, HookPayload};
 
@@ -164,6 +174,10 @@ const MAX_ADDRESSES: usize = 1024;
 
 /// Most tool calls remembered for one-shot deduplication.
 const MAX_SEEN_CALLS: usize = 4096;
+
+/// Deliver plans of one address without a full-room Push drain after which the
+/// next suitable hook drains Push first.
+const PUSH_TURN_AFTER: u8 = 3;
 
 /// Most producers in one configuration.
 const MAX_PRODUCERS: usize = 16;
@@ -552,6 +566,10 @@ struct RawProducer {
     /// Opt-in reserved tool selectors; only [`SEARCH_V1`] or [`RUN_BIND_V1`].
     #[serde(default)]
     tool_projection: Option<String>,
+    /// Whether text that was not delivered is offered again at a later event;
+    /// see [`Producer::repeats`].
+    #[serde(default)]
+    repeats: Option<bool>,
 }
 
 /// The default event budget.
@@ -640,9 +658,21 @@ struct Producer {
     /// Opt-in reserved tool selectors of the current tool; such a producer
     /// serves only its projection's one event and exact tools.
     projection: Option<Projection>,
+    /// The configured promise that undelivered text is offered again; absent
+    /// means the default of [`Self::repeats`].
+    repeats: Option<bool>,
 }
 
 impl Producer {
+    /// Whether this producer can miss a hook of `kind` without losing text: it
+    /// offers the text again at a later event. Assumed at `UserPromptSubmit`,
+    /// whose requests never carry the prompt. A tool event may have one result
+    /// for one call, so there the configuration must say so, and a tool
+    /// projection never does.
+    fn repeats(&self, kind: HookKind) -> bool {
+        self.projection.is_none() && self.repeats.unwrap_or(kind == HookKind::UserPromptSubmit)
+    }
+
     /// Whether this producer answers `kind` of an actor of `harness` (`root` or
     /// child); tool events also need a configured tool name.
     fn serves(&self, harness: &str, kind: HookKind, root: bool, tool: Option<&str>) -> bool {
@@ -1111,6 +1141,9 @@ fn producer(
             }
         });
     }
+    if projection.is_some() && raw.repeats == Some(true) {
+        return Err("a pull tool_projection producer answers one call and cannot set repeats");
+    }
     // A receipt producer gets the ordinary selectors of its call and nothing
     // else (no raw field).
     if projection == Some(Projection::RunBindV1)
@@ -1144,6 +1177,7 @@ fn producer(
         max_bytes: raw.max_bytes,
         argv: raw.argv,
         projection,
+        repeats: raw.repeats,
     }))
 }
 
@@ -1252,6 +1286,8 @@ impl Memory {
             .or_insert_with(|| AddressMemory {
                 generation: now,
                 used: now,
+                prompt: PushTurn::default(),
+                tool: PushTurn::default(),
             });
         memory.used = now;
         memory
@@ -1276,6 +1312,32 @@ struct AddressMemory {
     generation: u64,
     /// Recency for eviction.
     used: u64,
+    /// Push turns at `UserPromptSubmit`.
+    prompt: PushTurn,
+    /// Push turns at `PostToolUse`, counted apart because only this event
+    /// takes urgent messages.
+    tool: PushTurn,
+}
+
+/// When Push goes before the producers at one event of one address.
+#[derive(Clone, Copy, Default)]
+struct PushTurn {
+    /// Deliver plans, of any event that may drain, since Push last had a whole
+    /// reply at this event.
+    plans: u8,
+    /// Push took the last turn at this event, so the producers get the next.
+    yielded: bool,
+}
+
+impl AddressMemory {
+    /// The turn of `kind`, one of the two events that drain Push.
+    fn turn(&mut self, kind: HookKind) -> &mut PushTurn {
+        if kind == HookKind::PostToolUse {
+            &mut self.tool
+        } else {
+            &mut self.prompt
+        }
+    }
 }
 
 /// One cookie write, applied by compare-and-set on what its plan read.
@@ -1478,6 +1540,58 @@ impl PullState {
             reply_by,
             drain_budget,
         })
+    }
+
+    /// Whether Push goes before `producers` at this hook: it may drain, its
+    /// harness limits the reply, [`PUSH_TURN_AFTER`] deliver plans went first,
+    /// the producers ran since the last such turn at this event, and each of
+    /// them offers its text again.
+    fn push_turn(
+        &self,
+        harness: Harness,
+        admission: &HookAdmission,
+        producers: &[&Producer],
+    ) -> bool {
+        admission.drain.is_some()
+            && hook_context_bytes(harness).is_some()
+            && producers
+                .iter()
+                .all(|producer| producer.repeats(admission.kind))
+            && self
+                .memory()
+                .addresses
+                .get_mut(&admission.address.to_canonical_string())
+                .map(|address| *address.turn(admission.kind))
+                .is_some_and(|turn| turn.plans >= PUSH_TURN_AFTER && !turn.yielded)
+    }
+
+    /// Counts a deliver plan sent to a hook that may drain Push.
+    fn plan_sent(&self, admission: &HookAdmission) {
+        if admission.drain.is_none() {
+            return;
+        }
+        let mut memory = self.memory();
+        let address = memory.address(&admission.address.to_canonical_string());
+        for turn in [&mut address.prompt, &mut address.tool] {
+            turn.plans = turn.plans.saturating_add(1);
+        }
+        address.turn(admission.kind).yielded = false;
+    }
+
+    /// Restarts the count after a Push drain that had the whole reply. A tool
+    /// boundary takes every kind of queued message, a prompt no urgent one.
+    /// `first`: the frames took the producers' turn.
+    fn push_served(&self, admission: &HookAdmission, first: bool) {
+        let mut memory = self.memory();
+        let key = admission.address.to_canonical_string();
+        let Some(address) = memory.addresses.get_mut(&key) else {
+            return;
+        };
+        address.prompt.plans = 0;
+        if admission.kind == HookKind::PostToolUse {
+            address.tool.plans = 0;
+        }
+        address.turn(admission.kind).yielded |= first;
     }
 
     /// The memory; a poisoned lock still guards consistent bounded data.
@@ -2260,6 +2374,9 @@ impl ShadowWindow {
 pub(super) enum Step {
     /// No plan: serve the hook exactly as without pull.
     Plain,
+    /// Push had its turn before the producers: hand out these reserved frames
+    /// alone. No producer runs.
+    PushFirst(Vec<(DeliveryRef, AttemptRecord)>),
     /// The plan completed; deliver its items ahead of push if the reply still
     /// starts by the plan's safe reply time.
     Pulled(Pulled),
@@ -2273,9 +2390,64 @@ pub(super) enum Step {
     Abandoned,
 }
 
+/// Drains Push before planning, on its turn ([`PullState::push_turn`]), with the
+/// whole reply and under the same checks as a hook without Pull. `None` when no
+/// message is eligible: the hook is then planned as usual, with what the drain
+/// left of its time.
+fn push_first(
+    state: &ChannelState,
+    pull: &PullState,
+    admission: &HookAdmission,
+    reader: &mut BufReader<UnixStream>,
+) -> Option<Step> {
+    let attestation = admission.drain.as_ref()?;
+    if !system_drain_allowed(state, admission, attestation.endpoint_epoch()) {
+        return Some(Step::Held);
+    }
+    if client_gone(reader) {
+        return Some(Step::Abandoned);
+    }
+    let tool_boundary = admission.kind == HookKind::PostToolUse;
+    let now = bridge_core::service::current_unix_millis();
+    match state
+        .delivery
+        .drain_hook(attestation, now, &state.timing, tool_boundary)
+    {
+        Ok(selection) => {
+            let frames = selection.into_frames();
+            if frames.is_empty() {
+                pull.push_served(admission, false);
+                return None;
+            }
+            log_event(
+                "info",
+                "pull_skipped",
+                &[
+                    ("hook_event", admission.kind.as_str()),
+                    ("code", "push_turn"),
+                ],
+            );
+            Some(Step::PushFirst(frames))
+        }
+        Err(_) => {
+            log_event("warn", "drain_refused", &[]);
+            None
+        }
+    }
+}
+
+/// Restarts the count of plans ahead of Push once a drain with the whole reply
+/// ended: nothing was eligible, or its frames left. `first` as in
+/// [`PullState::push_served`].
+pub(super) fn push_served(state: &ChannelState, admission: &HookAdmission, first: bool) {
+    if let Some(pull) = state.pull.as_deref() {
+        pull.push_served(admission, first);
+    }
+}
+
 /// Runs the pull part of one admitted hook on its connection: plans when the configuration, the offer and the binding's
-/// inject capability allow it, and exchanges the plan. Holds no registry or
-/// storage lock while it waits.
+/// inject capability allow it, and exchanges the plan, unless Push takes its
+/// turn first. Holds no registry or storage lock while it waits.
 pub(super) fn serve(
     state: &ChannelState,
     harness: Harness,
@@ -2292,9 +2464,15 @@ pub(super) fn serve(
         return Step::Plain;
     };
     // The store is read between the two registry locks, never under one.
-    let Some((mode, _)) = pull.select(harness, admission, payload, ask) else {
+    let Some((mode, producers)) = pull.select(harness, admission, payload, ask) else {
         return Step::Plain;
     };
+    if mode == PullMode::Deliver
+        && pull.push_turn(harness, admission, &producers)
+        && let Some(step) = push_first(state, pull, admission, reader)
+    {
+        return step;
+    }
     let stored = match mode {
         PullMode::Deliver => pull.load_cookies(admission),
         PullMode::Shadow => Vec::new(),
@@ -2307,6 +2485,9 @@ pub(super) fn serve(
         return Step::Plain;
     };
     drop(registry);
+    if mode == PullMode::Deliver {
+        pull.plan_sent(admission);
+    }
     planned.serve(
         reader,
         writer,
@@ -2402,6 +2583,7 @@ mod tests {
             max_bytes,
             argv: argv(name),
             projection: None,
+            repeats: None,
         };
         let mut nudge = producer("nudge", 40, vec![HookKind::PreToolUse], 1024);
         nudge.child = true;
@@ -2790,6 +2972,23 @@ argv.claude-code = ["{exe}", "memory"]
         let tooled =
             PullConfig::parse(&format!("{nudge}tools.claude-code = [\"Grep\"]\n"), 4242).unwrap();
         assert!(tooled.producers[2].child && tooled.producers[2].root);
+        // Without the key only a prompt's text is taken to come again.
+        let quota = |line: &str| {
+            let text = base.replace("order = 30", &format!("order = 30\n{line}"));
+            let producer = PullConfig::parse(&text, 4242).unwrap().producers.remove(1);
+            [HookKind::UserPromptSubmit, HookKind::PostToolUse].map(|kind| producer.repeats(kind))
+        };
+        assert_eq!(quota(""), [true, false]);
+        assert_eq!(quota("repeats = true"), [true, true]);
+        assert_eq!(quota("repeats = false"), [false, false]);
+        let search = |line: &str| {
+            let text = format!(
+                "{nudge}tool_projection = \"search_v1\"\n{line}\ntools.claude-code = [\"Grep\"]\n"
+            );
+            PullConfig::parse(&text, 4242).map(|_| ())
+        };
+        assert_eq!(search("repeats = false"), Ok(()));
+        assert!(search("repeats = true").is_err());
     }
 
     /// OpenCode takes producers only at the two points its plugin can change.
@@ -3400,6 +3599,7 @@ argv.opencode = [\"{exe}\"]
                 max_bytes: 1024,
                 argv: [(claude, vec![sleep, "30".into()])].into(),
                 projection: None,
+                repeats: None,
             }],
             ..config()
         }
@@ -5551,6 +5751,441 @@ argv.opencode = [\"{exe}\"]
             assert!(item + 2 + push <= ceiling);
             assert_eq!(sink.queued_state().0 == DeliveryState::Unhanded, !fits);
         }
+    }
+
+    /// The test configuration with one more producer, `lint`, for every tool
+    /// result; `repeats` is its promise to offer undelivered text again.
+    fn tool_config(repeats: Option<bool>) -> PullConfig {
+        let mut config = config();
+        let mut lint = config.producers[1].clone();
+        lint.name = "lint".into();
+        lint.order = 50;
+        lint.events = vec![HookKind::PostToolUse];
+        lint.tools = lint
+            .argv
+            .keys()
+            .map(|harness| (harness.clone(), vec!["*".to_owned()]))
+            .collect();
+        lint.max_bytes = 16 * 1024;
+        lint.repeats = repeats;
+        config.producers.push(lint);
+        config
+    }
+
+    /// The draining root's hook of `kind`.
+    fn draining_kind(kind: HookKind) -> HookAdmission {
+        let mut admitted = draining();
+        admitted.kind = kind;
+        if !kind.is_context_point() {
+            admitted.drain = None;
+        }
+        admitted
+    }
+
+    /// What one hook of [`event`] got.
+    struct Got {
+        /// The first planned producer's request; `None` when nothing ran.
+        request: Option<PullRequestV1>,
+        /// The confirmed context, `None` for `ok`.
+        context: Option<String>,
+    }
+
+    /// Serves one hook of `kind` for the draining root, offering `generation`,
+    /// through [`serve`] and `reply_hook`. The hook answers a plan with one
+    /// item `text` and cookie `mark` from its first producer and nothing from
+    /// the others, and confirms the context it gets.
+    fn event(
+        channel: &ChannelState,
+        kind: HookKind,
+        generation: u64,
+        text: &str,
+        mark: &str,
+    ) -> Got {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let call = format!("turn-{}", CALLS.fetch_add(1, Ordering::SeqCst));
+        let root = draining_kind(kind);
+        let (daemon, hook) = UnixStream::pair().unwrap();
+        std::thread::scope(|scope| {
+            let client = scope.spawn(move || {
+                let mut hook_in = BufReader::new(hook.try_clone().unwrap());
+                let mut hook = hook;
+                let mut got = Got {
+                    request: None,
+                    context: None,
+                };
+                let mut answer = received(&mut hook_in);
+                if let HookReply::Plan(plan) = &answer {
+                    let results = plan
+                        .pulls
+                        .iter()
+                        .enumerate()
+                        .map(|(index, pull)| match index {
+                            0 => reply(pull, PullStatus::Ok, &[text], cookie(mark)),
+                            _ => reply(pull, PullStatus::Empty, &[], PullCookieUpdate::Keep),
+                        })
+                        .collect();
+                    got.request = Some(plan.pulls[0].request.clone());
+                    complete(&mut hook, plan, results);
+                    answer = received(&mut hook_in);
+                }
+                match answer {
+                    HookReply::Channel(ChannelResponse::Inject { stdout, digest }) => {
+                        hook.write_all(&flushed_line(&digest)).unwrap();
+                        let stdout: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                        let context = &stdout["hookSpecificOutput"]["additionalContext"];
+                        got.context = Some(context.as_str().unwrap().to_owned());
+                    }
+                    HookReply::Channel(ChannelResponse::Ok) => {}
+                    _ => panic!("expected a context reply or ok"),
+                }
+                // Present until the daemon has recorded the outcome.
+                let _ = hook_in.read_to_end(&mut Vec::new());
+                got
+            });
+            let mut writer = daemon.try_clone().unwrap();
+            let mut reader = BufReader::new(daemon);
+            let harness = Harness::CLAUDE_CODE;
+            let offer = PullOffer {
+                generation,
+                ..OFFER
+            };
+            let ask = PullAsk { offer, ..deliver() };
+            let step = serve(
+                channel,
+                harness,
+                &root,
+                &payload(kind, is_tool_event(kind).then_some(&call)),
+                Some((ask, Some(3))),
+                &mut reader,
+                &mut writer,
+            );
+            let peer = crate::os::PeerIdentity {
+                pid: std::process::id(),
+                uid: 0,
+            };
+            reply_hook(
+                channel,
+                peer,
+                harness,
+                &root,
+                step,
+                &mut reader,
+                &mut writer,
+            );
+            drop((reader, writer));
+            client.join().unwrap()
+        })
+    }
+
+    /// The cookie text a request reported as last delivered.
+    fn last_cookie(got: &Got) -> Option<String> {
+        let last = got.request.as_ref()?.last_delivered.as_ref()?;
+        Some(last.cookie.as_ref()?.as_str().to_owned())
+    }
+
+    /// An item that leaves no room for a push frame beside it.
+    fn filling() -> String {
+        "i".repeat(hook_context_bytes(Harness::CLAUDE_CODE).unwrap() - 10)
+    }
+
+    /// The states a hook channel can plan deliver with: standalone, and on
+    /// Linux a system account whose drain is a coordinator RPC.
+    fn deliver_states(config: &PullConfig) -> Vec<PullState> {
+        vec![
+            PullState::in_memory(config.clone()),
+            #[cfg(target_os = "linux")]
+            system_state(config.clone(), Duration::from_secs(3), || true),
+        ]
+    }
+
+    /// Producers that fill every reply hold a message back for three hooks. The
+    /// fourth carries the message alone, once, and runs no producer, so the next
+    /// request still names the cookie of the last delivered item. Push never
+    /// takes two turns in a row, however many messages wait.
+    #[test]
+    fn producers_that_fill_every_event_cannot_hold_push_back() {
+        let submitted = (DeliveryState::HookSubmitted, "hook_submitted".to_owned());
+        for (kind, repeats) in [
+            (HookKind::UserPromptSubmit, None),
+            (HookKind::PostToolUse, Some(true)),
+        ] {
+            for state in deliver_states(&tool_config(repeats)) {
+                let (sink, mut channel) = bound_channel();
+                channel.pull = Some(Arc::new(state));
+                let item = filling();
+                for index in 0..3 {
+                    let got = event(&channel, kind, 12, &item, &format!("c{index}"));
+                    assert_eq!(got.context.as_ref(), Some(&item), "whole item, alone");
+                    assert_eq!(sink.queued_state().0, DeliveryState::Unhanded);
+                }
+                let got = event(&channel, kind, 12, &item, "never");
+                assert!(got.request.is_none(), "no producer runs");
+                let context = got.context.unwrap();
+                assert_eq!(context.matches("queued push").count(), 1);
+                assert!(!context.contains("iii"));
+                assert_eq!(sink.queued_state(), submitted);
+                let got = event(&channel, kind, 12, &item, "c4");
+                assert_eq!(last_cookie(&got).as_deref(), Some("c2"));
+                assert_eq!(got.context.as_ref(), Some(&item));
+
+                // A backlog of messages that each need a reply of their own.
+                for index in 0..3 {
+                    sink.publish(&format!("more-{index}"), &"m".repeat(8_000));
+                }
+                let turns: String = (0..12)
+                    .map(|_| {
+                        let got = event(&channel, kind, 12, &item, "c5");
+                        if got.request.is_some() { 'i' } else { 'P' }
+                    })
+                    .collect();
+                assert_eq!(turns, "iiPiiiPiiiPi");
+                for index in 0..3 {
+                    assert_eq!(sink.state_of(&format!("more-{index}")), submitted);
+                }
+            }
+        }
+    }
+
+    /// A message above the harness limit never fits beside an item, however
+    /// small. It goes out alone, once, after three replies with items.
+    #[test]
+    fn a_message_above_the_limit_gets_a_reply_of_its_own() {
+        let (sink, channel) = bound_channel();
+        let kind = HookKind::UserPromptSubmit;
+        let big = "b".repeat(12_000);
+        sink.publish("big", &big);
+        let first = event(&channel, kind, 12, "brief", "c").context.unwrap();
+        assert!(first.contains("queued push"), "a fitting message shares");
+        let mut seen = 0;
+        for index in 1..8 {
+            let got = event(&channel, kind, 12, "brief", "c");
+            let context = got.context.unwrap();
+            seen += context.matches(&big).count();
+            assert_eq!(got.request.is_none(), index == 3);
+            assert_eq!(context.contains("brief"), index != 3);
+        }
+        assert_eq!(seen, 1);
+        assert_eq!(sink.state_of("big").0, DeliveryState::HookSubmitted);
+    }
+
+    /// A session brief has no later event. `SessionStart` drains no Push, so an
+    /// overdue message leaves the brief alone and takes the next prompt.
+    #[test]
+    fn a_session_brief_is_delivered_while_a_message_waits() {
+        let (sink, channel) = bound_channel();
+        for _ in 0..3 {
+            event(&channel, HookKind::UserPromptSubmit, 12, &filling(), "c");
+        }
+        for _ in 0..2 {
+            let got = event(&channel, HookKind::SessionStart, 12, "brief", "s");
+            assert_eq!(got.context.as_deref(), Some("brief"));
+            assert_eq!(sink.queued_state().0, DeliveryState::Unhanded);
+        }
+        let got = event(&channel, HookKind::UserPromptSubmit, 12, "state", "c");
+        assert!(got.request.is_none());
+        assert!(got.context.unwrap().contains("queued push"));
+        let got = event(&channel, HookKind::UserPromptSubmit, 12, "state", "c");
+        assert_eq!(last_cookie(&got).as_deref(), Some("s"), "brief committed");
+    }
+
+    /// The text of a tool event may be the result of that one call, so without
+    /// the configured promise its producer always runs; the message then takes
+    /// the next prompt, whose producers do repeat. One producer without the
+    /// promise is enough, and a tool projection cannot make it.
+    #[test]
+    fn a_result_for_one_tool_call_is_never_given_up() {
+        for repeats in [None, Some(false)] {
+            let (sink, mut channel) = bound_channel();
+            channel.pull = Some(Arc::new(PullState::in_memory(tool_config(repeats))));
+            for _ in 0..8 {
+                let got = event(&channel, HookKind::PostToolUse, 12, &filling(), "c");
+                assert_eq!(got.context, Some(filling()));
+            }
+            assert_eq!(sink.queued_state().0, DeliveryState::Unhanded);
+            let got = event(&channel, HookKind::UserPromptSubmit, 12, "state", "c");
+            assert!(got.request.is_none());
+            assert!(got.context.unwrap().contains("queued push"));
+        }
+        let mut lint = tool_config(Some(true)).producers.pop().unwrap();
+        assert!(lint.repeats(HookKind::PostToolUse));
+        lint.projection = Some(Projection::RunBindV1);
+        assert!(!lint.repeats(HookKind::PostToolUse));
+        let mut state = PullState::in_memory(tool_config(Some(true)));
+        for _ in 0..3 {
+            state.plan_sent(&draining_kind(HookKind::PostToolUse));
+        }
+        let tool = draining_kind(HookKind::PostToolUse);
+        let claude = Harness::CLAUDE_CODE;
+        let lint = state.config.producers.pop().unwrap();
+        let mut once = lint.clone();
+        once.repeats = None;
+        assert!(state.push_turn(claude, &tool, &[&lint]));
+        assert!(!state.push_turn(claude, &tool, &[&lint, &once]));
+        // A harness without a context limit has room for both.
+        assert!(!state.push_turn(Harness::OPENCODE, &tool, &[&lint]));
+    }
+
+    /// Only a tool boundary takes an urgent message, so turns at prompts do not
+    /// put its own turn off.
+    #[test]
+    fn turns_at_prompts_do_not_delay_the_turn_at_tool_results() {
+        let (_, mut channel) = bound_channel();
+        channel.pull = Some(Arc::new(PullState::in_memory(tool_config(Some(true)))));
+        let item = filling();
+        assert!(live_hook(&channel).is_some(), "an empty queue from here on");
+        for _ in 0..3 {
+            event(&channel, HookKind::PostToolUse, 12, &item, "c");
+        }
+        // The prompt's turn finds nothing, and the tool result's stays due.
+        event(&channel, HookKind::UserPromptSubmit, 12, &item, "c");
+        let state = channel.pull.as_deref().unwrap();
+        let lint = state.config.producers.last().unwrap();
+        let tool = draining_kind(HookKind::PostToolUse);
+        assert!(state.push_turn(Harness::CLAUDE_CODE, &tool, &[lint]));
+    }
+
+    /// A hook that leaves after Push took its turn got no byte: the message
+    /// stays queued, no producer ran, no cookie moved, and the turn stays due,
+    /// so the next hook past the retry delay delivers the message once.
+    #[test]
+    fn a_disconnect_on_the_push_turn_keeps_message_and_items() {
+        let (sink, channel) = bound_channel();
+        let kind = HookKind::UserPromptSubmit;
+        for _ in 0..3 {
+            event(&channel, kind, 12, &filling(), "c");
+        }
+        let (daemon, hook) = UnixStream::pair().unwrap();
+        *sink.leaving.lock().unwrap() = Some(hook);
+        let mut writer = daemon.try_clone().unwrap();
+        let mut reader = BufReader::new(daemon);
+        let root = draining();
+        let step = serve(
+            &channel,
+            Harness::CLAUDE_CODE,
+            &root,
+            &payload(kind, None),
+            Some((deliver(), Some(3))),
+            &mut reader,
+            &mut writer,
+        );
+        assert!(matches!(&step, Step::PushFirst(frames) if frames.len() == 1));
+        let peer = crate::os::PeerIdentity {
+            pid: std::process::id(),
+            uid: 0,
+        };
+        reply_hook(
+            &channel,
+            peer,
+            Harness::CLAUDE_CODE,
+            &root,
+            step,
+            &mut reader,
+            &mut writer,
+        );
+        assert_eq!(
+            sink.queued_state(),
+            (DeliveryState::Unhanded, "known_unsent".to_owned())
+        );
+        sink.ahead_ms.fetch_add(5_000, Ordering::SeqCst);
+        let got = event(&channel, kind, 12, &filling(), "c");
+        assert!(got.request.is_none());
+        assert_eq!(got.context.unwrap().matches("queued push").count(), 1);
+        let got = event(&channel, kind, 12, &filling(), "d");
+        assert_eq!(last_cookie(&got).as_deref(), Some("c"));
+        assert_eq!(got.context, Some(filling()));
+    }
+
+    /// With nothing queued every hook runs its producers and delivers their
+    /// items; the due turn costs one empty drain in four hooks.
+    #[test]
+    fn an_empty_queue_never_costs_an_item() {
+        let (sink, channel) = bound_channel();
+        assert!(live_hook(&channel).is_some());
+        let before = sink.drains.load(Ordering::SeqCst);
+        for _ in 0..12 {
+            let got = event(&channel, HookKind::UserPromptSubmit, 12, &filling(), "c");
+            assert_eq!(got.context, Some(filling()));
+        }
+        assert_eq!(sink.drains.load(Ordering::SeqCst) - before, 3);
+    }
+
+    /// Shadow plans deliver nothing and leave Push the whole reply, so they
+    /// neither count towards a turn nor lose their plan to one.
+    #[test]
+    fn shadow_plans_never_count_towards_a_push_turn() {
+        let (sink, channel) = bound_channel();
+        let kind = HookKind::UserPromptSubmit;
+        let got = event(&channel, kind, 11, "shadow", "c");
+        assert!(got.request.is_some());
+        assert!(got.context.unwrap().contains("queued push"));
+        sink.publish("next", "next push");
+        for _ in 0..2 {
+            event(&channel, kind, 12, &filling(), "c");
+        }
+        let state = channel.pull.as_deref().unwrap();
+        let plans = || {
+            let mut memory = state.memory();
+            memory
+                .address(&draining().address.to_canonical_string())
+                .prompt
+                .plans
+        };
+        assert_eq!(plans(), 2);
+        // Abandoned shadow plans drain nothing and count nothing.
+        let planned = |generation| {
+            let offer = PullOffer {
+                generation,
+                ..OFFER
+            };
+            let ask = PullAsk { offer, ..deliver() };
+            let (daemon, hook) = UnixStream::pair().unwrap();
+            let mut writer = daemon.try_clone().unwrap();
+            let mut reader = BufReader::new(daemon);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let mut hook = BufReader::new(hook);
+                    assert!(matches!(received(&mut hook), HookReply::Plan(_)));
+                });
+                let step = serve(
+                    &channel,
+                    Harness::CLAUDE_CODE,
+                    &draining(),
+                    &payload(kind, None),
+                    Some((ask, Some(3))),
+                    &mut reader,
+                    &mut writer,
+                );
+                assert!(matches!(step, Step::Abandoned));
+            });
+        };
+        planned(11);
+        assert_eq!(plans(), 2);
+        // An abandoned deliver plan kept Push back as well, so it counts.
+        planned(12);
+        assert_eq!(plans(), 3);
+        assert_eq!(sink.state_of("next").0, DeliveryState::Unhanded);
+        let got = event(&channel, kind, 11, "shadow", "c");
+        assert!(got.request.is_some(), "a due turn does not touch shadow");
+        assert!(got.context.unwrap().contains("next push"));
+    }
+
+    /// A restart forgets the count, never the message: Push gets its turn at
+    /// most three plans after the start.
+    #[test]
+    fn a_restart_starts_the_count_again() {
+        let (sink, mut channel) = bound_channel();
+        let kind = HookKind::UserPromptSubmit;
+        for _ in 0..3 {
+            event(&channel, kind, 12, &filling(), "c");
+        }
+        channel.pull = Some(Arc::new(PullState::in_memory(config())));
+        for _ in 0..3 {
+            let got = event(&channel, kind, 12, &filling(), "c");
+            assert_eq!(got.context, Some(filling()));
+        }
+        let got = event(&channel, kind, 12, &filling(), "c");
+        assert!(got.request.is_none());
+        assert_eq!(sink.queued_state().0, DeliveryState::HookSubmitted);
     }
 
     /// Repeats of the accepted completion that are sent before the hook reads
