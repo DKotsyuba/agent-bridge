@@ -34,6 +34,14 @@ source, and the crates are not published to crates.io.
   alone, and frames reserved too late for it stay queued. A session that starts
   again while an earlier hook still holds unconfirmed frames waits for that hook.
 - The coordinator logs why it lost an account (`system_account_lost`).
+- One busy or broken account cannot cost another one its worker. An account has at
+  most 12 requests in work and the rest waits; an endpoint epoch more than a day
+  ahead of the clock is refused with its own account; a late answer to a hook's
+  request for Push no longer closes the connection. The hook is still answered
+  within three seconds, and frames that come later stay queued.
+- A hand-off of which no byte had left when its worker was lost stays queued
+  instead of ending as `outcome_unknown`, and reports that a lost worker had
+  already sent are still recorded.
 
 ## [0.12.1] - 2026-12-22
 

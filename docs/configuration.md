@@ -54,10 +54,21 @@ Accounts fail separately. A worker that dies, loses its connection or does not
 answer in time is killed with its relay and started again after 0.5 seconds; the
 delay doubles with each further failure up to 60 seconds and starts over once a
 worker has served for a minute. The other accounts keep their workers. Messages
-to the missing account wait with a visible hold, and a hand-off that its worker
-had in progress becomes a retained unknown outcome, never a repeat. An account
-that cannot start at all is tried at that rate without end. The whole service
-stops only on a stop signal or a fault of the coordinator itself.
+to the missing account wait with a visible hold. A hand-off that its worker had in
+progress becomes a retained unknown outcome, never a repeat; one of which no byte
+had left the coordinator stays queued. An account that cannot start at all is
+tried at that rate without end. The whole service stops only on a stop signal or a
+fault of the coordinator itself.
+
+A new session is announced to every account in turn, so its `SessionStart` hook
+can wait up to 20 seconds for each account that hangs without dying. The installed
+hook client gives up after five seconds and lets the host continue. One account
+has at most 12 requests in work: further new sessions wait, and a context hook
+beyond that gets no Push, which stays queued for a later hook.
+
+An account whose database or session reports an endpoint epoch more than a day
+ahead of the clock is refused alone (`account epoch lies in the future` or
+`invalid binding facts`). Correct the host clock before you look for another cause.
 
 A start takes synced commits for every stored session in every account, so a
 saturated disk can delay `ready` by minutes.
@@ -69,7 +80,7 @@ is the consequence, so look for the cause in the coordinator's own entries, whic
 only root and journal readers see. `/run/agent-bridge/status.json` reports
 `ready` only while every configured account has passed every startup phase,
 `starting` before that and `degraded` after a later loss, each with the state of
-every account.
+every account. `worker_pid` is 0 while an account is `restarting`.
 
 Each account's own daemon configuration may optionally include `[pull]` with
 `config = "/ABS/path/pull.toml"`. The account worker, running as the account
