@@ -6,6 +6,8 @@ source, and the crates are not published to crates.io.
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-23
+
 ### Added
 
 - Pull producers accept `repeats`: whether text that was not delivered is offered
