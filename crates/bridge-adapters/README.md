@@ -412,6 +412,11 @@ process with the real hook, daemon and Pull producers.
 
 ## Manual native qualification probes
 
+The stand-in model probe of hook context in real Claude Code and Codex needs no
+account or model; see
+[its results and command](../../docs/qualification.md#pull-context-in-claude-code-and-codex).
+The rules below are for the other probes.
+
 Each probe needs explicit operator provisioning, an exact harness build and, for most,
 a paid model. **None runs in `cargo test` or CI.** Build first with
 `cargo +1.98.1 build --offline -p bridge-adapters --bins`, run the `node

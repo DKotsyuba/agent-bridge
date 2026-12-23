@@ -130,6 +130,55 @@ Reading the plugin interface of both versions and a run with a probe plugin foun
 no writable point at session start, resume or after a compaction. Not covered: a real model, Push context
 in a real OpenCode process (the stand-in host test covers it), and macOS.
 
+### Pull context in Claude Code and Codex
+
+Observed on 2026-12-23 on Linux x86_64 with the real Claude Code 2.1.354 and Codex
+0.179.0 executables, a debug build of this source, a private daemon with a deliver
+generation, a marker producer and a local stand-in model API, in a sandbox without a
+network or a real home directory. No account or model was used. Claude Code ran
+headless with stream-json input, Codex through `codex app-server`; three runs of each
+scenario agreed.
+
+| | Claude Code | Codex |
+|---|---|---|
+| `SessionStart` context in the first model request | yes | yes |
+| `UserPromptSubmit` context in the request of its turn | yes | yes |
+| `PreToolUse` and `PostToolUse` context in the request after the call | yes | yes, through code mode and as a direct call |
+| `SessionStart` context in the next request after a manual and an automatic compaction | yes | yes |
+| Hook over the host timeout, before or after it printed | host continues without the text | host continues without the text |
+| Changed hook commands under a running session | applied to the next turn | old commands keep running until the server reloads its configuration |
+| Each marker once in any model request | yes | yes |
+
+- A shell call reaches the Codex `PreToolUse` hook as `tool_name` `Bash` with
+  `tool_input.command` as one string, in both call forms.
+- Codex hook trust covers the command line and the timeout: a changed `--pull-gen`
+  number, channel path, extra argument or timeout makes the hook `modified`, and it
+  is skipped until trusted again. A changed program behind an unchanged command
+  stays trusted. In the running server, writing the trust to `config.toml` changed
+  nothing; `config/batchWrite` with `reloadUserConfig` applied the new hooks.
+- A compaction that the host starts between a tool call and its answer can remove
+  context that Bridge already counts as submitted. In the next request Claude Code
+  no longer had that turn's `UserPromptSubmit` context; Codex had none of its
+  `UserPromptSubmit`, `PreToolUse` or `PostToolUse` context. In Codex only the
+  summarizing request ever had the two tool contexts.
+- A hook that printed its context and then exceeded the timeout had already
+  confirmed the flush to the daemon: the host dropped text that Bridge counts as
+  submitted.
+
+To repeat (Linux, unprivileged `bwrap`, native `claude` and `codex` executables,
+about ten minutes), set `TMPDIR` to a short owned directory on disk and run:
+
+```sh
+cargo +1.98.1 build --offline --locked -p bridge-adapters --bins
+python3 -I crates/bridge-adapters/qualification/host-context-probe.py \
+  --bin-dir target/debug --claude "$(command -v claude)" --codex "$(command -v codex)"
+```
+
+`--host`, `--scenario` and `--runs` narrow a run. The exit status is 0 only when
+every check of every run passed and the runs agree on every observation. Not covered:
+a real model, the interactive terminal interfaces, resume, child agents, Push
+context, a Codex code-mode call that yields or runs several commands, and macOS.
+
 ### ZCode connected by a profile only
 
 An owner-operated ZCode 3.16.3 session was connected to the installed local
