@@ -3948,7 +3948,8 @@ argv.opencode = [\"{exe}\"]
             timing: DispatchTiming::default(),
             pull: Some(Arc::new(PullState::in_memory(config()))),
             running: AtomicBool::new(true),
-            active: AtomicUsize::new(0),
+            active: Arc::new(AtomicUsize::new(0)),
+            sessions: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
             busy_refusals: AtomicU64::new(0),
             limits: Limits::DEFAULT,
@@ -6323,7 +6324,8 @@ argv.opencode = [\"{exe}\"]
         let (daemon, mut hook) = UnixStream::pair().unwrap();
         hook.write_all(&line).unwrap();
         hook.write_all(&line).unwrap();
-        crate::server::serve(daemon, Instant::now(), &channel);
+        let slot = crate::server::Slot::take(&channel.active);
+        crate::server::serve(daemon, Instant::now(), &channel, slot);
         let mut hook = BufReader::new(hook);
         let refused = read_line(&mut hook, Duration::from_secs(2)).unwrap();
         assert!(matches!(

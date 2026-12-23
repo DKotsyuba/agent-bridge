@@ -6,6 +6,30 @@ source, and the crates are not published to crates.io.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
+### Added
+
+- The owner of a harness without Bridge hooks can register its session on the
+  native channel: `session_offer`, `session_register` and `session_turn`. Messages
+  then reach the session through the owner socket, also during a turn, and nothing
+  enters the harness. The registration needs the same checks as the native owner
+  route, lives as long as its connection and names the only producers the session
+  accepts; every other one is refused as `recipient_restricted`. A managed Agent Run
+  launch registered this way no longer takes ordinary messages of other producers;
+  Agent Pool's own route is unchanged. It works in the
+  standalone daemon and the Linux system service. An earlier release refuses the
+  offer. No setting or schema changed. An account whose worker was away gets the
+  producer names narrowed to its own store like every other one, and a session that
+  also has Bridge hooks keeps its inject path. See
+  [Supervised sessions](docs/linux-native-owner.md#supervised-sessions).
+
+### Fixed
+
+- Linux system service: a hook callback closed out of order no longer keeps its
+  recipient reserved after the account worker restarts, and a slow worker is no
+  longer lost only because several other accounts call it at the same time.
+
 ## [0.12.2] - 2026-12-23
 
 ### Added

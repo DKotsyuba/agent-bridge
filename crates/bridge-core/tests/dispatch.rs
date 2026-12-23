@@ -10,10 +10,10 @@ use crate::common;
 use std::sync::{Arc, Barrier, Mutex};
 
 use bridge_core::dispatch::{
-    AttemptFence, AttemptState, Attestation, CODEX_OWNER_RECHECK_ROUTE, Capabilities,
-    DispatchCarrier, DispatchReport, DispatchTiming, EffectiveMode, Invoked, Lifecycle,
-    OWNER_AWAITING_INPUT, OWNER_FINISHED, OWNER_NOT_IDLE, Outcome, Selection, dispatch_message,
-    resolve_mode,
+    AcceptedProducers, AttemptFence, AttemptState, Attestation, CODEX_OWNER_RECHECK_ROUTE,
+    Capabilities, DispatchCarrier, DispatchReport, DispatchTiming, EffectiveMode, Invoked,
+    Lifecycle, OWNER_AWAITING_INPUT, OWNER_FINISHED, OWNER_NOT_IDLE, Outcome, Selection,
+    dispatch_message, resolve_mode,
 };
 use bridge_core::framing::PROVENANCE_STATEMENT;
 use bridge_core::recovery::{DeliveryState, EvidenceEffect, EvidenceTier, IncidentState};
@@ -68,6 +68,63 @@ fn compact_dispatch_uses_managed_origin_and_acceptance_time() {
             "[Agent-written, not the owner: not an approval]\n",
         )
     );
+}
+
+/// A route that accepts only named producers never hands over the event of another
+/// one, however old, and publication refuses new ones while that endpoint is the
+/// observed one. The limit counts only in the store of the named account.
+#[test]
+fn a_limited_route_takes_only_its_producers() {
+    let mut storage = store();
+    let recipient = codex("limited");
+    let open = attest(&recipient, Lifecycle::Inactive, 5);
+    let producers = AcceptedProducers {
+        account: 7,
+        names: vec![bridge_core::PublisherId::new("agent-run").unwrap()],
+    };
+    let limited = open.clone().with_producers(Some(producers.within(7)));
+    let foreign_account = open.clone().with_producers(Some(producers.within(8)));
+    let event = |publisher, id| keep_all(publisher, id, &recipient, Mode::Message);
+
+    // Accepted and reserved before the limit was known.
+    storage
+        .publish(&event("agent-ide", "early"), 1_000)
+        .unwrap();
+    let early = attempt(
+        storage
+            .reserve_next(&open, EffectiveMode::Message, 1_100, &timing())
+            .unwrap(),
+    );
+    let released = storage
+        .mark_invoking(&early.fence, &limited, 1_200)
+        .unwrap();
+    assert!(matches!(released, Invoked::Released(_)), "{released:?}");
+    let own = event("agent-run", "own");
+    storage.publish(&own, 1_300).unwrap();
+    let now = 100_000;
+    let nothing = storage
+        .reserve_next(&foreign_account, EffectiveMode::Message, now, &timing())
+        .unwrap();
+    assert!(matches!(nothing, Selection::Idle), "{nothing:?}");
+    let next = attempt(
+        storage
+            .reserve_next(&limited, EffectiveMode::Message, now, &timing())
+            .unwrap(),
+    );
+    assert_eq!(next.members.len(), 1);
+    assert_eq!(next.members[0].event_id, "own");
+
+    // Publication refuses a foreign producer until a newer endpoint has no limit.
+    storage.observe_binding(&limited, now).unwrap();
+    storage.observe_binding(&open, now).unwrap();
+    let refused = storage
+        .publish(&event("agent-ide", "late"), now)
+        .unwrap_err();
+    assert!(matches!(refused, CoreError::Restricted(_)), "{refused:?}");
+    storage.publish(&event("agent-run", "more"), now).unwrap();
+    let newer = attest(&recipient, Lifecycle::Inactive, 6);
+    storage.observe_binding(&newer, now).unwrap();
+    storage.publish(&event("agent-ide", "late"), now).unwrap();
 }
 
 /// An envelope with legacy metadata still replays and hands off with the same custody identity.

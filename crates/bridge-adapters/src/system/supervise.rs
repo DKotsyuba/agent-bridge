@@ -232,12 +232,14 @@ fn bring_up(
         return Err("account epoch lies in the future".into());
     }
     shared.epoch.fetch_max(max_epoch, Ordering::SeqCst);
-    // Bindings of other accounts that changed while this one was away.
+    // Bindings of other accounts that changed while this one was away. Each goes
+    // out narrowed to this account and is settled as it was recorded.
     while let Some(binding) = shared.owed_binding(uid)? {
         let request = Request::ApplyBinding {
             binding: binding.clone(),
             now_ms: current_unix_millis(),
-        };
+        }
+        .within(uid);
         if !shared.binding_answered(uid, &link.call(request, RPC_TIMEOUT)?) {
             return Err("worker refused an operation".into());
         }
@@ -292,7 +294,17 @@ mod tests {
 
     /// Brings up a worker whose store reports `max_epoch` and refuses every
     /// binding; returns the result and the service's highest epoch.
-    fn start(max_epoch: u64, owed: Option<BindingFacts>) -> (Result<(), String>, u64) {
+    fn start(max_epoch: u64) -> (Result<(), String>, u64) {
+        let (result, epoch, _) = start_owing(max_epoch, None);
+        (result, epoch)
+    }
+
+    /// Like [`start`] with a binding the store still lacks; also returns the
+    /// bindings that its worker got.
+    fn start_owing(
+        max_epoch: u64,
+        owed: Option<BindingFacts>,
+    ) -> (Result<(), String>, u64, Vec<BindingFacts>) {
         let scope = Scope {
             host: "host".into(),
             harness: "claude-code".into(),
@@ -311,6 +323,7 @@ mod tests {
         let (tx, requests) = mpsc::sync_channel(8);
         let worker = Link::new(child, 7, 0, tx).unwrap();
         shared.install(2000, link.clone(), 1).unwrap();
+        let (applied, bindings) = mpsc::channel();
         std::thread::spawn(move || {
             while let Ok(Incoming::Request {
                 request_id,
@@ -324,7 +337,10 @@ mod tests {
                         max_epoch,
                         scopes: vec![("host".into(), "claude-code".into(), "store".into())],
                     },
-                    Request::ApplyBinding { .. } => Response::Failed {},
+                    Request::ApplyBinding { binding, .. } => {
+                        applied.send(binding).unwrap();
+                        Response::Failed {}
+                    }
                     Request::SetEpochFloor { .. } => Response::Ready { relay_pid: 1 },
                     _ => Response::Ok {},
                 };
@@ -332,7 +348,37 @@ mod tests {
             }
         });
         let result = bring_up(&shared, 2000, 7, &link, &NoLaunch, 1);
-        (result, shared.epoch.load(Ordering::SeqCst))
+        let state = shared.state.lock().unwrap();
+        assert!(state.workers[&2000].owed.is_empty(), "not settled");
+        let epoch = shared.epoch.load(Ordering::SeqCst);
+        (result, epoch, bindings.try_iter().collect())
+    }
+
+    /// A binding that changed while this account was away names producers of the
+    /// recipient's owner. This account's publisher of the same name is another one,
+    /// so its store gets an empty list; the named account's store gets the names.
+    #[test]
+    fn an_owed_binding_names_no_producer_of_another_account() {
+        use bridge_core::dispatch::AcceptedProducers;
+
+        for (account, names) in [(1000, Vec::new()), (2000, vec!["agent-run"])] {
+            let owed = BindingFacts {
+                producers: Some(AcceptedProducers {
+                    account,
+                    names: vec![bridge_core::PublisherId::new("agent-run").unwrap()],
+                }),
+                ..super::super::tests::binding()
+            };
+            let (result, _, applied) = start_owing(1, Some(owed));
+            assert_eq!(result, Ok(()));
+            let [applied] = applied.as_slice() else {
+                panic!("{} bindings", applied.len());
+            };
+            let producers = applied.producers.as_ref().unwrap();
+            assert_eq!(producers.account, account);
+            let known: Vec<_> = producers.names.iter().map(|name| name.as_str()).collect();
+            assert_eq!(known, names);
+        }
     }
 
     /// A database with an epoch far ahead of the clock stops its own account
@@ -340,11 +386,11 @@ mod tests {
     #[test]
     fn a_far_future_store_stays_with_its_account() {
         let hour = 60 * 60 * 1000;
-        let (result, epoch) = start(current_unix_millis() + 48 * hour, None);
+        let (result, epoch) = start(current_unix_millis() + 48 * hour);
         assert!(result.is_err());
         assert_eq!(epoch, 0);
         let near = current_unix_millis() + hour;
-        assert_eq!(start(near, None), (Ok(()), near));
+        assert_eq!(start(near), (Ok(()), near));
     }
 
     /// A process that ended is found without reaping it, so its number stays

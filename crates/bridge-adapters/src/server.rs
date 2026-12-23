@@ -48,6 +48,7 @@ mod attempt;
 mod owner_v2;
 mod producer;
 pub mod pull;
+mod supervised;
 
 use bridge_core::dispatch::{
     AttemptFence, AttemptRecord, Attestation, DispatchTiming, Outcome, lock_storage,
@@ -294,6 +295,11 @@ pub trait DeliverySink: Send + Sync {
         now_ms: u64,
     ) -> Result<(), String>;
 
+    /// Whether publishers of other accounts can reach this sink's recipients.
+    fn other_accounts(&self) -> bool {
+        false
+    }
+
     /// Whether the sink can sequence transcript closure after the initial outcome.
     fn transcript_closure_ready(&self, _delivery: &DeliveryRef) -> bool {
         true
@@ -479,6 +485,19 @@ pub(crate) enum ChannelRequest {
         /// SHA-256 of the exact stdout bytes printed.
         digest: String,
     },
+    /// Whether a session of this harness could be registered; see [`supervised`].
+    SessionOffer {
+        /// Contract version, currently 1.
+        v: u32,
+        /// Harness of the planned session.
+        harness: Harness,
+        /// Account whose publishers `producers` names.
+        producer_uid: u32,
+        /// The only publishers the session would accept.
+        producers: Vec<bridge_core::PublisherId>,
+    },
+    /// Registers a session for as long as this connection stays open.
+    SessionRegister(crate::registry::supervised::Registration),
     /// The results of a `pull_plan`, sent once on the plan's connection.
     PullComplete {
         /// The plan's `event_key`.
@@ -571,7 +590,9 @@ struct ChannelState {
     /// Cleared to stop.
     running: AtomicBool,
     /// Connections being served.
-    active: AtomicUsize,
+    active: Arc<AtomicUsize>,
+    /// Registered sessions, whose connections hold no serving slot.
+    sessions: AtomicUsize,
     /// Connections accepted and waiting for a serving slot.
     pending: AtomicUsize,
     /// Connections refused with the typed busy reply since start.
@@ -929,7 +950,8 @@ impl ChannelServer {
             timing,
             pull,
             running: AtomicBool::new(true),
-            active: AtomicUsize::new(0),
+            active: Arc::new(AtomicUsize::new(0)),
+            sessions: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
             busy_refusals: AtomicU64::new(0),
             limits,
@@ -1078,6 +1100,24 @@ fn accept_loop(listener: UnixListener, state: Arc<ChannelState>) {
     refusals.flush(&state);
 }
 
+/// One serving slot; dropping it lets the accept loop serve another connection.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    /// Takes a slot; only the accept loop does, after it saw a free one.
+    fn take(active: &Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(active))
+    }
+}
+
+impl Drop for Slot {
+    /// Frees the slot.
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Serves `stream`, accepted at `accepted`, on a bounded thread; when no
 /// thread can be created the connection is refused with the typed busy reply
 /// instead of being dropped.
@@ -1086,16 +1126,14 @@ fn spawn_connection(stream: UnixStream, accepted: Instant, state: &Arc<ChannelSt
         refuse_busy(stream, state);
         return;
     };
-    state.active.fetch_add(1, Ordering::SeqCst);
+    let slot = Slot::take(&state.active);
     let connection_state = Arc::clone(state);
     let spawned = std::thread::Builder::new()
         .name("bridge-adapter-conn".into())
         .spawn(move || {
-            serve(stream, accepted, &connection_state);
-            connection_state.active.fetch_sub(1, Ordering::SeqCst);
+            serve(stream, accepted, &connection_state, slot);
         });
     if spawned.is_err() {
-        state.active.fetch_sub(1, Ordering::SeqCst);
         refuse_busy(spare, state);
     }
 }
@@ -1270,7 +1308,9 @@ fn write_counted(writer: &mut impl Write, bytes: &[u8]) -> Result<(), usize> {
 /// Serves one protected connection, accepted at `accepted` (a pull plan's
 /// budget counts from there). Native observation reads bypass executable
 /// digest refresh so authorization precedes registry access and reads stay pure.
-fn serve(stream: UnixStream, accepted: Instant, state: &ChannelState) {
+/// `slot` is held until the connection is served; a registered session gives it
+/// back earlier.
+fn serve(stream: UnixStream, accepted: Instant, state: &ChannelState, slot: Slot) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     // A failure here is the server's own (or the peer already left): the typed
@@ -1360,6 +1400,18 @@ fn serve(stream: UnixStream, accepted: Instant, state: &ChannelState) {
                 .as_ref()
                 .and_then(|request| pull::ask_of(request, accepted));
             serve_hook(peer, harness, payload, ask, state, &mut reader, &mut writer);
+        }
+        ChannelRequest::SessionOffer {
+            v,
+            harness,
+            producer_uid,
+            producers,
+        } => {
+            let answer = supervised::offer(peer, state, v, harness, producer_uid, &producers);
+            let _ = write_response(&mut writer, &answer);
+        }
+        ChannelRequest::SessionRegister(request) => {
+            supervised::serve(&request, state, slot, &mut reader, &mut writer);
         }
         ChannelRequest::PullComplete { .. } => {
             let _ = write_response(

@@ -1061,6 +1061,9 @@ pub enum CoreError {
     /// transient hold: the producer keeps its intent and its own compatible
     /// route, and nothing was accepted.
     Unsupported(String),
+    /// The recipient's live registration accepts only other producers. Nothing
+    /// was accepted.
+    Restricted(String),
     /// The database was busy, locked or out of space; the transaction was
     /// rolled back and changed nothing, so the operation may be retried with
     /// the same key. An I/O failure during COMMIT is reported as
@@ -1095,6 +1098,7 @@ impl fmt::Display for CoreError {
             }
             CoreError::Fence(detail) => write!(f, "dispatch fence refused: {detail}"),
             CoreError::Unsupported(detail) => write!(f, "unsupported: {detail}"),
+            CoreError::Restricted(detail) => write!(f, "recipient is restricted: {detail}"),
             CoreError::Busy(detail) => write!(f, "storage busy: {detail}"),
             CoreError::Integrity(detail) => write!(f, "storage integrity violation: {detail}"),
             CoreError::Storage(error) => write!(f, "storage failure: {error}"),

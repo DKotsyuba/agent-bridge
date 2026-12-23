@@ -264,6 +264,84 @@ again after 1 second, then after twice as long each time, up to 60 seconds. It
 uses none of the event's retry budget, so `PostToolUse` or idle delivery can
 still take the message.
 
+### Supervised sessions
+
+A harness that runs without Bridge hooks and without an owner locator in its
+environment can still receive messages through its owner. The owner registers
+the session itself, on the native channel. Nothing enters the harness: no hook,
+tool, file or environment variable.
+
+All messages are one JSON line. The owner first asks, before it starts a harness,
+whether this Bridge can serve such a session:
+
+```json
+{"op":"session_offer","v":1,"harness":"Codex","producer_uid":1000,"producers":["example-producer"]}
+```
+
+`{"result":"ok"}` means yes. Every other answer means no; an earlier release
+answers `refused` with `malformed channel request`. When the harness runs and its
+session is known, the owner opens a connection and registers:
+
+```json
+{"op":"session_register","v":1,"harness":"Codex","session_id":"s-1","store":"/abs/codex-home","native_pid":4242,"native_start_time":1760000000,"owner_socket":"/abs/private/o.sock","features":["active_v1"],"producer_uid":1000,"producers":["example-producer"],"turn":"running"}
+```
+
+`harness` is `Codex`, `ClaudeCode` or `OpenCode`, or the id of a harness profile.
+`features` holds the values of `BRIDGE_NATIVE_OWNER_FEATURES`. `turn` is `running`
+or `idle`. After `{"result":"ok"}` the connection stays open and carries only
+changes, which get no answer:
+
+```json
+{"op":"session_turn","turn":"idle"}
+```
+
+**Checks.** Registration needs what the owner route needs, taken from the
+connected peer: the same user, the exact direct parent of the harness, a trusted
+loaded executable. The harness must match an enabled profile with message
+delivery, run its current executable and use the named private store. The socket
+must be private and served by the same owner. Bridge repeats all of it before each
+attempt and at each hand-off, so a registration is never authority by itself. A
+session that belongs to another live harness, or to another store, is refused.
+
+**Producers.** `producers` names the 1 to 8 publishers the session accepts, all of
+the account `producer_uid`; the standalone daemon accepts only its own account.
+Bridge refuses a new event of any other publisher before acceptance, as
+`forbidden` with the reason `recipient_restricted`. It also
+leaves other publishers out of every selection for the session, on the message
+and on the hook path, which covers an event accepted while no registration
+existed. Such an event stays queued under the address's ordinary rules: it can be
+selected later if the session has Bridge hooks and no registration at that moment.
+
+**State.** A registration lives in memory and belongs to its connection. End of
+file, a malformed line or a Bridge restart removes it. While it exists it decides
+the lifecycle, socket and features of the address; hooks of the same harness do
+not change them. The inject capability is that of the harness's own hooks. Hook
+bindings and their route journal stay as they are.
+
+**Races.**
+
+- *Turn state is late.* The owner checks its own state again before the native
+  write and answers `not_idle` or `finished`. An urgent message is accepted in both
+  states, so a late change only delays other work.
+- *The owner reconnects before Bridge saw the old connection end.* The newer
+  registration of the same harness replaces the older one, whose end then removes
+  nothing.
+- *A hook of the same harness renews the endpoint epoch.* The registration
+  follows the new epoch, and a registration takes over the epoch of a live
+  binding of its harness, so neither fences the other.
+- *The registration ends or changes during an attempt.* The snapshot is compared
+  again immediately before the first byte; a change is known-unsent.
+- *Bridge restarts.* The owner registers again. Until then the session is
+  unknown, or has only the binding of its own hooks. Events wait in custody.
+- *A producer publishes before the registration or while Bridge restarts.* The
+  event is accepted for an unknown recipient. Selection leaves an event of another
+  producer out as long as a registration exists; see **Producers**.
+
+Registrations do not use the serving slots of the channel. At most 256 exist at
+once; a further one gets the typed `capacity_exhausted` refusal. In the Linux
+system service the owner registers with the worker of its own account, and the
+coordinator carries the producer list to every account's store.
+
 ### Owner identity
 
 The current owner peer must be the native process's exact direct parent with

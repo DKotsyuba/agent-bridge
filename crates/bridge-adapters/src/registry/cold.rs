@@ -362,6 +362,7 @@ mod tests {
             wake: None,
             pending: false,
             role: None,
+            supervised: None,
         };
         binding.wake = Some(gateway::read_stamp(&binding, uid).unwrap());
         let candidate = MessageCandidate {

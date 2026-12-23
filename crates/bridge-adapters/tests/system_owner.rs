@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use bridge_core::Harness;
 use bridge_protocol::{Destination, Metadata, Mode, Payload, Policy, PublishParams, Secret};
-use bridge_sdk::{Client, Config};
+use bridge_sdk::{Client, ClientError, Config};
 use serde_json::{Value, json};
 
 use crate::common::{Harnessed, eventually, hook};
@@ -88,6 +88,17 @@ fn looked_at(native: &mut Harnessed) {
 
 /// Publishes one message from the account `from` to the session of `to`.
 fn publish(from: &Account, to: &Account, event: &str, urgent: bool, scope: Option<&str>) {
+    offer(from, to, event, urgent, scope).unwrap();
+}
+
+/// Like [`publish`], with Bridge's refusal as the error.
+fn offer(
+    from: &Account,
+    to: &Account,
+    event: &str,
+    urgent: bool,
+    scope: Option<&str>,
+) -> Result<(), ClientError> {
     let socket = from.state().join("core.sock");
     let config = Config::new(
         &socket,
@@ -113,7 +124,7 @@ fn publish(from: &Account, to: &Account, event: &str, urgent: bool, scope: Optio
     Client::new(config.unwrap())
         .unwrap()
         .publish(event, params)
-        .unwrap();
+        .map(drop)
 }
 
 /// Waits until the publishing account stores `state` after one attempt.
@@ -196,6 +207,55 @@ fn an_urgent_message_enters_a_running_turn_of_another_account_once() {
         }
         assert_eq!(frames(&mut natives[source]).len(), other);
     }
+}
+
+/// Registers the hookless session of `to` in a running turn for one publisher of
+/// the account `uid`.
+fn register(unit: &Unit, native: &mut Harnessed, to: &Account, uid: u32, publisher: &str) {
+    let pid = native.cmd(json!({"cmd": "owner_log"}))["harness_pid"].clone();
+    let pid = u32::try_from(pid.as_u64().unwrap()).unwrap();
+    let line = json!({
+        "op": "session_register", "v": 1, "harness": to.harness,
+        "session_id": SESSION, "store": to.store(), "native_pid": pid,
+        "native_start_time": bridge_adapters::os::process_facts(pid).unwrap().start_time,
+        "owner_socket": to.home.join("owner/o.sock"), "features": ["active_v1"],
+        "producer_uid": uid, "producers": [publisher], "turn": "running",
+    });
+    let open = json!({"cmd": "session_open", "channel": to.channel(), "line": line});
+    assert_eq!(native.cmd(open), json!({"result": "ok"}), "{}", unit.log());
+}
+
+/// Checks that Bridge takes no event of `from` for the restricted session of `to`.
+fn refused(from: &Account, to: &Account) {
+    let refused = offer(from, to, "refused", true, None).unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("recipient_restricted"),
+        "{refused:?}"
+    );
+}
+
+/// The owner of a harness without hooks registers its session with its own
+/// account's worker and names one publisher of the other account. Only that
+/// publisher reaches the session: neither one of the session's own account nor one
+/// of the same name in another account does.
+#[test]
+fn a_registered_session_takes_only_the_named_accounts_producer() {
+    let unit = Unit::start_messaging(HARNESSES);
+    let [from, to] = &unit.accounts;
+    let mut native = Harnessed::start_hidden(to.harness, &to.store(), &to.home.join("owner"));
+    script(&mut native, active_receipt(to).0);
+    register(&unit, &mut native, to, from.uid, from.name);
+    publish(from, to, "own", true, None);
+    settled(&unit, from, "own", active_receipt(to).1);
+    refused(to, to);
+
+    // The name of a publisher in the wrong account grants nothing.
+    native.cmd(json!({"cmd": "session_close"}));
+    register(&unit, &mut native, to, from.uid, to.name);
+    refused(to, to);
+    refused(from, to);
+    assert_eq!(copies(&mut native, "refused"), 0);
+    assert_eq!(copies(&mut native, "own"), 1);
 }
 
 /// An owner that does not advertise the feature is treated as before: nothing

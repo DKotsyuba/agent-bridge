@@ -80,7 +80,7 @@ impl Registry {
         &self,
         address: &NativeAddress,
     ) -> Option<ObservationCandidate> {
-        let binding = self.bindings.get(&address.to_canonical_string())?;
+        let binding = self.message_binding(&address.to_canonical_string())?;
         if binding.retired || binding.pending {
             return None;
         }
@@ -95,8 +95,7 @@ impl Registry {
     /// Final pure read fence rejects any intervening binding/policy/disablement
     /// change, including same-epoch lifecycle changes and retirement.
     pub(crate) fn observation_current(&self, snapshot: &ObservationCandidate) -> bool {
-        self.bindings
-            .get(&snapshot.binding.address.to_canonical_string())
+        self.message_binding(&snapshot.binding.address.to_canonical_string())
             == Some(&snapshot.binding)
             && self.policy(snapshot.binding.address.harness) == Some(&snapshot.policy)
             && self

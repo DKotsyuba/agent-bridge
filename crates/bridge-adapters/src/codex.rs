@@ -281,16 +281,9 @@ impl CodexQueueCarrier {
         };
         let route = checked_frontend(
             || {
-                if let Some(socket) = crate::owner::locate(
-                    &self.registry,
-                    binding.harness,
-                    binding.peer_incarnation.as_ref(),
-                )? {
-                    let active_input = self.active_input
-                        && crate::owner::accepts_active_input(
-                            binding.harness,
-                            binding.peer_incarnation.as_ref(),
-                        )?;
+                if let Some(socket) = crate::owner::locate(&self.registry, &binding)? {
+                    let active_input =
+                        self.active_input && crate::owner::accepts_active_input(&binding)?;
                     return if binding.desktop_message_only || candidate.discovered() {
                         Err("a retired recipient cannot use a native owner route".into())
                     } else {
@@ -309,7 +302,8 @@ impl CodexQueueCarrier {
                                     ),
                                 )
                                 .map_err(|_| "target attestation failed")?
-                                .with_active_input(active_input);
+                                .with_active_input(active_input)
+                                .with_producers(attestation.producers().cloned());
                             }
                             Lifecycle::AwaitingInput => {
                                 return Err("native owner is awaiting input".into());

@@ -218,7 +218,11 @@ impl Storage {
                 Err(CoreError::Capacity { .. } | CoreError::Busy(_)) => {
                     tx.execute_batch("ROLLBACK TO feedback_admission; RELEASE feedback_admission")?;
                 }
-                Err(CoreError::Unsupported(_) | CoreError::Conflict { .. }) => {
+                Err(
+                    CoreError::Unsupported(_)
+                    | CoreError::Restricted(_)
+                    | CoreError::Conflict { .. },
+                ) => {
                     tx.execute_batch("ROLLBACK TO feedback_admission; RELEASE feedback_admission")?;
                     tx.execute("UPDATE managed_deliveries SET notice_state='unavailable' WHERE publisher_id=?1 AND event_id=?2",
                         params![publisher,event])?;

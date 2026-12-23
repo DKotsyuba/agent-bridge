@@ -82,6 +82,7 @@ mod observations;
 pub(crate) mod recovery;
 #[cfg(target_os = "linux")]
 mod roles;
+pub(crate) mod supervised;
 pub(crate) use claims::EvidenceClaim;
 #[cfg(target_os = "linux")]
 pub(crate) use cold::episode_digest;
@@ -1321,12 +1322,21 @@ struct Binding {
     /// carrying this field (rows deny unknown fields), like `wake`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     role: Option<ActorRole>,
+    /// Set only on a session its harness's direct parent registered (see
+    /// [`supervised`]); such a binding is kept apart and never journaled.
+    #[serde(skip)]
+    supervised: Option<supervised::Supervision>,
 }
 
 /// Hold reason for a fenced route awaiting its own native hook.
 pub(crate) const WAIT_FOR_HOOK: &str = "waiting for replacement verified hook";
 
 impl Binding {
+    /// The producers a registered session accepts; a hook binding has no limit.
+    fn accepted_producers(&self) -> Option<bridge_core::dispatch::AcceptedProducers> {
+        self.supervised.as_ref().map(|own| own.producers.clone())
+    }
+
     /// Strongest verified physical identity for recipient liveness and I/O.
     fn physical_peer(&self) -> Option<&os::attempt::KernelIncarnation> {
         self.discovered
@@ -1770,6 +1780,9 @@ pub struct RecipientBinding {
     /// whose harness incarnation ended; `harness` is then the gateway, and a
     /// hand-off through it spends the one-shot wake proof.
     pub(crate) gateway: bool,
+    /// The owner of a registered session, used instead of the owner settings in
+    /// the harness environment.
+    pub(crate) supervised: Option<supervised::Supervision>,
 }
 
 /// Owned MESSAGE validation snapshot of a Codex or Claude Code recipient;
@@ -1841,6 +1854,7 @@ impl MessageCandidate {
                 transcript: binding.transcript.clone(),
                 desktop_message_only: false,
                 gateway: false,
+                supervised: binding.supervised.clone(),
             },
         ))
     }
@@ -1975,7 +1989,8 @@ impl MessageCandidate {
                 binding.epoch
             )),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .with_producers(binding.accepted_producers());
         Ok((
             attestation,
             RecipientBinding {
@@ -1987,6 +2002,7 @@ impl MessageCandidate {
                 transcript: binding.transcript.clone(),
                 desktop_message_only: binding.retired && binding.discovered.is_none(),
                 gateway: proven,
+                supervised: binding.supervised.clone(),
             },
         ))
     }
@@ -2254,6 +2270,10 @@ pub struct Registry {
     epoch_floor: u64,
     /// Bindings by canonical address.
     bindings: HashMap<String, Binding>,
+    /// Sessions registered by the direct parent of their harness, in memory only.
+    supervised: HashMap<String, Binding>,
+    /// Registrations admitted since start, the source of their ids.
+    registrations: u64,
     /// Native probe results and monotonic recheck deadlines, scoped to the endpoint epoch.
     #[cfg(target_os = "linux")]
     recovery_probes: HashMap<String, (u64, std::time::Instant, Result<(), String>)>,
@@ -2761,6 +2781,8 @@ impl Registry {
             owner_uid,
             epoch_floor: 0,
             bindings: HashMap::new(),
+            supervised: HashMap::new(),
+            registrations: 0,
             #[cfg(target_os = "linux")]
             recovery_probes: HashMap::new(),
             journal: None,
@@ -3802,6 +3824,7 @@ impl Registry {
                 "address belongs to a different native store".into(),
             ));
         }
+        self.admit_beside_session(&key, &matched.store, matched.incarnation)?;
         // Capture the first observed root launch directly, independently of a
         // Pool call. A restored row is not an original hook. Once a process
         // has been observed without an original root capture, no later hook
@@ -3980,6 +4003,8 @@ impl Registry {
             }
         };
         if renewed {
+            let registered = self.supervised.get(&key).map(|session| session.epoch);
+            let previous_epoch = previous_epoch.max(registered);
             let epoch = next_epoch(self.epoch_floor, previous_epoch, now_ms)
                 .map_err(CorrelationError::Unavailable)?;
             self.evict_bindings();
@@ -4020,6 +4045,7 @@ impl Registry {
                     wake: None,
                     pending: false,
                     role: (harness == Harness::OPENCODE).then_some(role),
+                    supervised: None,
                 },
             );
         } else if let Some(binding) = self.bindings.get_mut(&key)
@@ -4142,6 +4168,14 @@ impl Registry {
             }
             return Err(CorrelationError::Unavailable(error));
         }
+        // Both name one endpoint with one set of capabilities in custody, and core
+        // fences the lower epoch. The hook's own attestations below keep the
+        // registration's producer limit.
+        let producers = self.supervised.get_mut(&key).and_then(|session| {
+            session.epoch = session.epoch.max(binding.epoch);
+            session.capabilities.inject = binding.capabilities.inject && !binding.retired;
+            session.accepted_producers()
+        });
 
         let mut token = None;
         if kind == HookKind::PreToolUse
@@ -4197,7 +4231,8 @@ impl Registry {
                     binding.capabilities,
                     proof_ref("binding"),
                 )
-                .map_err(|error| CorrelationError::NotEvidence(error.to_string()))?,
+                .map_err(|error| CorrelationError::NotEvidence(error.to_string()))?
+                .with_producers(producers.clone()),
             )
         } else {
             None
@@ -4220,7 +4255,8 @@ impl Registry {
                     proof_ref(kind.as_str()),
                 )
                 .map_err(|error| CorrelationError::NotEvidence(error.to_string()))?
-                .with_multi_event_frames(harness.is_built_in()),
+                .with_multi_event_frames(harness.is_built_in())
+                .with_producers(producers),
             )
         } else {
             None
@@ -4290,6 +4326,7 @@ impl Registry {
             wake: None,
             pending: false,
             role: None,
+            supervised: None,
         };
         self.bindings.insert(address.to_canonical_string(), binding);
     }
@@ -4747,8 +4784,7 @@ impl Registry {
         address: &NativeAddress,
     ) -> Result<MessageCandidate, String> {
         let binding = self
-            .bindings
-            .get(&address.to_canonical_string())
+            .message_binding(&address.to_canonical_string())
             .ok_or("no message binding")?;
         if binding.discovered.is_some() && !self.native_discovery_enabled() {
             return Err(WAIT_FOR_HOOK.into());
@@ -4805,6 +4841,7 @@ impl Registry {
             .get(&address.to_canonical_string())
             .ok_or("no message binding")?;
         if self.message_disabled.contains(&address.harness)
+            || self.is_supervised(address)
             || binding.pending
             || binding.discovered.is_some()
             || address.harness != Harness::CODEX
@@ -4837,9 +4874,7 @@ impl Registry {
         if self
             .message_disabled
             .contains(&candidate.binding.address.harness)
-            || self
-                .bindings
-                .get(&candidate.binding.address.to_canonical_string())
+            || self.message_binding(&candidate.binding.address.to_canonical_string())
                 != Some(&candidate.binding)
         {
             return Err("message binding changed during validation".into());
@@ -4858,8 +4893,7 @@ impl Registry {
         address: &NativeAddress,
     ) -> Result<(Attestation, RecipientBinding), String> {
         let binding = self
-            .bindings
-            .get(&address.to_canonical_string())
+            .message_binding(&address.to_canonical_string())
             .ok_or_else(|| {
                 "no attested binding for this recipient (unknown, not inactive)".to_string()
             })?;
@@ -4884,7 +4918,8 @@ impl Registry {
                 binding.harness.0, binding.harness.1, binding.version, binding.epoch
             )),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .with_producers(binding.accepted_producers());
         Ok((
             attestation,
             RecipientBinding {
@@ -4896,6 +4931,7 @@ impl Registry {
                 transcript: binding.transcript.clone(),
                 desktop_message_only: false,
                 gateway: false,
+                supervised: binding.supervised.clone(),
             },
         ))
     }
@@ -5306,6 +5342,7 @@ mod tests {
             wake: None,
             pending: false,
             role: None,
+            supervised: None,
         };
         let candidate = MessageCandidate {
             binding: binding.clone(),
@@ -5854,6 +5891,7 @@ mod tests {
             wake: None,
             pending: false,
             role: None,
+            supervised: None,
         };
         let old_bytes = serde_json::to_vec(&RouteSnapshot {
             schema: 1,
@@ -6519,6 +6557,7 @@ mod tests {
             wake: None,
             pending: false,
             role: None,
+            supervised: None,
         }
     }
 
@@ -7268,6 +7307,7 @@ mod tests {
                 wake: None,
                 pending: false,
                 role: None,
+                supervised: None,
             },
             policy: HarnessPolicy {
                 harness: Harness::CLAUDE_CODE,

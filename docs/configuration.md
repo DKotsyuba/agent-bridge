@@ -525,6 +525,10 @@ loaded (on Linux the same identity through `/proc/<pid>/exe`, on a mount that de
 running executable; off Linux the earlier start-second comparison). No owner path or digest is configured, and no enrollment exists; an
 `owner_relays` entry from an earlier release is ignored and authorizes nothing.
 
+- An owner whose harness has no Bridge hooks and no locator in its environment can
+  [register the session](linux-native-owner.md#supervised-sessions) on the native
+  channel and name the only publishers it accepts. This needs no setting beyond a
+  harness profile with `message = true` and a grant for each of these publishers.
 - Codex and Claude without an owner keep their legacy routes. OpenCode has no
   legacy carrier: messages (`opencode_input`) require the owner and the first-party
   lifecycle plugin; context goes through that [plugin](#opencode-context). Configure

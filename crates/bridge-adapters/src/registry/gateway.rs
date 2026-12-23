@@ -664,6 +664,7 @@ impl MessageCandidate {
                 transcript: binding.transcript.clone(),
                 desktop_message_only: true,
                 gateway: true,
+                supervised: None,
             },
         ))
     }
@@ -921,6 +922,7 @@ mod tests {
             wake: None,
             pending: false,
             role: None,
+            supervised: None,
         }
     }
 

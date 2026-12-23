@@ -22,7 +22,8 @@ pub(crate) fn recover(registry: &Mutex<Registry>, address: &NativeAddress) -> Re
     let key = address.to_canonical_string();
     let candidate = {
         let registry = lock_registry(registry);
-        if !registry.native_discovery_enabled() {
+        // A registration names its live harness itself.
+        if !registry.native_discovery_enabled() || registry.is_supervised(address) {
             return Ok(());
         }
         let Some(binding) = registry.bindings.get(&key) else {

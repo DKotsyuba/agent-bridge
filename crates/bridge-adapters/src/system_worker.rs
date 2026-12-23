@@ -35,7 +35,10 @@ use crate::system_link::{Incoming, Link};
 use bridge_core::framing::RecipientNote;
 
 /// Bounded simultaneous incoming operations, including startup and delivery.
-const MAX_HANDLERS: usize = 32;
+///
+/// Equals the coordinator's job limit, so that a slow worker is not lost only
+/// because other accounts are busy.
+const MAX_HANDLERS: usize = 64;
 /// Initial state, before the coordinator installs its epoch floor.
 const PREPARED: u8 = 0;
 /// Starting the native channel and relay.
@@ -136,6 +139,7 @@ fn facts(attestation: &Attestation, note: Option<&RecipientNote>) -> BindingFact
         multi_event_frames: attestation.multi_event_frames(),
         active_input: attestation.active_input(),
         recipient_note_bytes: note.map_or(0, RecipientNote::framed_bytes),
+        producers: attestation.producers().cloned(),
     }
 }
 
@@ -153,6 +157,7 @@ fn verified(binding: &BindingFacts) -> Result<Attestation, &'static str> {
         attestation
             .with_multi_event_frames(binding.multi_event_frames)
             .with_active_input(binding.active_input)
+            .with_producers(binding.producers.clone())
     })
     .map_err(|_| "invalid binding")
 }
@@ -367,6 +372,11 @@ impl RemoteDelivery {
 }
 
 impl DeliverySink for RemoteDelivery {
+    /// The coordinator routes events of every configured account.
+    fn other_accounts(&self) -> bool {
+        true
+    }
+
     /// Waits until the parent has installed the binding in the source stores.
     fn observe_binding(&self, attestation: &Attestation, now_ms: u64) -> Result<(), String> {
         let deadline = Instant::now() + crate::system::BINDING_TIMEOUT;

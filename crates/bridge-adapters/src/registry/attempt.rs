@@ -3138,6 +3138,7 @@ mod tests {
             wake: None,
             pending: false,
             role: None,
+            supervised: None,
         };
         assert_eq!(
             managed_binding_decision(Some(&binding), &identity).unwrap(),
