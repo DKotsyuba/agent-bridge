@@ -204,6 +204,7 @@ impl Registry {
     }
 
     /// Whether the direct parent of its harness registered this session.
+    #[cfg(target_os = "linux")]
     pub(crate) fn is_supervised(&self, address: &NativeAddress) -> bool {
         self.supervised.contains_key(&address.to_canonical_string())
     }
