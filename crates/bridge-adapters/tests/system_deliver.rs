@@ -13,6 +13,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::JoinHandle;
@@ -37,7 +38,7 @@ fn exact_test(name: &str) -> String {
 }
 
 /// Writes one owned file with `mode`.
-fn write(path: &Path, text: &str, mode: u32) {
+pub(crate) fn write(path: &Path, text: &str, mode: u32) {
     std::fs::write(path, text).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
@@ -89,6 +90,10 @@ fn system_deliver_relay_process() {
     };
     let parent = std::os::unix::process::parent_id();
     let _ = std::fs::remove_file(&socket);
+    // A one-time delay past the worker's readiness bound, when a test asks for it.
+    if std::fs::remove_file(Path::new(&socket).with_extension("slow")).is_ok() {
+        std::thread::sleep(Duration::from_secs(6));
+    }
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     while std::os::unix::process::parent_id() == parent {
@@ -338,7 +343,7 @@ sha256 = "{digest}"
     }
 
     /// Publishes one Inject event from this account to the session of `to`.
-    fn publish(&self, event: &str, to: &Account, text: &str) {
+    pub(crate) fn publish(&self, event: &str, to: &Account, text: &str) {
         let state = self.state();
         let output = Command::new(fixture_exe())
             .arg("publish")
@@ -499,8 +504,6 @@ pub(crate) struct Unit {
     pub(crate) accounts: [Account; 2],
     /// The coordinator; `None` while the unit is down.
     coordinator: Option<FixtureCoordinator>,
-    /// One worker per account, in order.
-    workers: Vec<ChildGuard>,
     /// Current service generation.
     generation: u64,
 }
@@ -537,61 +540,83 @@ impl Unit {
             root,
             accounts,
             coordinator: None,
-            workers: Vec::new(),
             generation: 0,
         };
         unit.up();
         unit
     }
 
-    /// Starts one new generation of workers and coordinator over the same files.
+    /// Starts one new generation over the same files, or waits for the accounts
+    /// a running one is replacing.
     pub(crate) fn up(&mut self) {
+        self.up_while(|_| {});
+    }
+
+    /// Like [`Unit::up`]; `during` runs beside a new start with the PIDs of its
+    /// first workers.
+    pub(crate) fn up_while(&mut self, during: impl FnOnce(&[u32])) {
+        if self.coordinator.is_none() {
+            self.start_generation();
+            let unit = self.coordinator.as_ref().unwrap();
+            let pids = || {
+                self.accounts
+                    .each_ref()
+                    .map(|account| unit.pid(account.uid))
+            };
+            assert!(eventually(10_000, || pids().iter().all(|&pid| pid != 0)));
+            during(&pids());
+        }
+        assert!(eventually(60_000, || self.ready()), "{}", self.log());
+    }
+
+    /// Starts the coordinator, whose supervisors start one worker per account.
+    fn start_generation(&mut self) {
         self.generation += 1;
+        let generation = self.generation;
         let log = std::fs::File::options()
             .create(true)
             .append(true)
             .open(self.root.0.join("unit.log"))
             .unwrap();
-        let mut ends = Vec::new();
-        for account in &self.accounts {
-            let (coordinator, worker) = UnixStream::pair().unwrap();
+        let accounts = self.accounts.iter().map(|account| {
             let state = account.state();
-            let mut command = ChildGuard::command(std::env::current_exe().unwrap());
-            command
-                .args(["--exact", &exact_test("system_deliver_worker_process")])
-                .arg("--nocapture")
-                .env("HOME", &account.home)
-                .env(
-                    "BRIDGE_SYSTEM_TEST_WORKER",
-                    json!({
-                        "daemon": state.join("daemon.toml"),
-                        "interfaces": state.join("interfaces.toml"),
-                        "database": state.join("db"),
-                        "generation": self.generation,
-                    })
-                    .to_string(),
-                )
-                .stdin(Stdio::from(OwnedFd::from(worker)))
-                .stdout(Stdio::null())
-                .stderr(log.try_clone().unwrap());
-            self.workers.push(ChildGuard::spawn(command));
-            ends.push(FixtureAccount {
+            let home = account.home.clone();
+            let log = log.try_clone().unwrap();
+            let arguments = json!({
+                "daemon": state.join("daemon.toml"),
+                "interfaces": state.join("interfaces.toml"),
+                "database": state.join("db"),
+                "generation": generation,
+            });
+            let launch = move || {
+                let (coordinator, worker) = UnixStream::pair().unwrap();
+                let mut command = ChildGuard::command(std::env::current_exe().unwrap());
+                command
+                    .args(["--exact", &exact_test("system_deliver_worker_process")])
+                    .arg("--nocapture")
+                    .env("HOME", &home)
+                    .env("BRIDGE_SYSTEM_TEST_WORKER", arguments.to_string())
+                    .stdin(Stdio::from(OwnedFd::from(worker)))
+                    .stdout(Stdio::null())
+                    .stderr(log.try_clone().unwrap())
+                    .process_group(0);
+                (command.spawn().unwrap(), coordinator)
+            };
+            FixtureAccount {
                 uid: account.uid,
                 host: HOST.into(),
                 harness: account.harness.as_str().into(),
                 namespace: account.name.into(),
-                stream: coordinator,
-            });
-        }
-        let started = FixtureCoordinator::start(self.generation, ends);
-        self.coordinator = Some(started.unwrap_or_else(|error| panic!("{error}: {}", self.log())));
+                launch: Box::new(launch),
+            }
+        });
+        let accounts = accounts.collect();
+        self.coordinator = Some(FixtureCoordinator::start(generation, accounts));
     }
 
-    /// SIGKILLs every worker, then ends the coordinator, as a dying unit does.
-    /// Returns once their relays are gone too, as systemd does before a restart:
-    /// a next worker that reaches an old relay refuses to start.
+    /// SIGKILLs every worker with its relay and ends the coordinator, as a dying
+    /// unit does.
     pub(crate) fn kill(&mut self) {
-        self.workers.clear();
         self.coordinator = None;
         for account in &self.accounts {
             let relay = account.state().join("relay.sock");
@@ -604,16 +629,49 @@ impl Unit {
         self.cut_link_of(0);
     }
 
-    /// Closes the link of one account, then waits for the generation to end:
-    /// the coordinator fails and every worker exits by itself.
+    /// Closes the link of one account and waits until its worker is gone. The
+    /// service and the other account's worker stay.
     pub(crate) fn cut_link_of(&mut self, index: usize) {
-        let coordinator = self.coordinator.take().unwrap();
+        let before = [0, 1].map(|index| self.pid(index));
+        let coordinator = self.coordinator.as_ref().unwrap();
         coordinator.disconnect(self.accounts[index].uid);
-        assert!(eventually(10_000, || coordinator.failed()));
-        for worker in &mut self.workers {
-            assert!(eventually(10_000, || worker.try_wait().unwrap().is_some()));
-        }
-        self.workers.clear();
+        assert!(eventually(10_000, || self.pid(index) != before[index]));
+        assert_eq!(self.pid(1 - index), before[1 - index], "{}", self.log());
+        assert!(!self.failed());
+    }
+
+    /// Stops the unit in order, as systemd does.
+    pub(crate) fn stop(&mut self) -> Result<(), String> {
+        self.coordinator.take().unwrap().stop()
+    }
+
+    /// Whether the whole service has failed.
+    pub(crate) fn failed(&self) -> bool {
+        self.coordinator.as_ref().unwrap().failed()
+    }
+
+    /// Whether every account serves.
+    pub(crate) fn ready(&self) -> bool {
+        self.coordinator.as_ref().unwrap().ready()
+    }
+
+    /// Whether one account serves.
+    pub(crate) fn serving(&self, index: usize) -> bool {
+        let coordinator = self.coordinator.as_ref().unwrap();
+        coordinator.serving(self.accounts[index].uid)
+    }
+
+    /// The current or last worker process of one account.
+    pub(crate) fn pid(&self, index: usize) -> u32 {
+        let coordinator = self.coordinator.as_ref().unwrap();
+        coordinator.pid(self.accounts[index].uid)
+    }
+
+    /// Sends `signal` to the worker process of one account.
+    pub(crate) fn signal(&self, index: usize, signal: &str) {
+        let pid = self.pid(index).to_string();
+        let status = Command::new("/bin/kill").args([signal, &pid]).status();
+        assert!(status.unwrap().success());
     }
 
     /// Everything the workers logged.
@@ -843,7 +901,7 @@ fn a_fence_before_completion_delivers_nothing() {
     unit.accounts[1].publish("push", &unit.accounts[0], "PUSH");
     let running = unit.accounts[0].exchange(harness, "fenced", json!({"hold": "plan"}));
     running.held();
-    unit.coordinator.as_ref().unwrap().quiesce().unwrap();
+    assert!(unit.coordinator.as_ref().unwrap().quiesce());
     let (mut harness, result) = running.finish();
     assert_eq!(result["second"]["result"], "ok", "{result}");
     assert!(unit.accounts[0].cookies(&unit.accounts[0]).is_empty());

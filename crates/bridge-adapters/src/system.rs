@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ use crate::system_link::{Incoming, Link};
 /// The real coordinator and worker for tests that cannot start as root.
 #[cfg(feature = "test-fixtures")]
 pub mod fixture;
+mod supervise;
 
 /// One root-approved native namespace served by exactly one account.
 #[derive(Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -228,14 +229,41 @@ fn run_system_inner(arguments: &[String]) -> Result<(), String> {
     coordinate(config, scopes)
 }
 
-/// Bound ordinary calls independently from native hand-off and startup.
-const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound of one ordinary call or binding step of one account. A call waits for
+/// synced commits queued before it, each of which can take a second on a
+/// saturated disk. A dead worker is noticed at once by its closed connection, so
+/// this bound only finds a hung one.
+const RPC_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bound of each phase of an orderly stop.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound of the drain of admitted jobs during an orderly stop.
+const STOP_DRAIN: Duration = Duration::from_secs(45);
 /// The caller's hook deadline is three seconds; leave time for the response.
 const HOOK_TIMEOUT: Duration = Duration::from_millis(2400);
 /// A native hand-off can wait for its own receipt deadline.
 const SEND_TIMEOUT: Duration = Duration::from_secs(65);
+/// A binding waits for an earlier one of its session and for a hook that still
+/// confirms its frames (at most 30 seconds and a commit).
+const BINDING_WAIT: Duration = Duration::from_secs(120);
+/// Bound of a worker's whole binding request. It only guards against a wedged
+/// coordinator, which bounds every step itself; a lost link ends it at once.
+pub(crate) const BINDING_TIMEOUT: Duration = Duration::from_secs(600);
+/// Hook drains that may wait for one source at a time. Further hooks skip it,
+/// so one slow account cannot take all coordinator jobs.
+const MAX_SOURCE_DRAINS: usize = 4;
 /// All coordinator request handlers and background jobs share this bound.
 const MAX_JOBS: usize = 64;
+/// Requests of one account that run at a time. Its further bindings wait and its
+/// further hook drains get no frames, so one account cannot take all jobs.
+const PEER_JOBS: usize = 12;
+/// Accounts' requests start only below this number of jobs. The rest stays free
+/// for confirmations, on which a waiting binding can depend.
+const REQUEST_JOBS: usize = MAX_JOBS * 3 / 4;
+/// A worker has at most this many calls open (its link's own bound).
+const MAX_WAITING: usize = 64;
+/// Endpoint epochs follow the clock in Unix milliseconds. One further ahead than
+/// a day is wrong and would raise the epoch of every other account.
+const MAX_EPOCH_LEAD_MS: u64 = 24 * 60 * 60 * 1000;
 /// Retain delayed evidence without allowing an unbounded in-memory index.
 const MAX_TICKETS: usize = 4096;
 
@@ -251,6 +279,11 @@ enum TicketUpdate {
     },
 }
 
+/// Whether an endpoint epoch can come from a clock close to this one.
+fn plausible_epoch(epoch: u64) -> bool {
+    epoch <= current_unix_millis().saturating_add(MAX_EPOCH_LEAD_MS)
+}
+
 /// Source ownership and the entire immutable fence of a possible hand-off.
 struct Ticket {
     source: u32,
@@ -258,9 +291,85 @@ struct Ticket {
     fence: AttemptFence,
     initial: bool,
     processing: bool,
+    /// The target's worker is gone; only what it already reported is recorded.
+    retired: bool,
     callback_open: bool,
     updates: VecDeque<TicketUpdate>,
     hook: Option<(NativeAddress, u64)>,
+}
+
+/// How far one account's current worker has come.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// No usable worker.
+    Down,
+    /// Its store takes bindings, but it admits and delivers nothing.
+    Prepared,
+    /// It passed every startup phase.
+    Serving,
+}
+
+/// One account's worker as the coordinator sees it.
+struct Worker {
+    /// Progress of the current worker.
+    stage: Stage,
+    /// Process of the current worker, 0 before the first start.
+    pid: u32,
+    /// Relay of the serving worker, else 0.
+    relay_pid: u32,
+    /// Latest bindings its store has not confirmed; at most one per address.
+    owed: HashMap<NativeAddress, BindingFacts>,
+}
+
+/// The replaceable connection of one account and why it was lost.
+struct Slot {
+    /// Connection of the current worker.
+    link: Mutex<Option<Link>>,
+    /// First known cause of the current loss.
+    fault: Mutex<Option<String>>,
+    /// Running requests of this account, at most [`PEER_JOBS`].
+    requests: AtomicUsize,
+}
+
+impl Slot {
+    /// A slot for an account whose worker has not started.
+    fn new() -> Self {
+        Self {
+            link: Mutex::new(None),
+            fault: Mutex::new(None),
+            requests: AtomicUsize::new(0),
+        }
+    }
+
+    /// The current connection, also once it is closed.
+    fn get(&self) -> Option<Link> {
+        self.link.lock().ok()?.clone()
+    }
+
+    /// Closes the current connection only.
+    fn close(&self) {
+        if let Some(link) = self.get() {
+            link.close();
+        }
+    }
+
+    /// Consumes the current connection's coalesced hint.
+    fn take_work_hint(&self) -> bool {
+        self.get().is_some_and(|link| link.take_work_hint())
+    }
+
+    /// Keeps the first cause; later ones follow from it.
+    fn note(&self, fault: String) {
+        if let Ok(mut current) = self.fault.lock() {
+            current.get_or_insert(fault);
+        }
+    }
+
+    /// Consumes the cause of the current loss.
+    fn take_fault(&self) -> String {
+        let fault = self.fault.lock().ok().and_then(|mut fault| fault.take());
+        fault.unwrap_or_else(|| "worker closed its connection".into())
+    }
 }
 
 /// Short-held coordinator state; no lock is retained during a worker RPC.
@@ -277,9 +386,37 @@ struct CoordinatorState {
     turns: HashMap<NativeAddress, u32>,
     tickets: HashMap<u64, Ticket>,
     next_ticket: u64,
+    /// Every configured account.
+    workers: BTreeMap<u32, Worker>,
+    /// Unanswered hook drains per source.
+    draining: HashMap<u32, usize>,
+    /// Newest endpoint epoch announced per recipient (bounded like `turns`).
+    newest: HashMap<NativeAddress, u64>,
+    /// Accounts whose first preparation has neither succeeded nor failed.
+    first_round: HashSet<u32>,
 }
 
 impl CoordinatorState {
+    /// Frees a recipient once no hook ticket of it is left.
+    fn release_hook(&mut self, address: &NativeAddress) {
+        let held = self.tickets.values().any(|ticket| {
+            let hook = ticket.hook.as_ref();
+            hook.is_some_and(|(pending, _)| pending == address)
+        });
+        if !held {
+            self.busy.remove(address);
+        }
+    }
+
+    /// Removes one ticket and, with the last one of a hook, its permit.
+    fn drop_ticket(&mut self, ticket: u64) -> Option<Ticket> {
+        let entry = self.tickets.remove(&ticket)?;
+        if let Some((address, _)) = &entry.hook {
+            self.release_hook(address);
+        }
+        Some(entry)
+    }
+
     /// Claims a bounded source poll when the work window is empty.
     fn take_poll(&mut self, uid: u32, periodic: bool) -> Option<Option<NativeAddress>> {
         if (periodic || self.work_hints.contains(&uid))
@@ -297,28 +434,31 @@ impl CoordinatorState {
 /// Shared immutable peer mapping and bounded, separately locked state.
 struct Coordinator {
     scopes: BTreeMap<Scope, u32>,
-    links: BTreeMap<u32, Link>,
+    links: BTreeMap<u32, Slot>,
     state: Mutex<CoordinatorState>,
     changed: Condvar,
     /// Scheduler thread, whose park token coalesces wakeups.
     scheduler: OnceLock<std::thread::Thread>,
     fatal: AtomicBool,
     active: AtomicBool,
-    starting: AtomicBool,
+    /// Highest endpoint epoch any account has reported.
+    epoch: AtomicU64,
     stopping: Arc<AtomicBool>,
     jobs: AtomicUsize,
 }
 
 impl Coordinator {
     /// Fresh state for one generation that has not started its workers yet.
-    fn new(
-        scopes: BTreeMap<Scope, u32>,
-        links: BTreeMap<u32, Link>,
-        stopping: Arc<AtomicBool>,
-    ) -> Self {
+    fn new(scopes: BTreeMap<Scope, u32>, accounts: &[u32], stopping: Arc<AtomicBool>) -> Self {
+        let worker = || Worker {
+            stage: Stage::Down,
+            pid: 0,
+            relay_pid: 0,
+            owed: HashMap::new(),
+        };
         Self {
             scopes,
-            links,
+            links: accounts.iter().map(|&uid| (uid, Slot::new())).collect(),
             state: Mutex::new(CoordinatorState {
                 frozen: HashSet::new(),
                 busy: HashMap::new(),
@@ -331,22 +471,228 @@ impl Coordinator {
                 turns: HashMap::new(),
                 tickets: HashMap::new(),
                 next_ticket: 1,
+                workers: accounts.iter().map(|&uid| (uid, worker())).collect(),
+                draining: HashMap::new(),
+                newest: HashMap::new(),
+                first_round: accounts.iter().copied().collect(),
             }),
             changed: Condvar::new(),
             scheduler: OnceLock::new(),
             fatal: AtomicBool::new(false),
             active: AtomicBool::new(false),
-            starting: AtomicBool::new(true),
+            epoch: AtomicU64::new(0),
             stopping,
             jobs: AtomicUsize::new(0),
         }
     }
 
-    /// Closes admission after an IPC, protocol or coordinator failure.
+    /// Closes admission after a fault of the coordinator itself, which no
+    /// restart of one account can repair.
     fn fail(&self) {
         self.fatal.store(true, Ordering::SeqCst);
         self.active.store(false, Ordering::SeqCst);
         self.changed.notify_all();
+    }
+
+    /// Whether no worker may be started any more.
+    fn ending(&self) -> bool {
+        self.fatal.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Gives up the current worker of one account; its supervisor replaces it.
+    /// Safe under the state lock.
+    fn lose(&self, uid: u32, reason: &str) {
+        if let Some(slot) = self.links.get(&uid) {
+            slot.note(reason.to_owned());
+            slot.close();
+        }
+        self.changed.notify_all();
+    }
+
+    /// Connects the next worker of one account, still unused.
+    fn install(&self, uid: u32, link: Link, pid: u32) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|_| "state unavailable")?;
+        let worker = state.workers.get_mut(&uid).ok_or("unknown account")?;
+        worker.pid = pid;
+        let slot = &self.links[&uid];
+        *slot.fault.lock().map_err(|_| "state unavailable")? = None;
+        *slot.link.lock().map_err(|_| "state unavailable")? = Some(link.clone());
+        if let Some(scheduler) = self.scheduler.get() {
+            link.set_scheduler(scheduler.clone());
+        }
+        Ok(())
+    }
+
+    /// Admits a worker that passed every startup phase, unless the service is
+    /// ending: a stop addresses only the workers that serve when it begins.
+    fn serve(&self, uid: u32, relay_pid: u32) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|_| "state unavailable")?;
+        if self.ending() {
+            return Err("startup interrupted".into());
+        }
+        let worker = state.workers.get_mut(&uid).ok_or("unknown account")?;
+        worker.stage = Stage::Serving;
+        worker.relay_pid = relay_pid;
+        drop(state);
+        self.wake_scheduler();
+        Ok(())
+    }
+
+    /// Forgets what only the lost worker of `uid` could have settled.
+    ///
+    /// Its unreported attempts stay `invoking` in the source store and become a
+    /// retained unknown outcome at their deadline, exactly as after a service
+    /// restart. A ticket whose report is queued or being recorded stays until
+    /// that is done. Tickets of which `uid` is the source stay: another account's
+    /// worker still owns their hand-off and holds its recipient until it reports.
+    fn retire(&self, uid: u32) {
+        let Ok(mut state) = self.state.lock() else {
+            self.fail();
+            return;
+        };
+        if let Some(worker) = state.workers.get_mut(&uid) {
+            worker.stage = Stage::Down;
+            worker.relay_pid = 0;
+        }
+        state.windows.remove(&uid);
+        let mut dropped = Vec::new();
+        state.tickets.retain(|_, ticket| {
+            if ticket.target != uid {
+                return true;
+            }
+            ticket.retired = true;
+            // An initial ticket is settled by the job that still owns its call.
+            let keep = ticket.processing || ticket.initial;
+            if !keep {
+                dropped.extend(ticket.hook.take().map(|(address, _)| address));
+            }
+            keep
+        });
+        for address in dropped {
+            state.release_hook(&address);
+        }
+        self.changed.notify_all();
+    }
+
+    /// Drops the tickets of a hook reply that its lost worker never confirmed
+    /// to have received, and with them the recipient's permit.
+    fn retire_unanswered(&self, tickets: &[u64]) {
+        let Ok(mut state) = self.state.lock() else {
+            self.fail();
+            return;
+        };
+        for ticket in tickets {
+            state.drop_ticket(*ticket);
+        }
+        self.changed.notify_all();
+    }
+
+    /// Reserves one of the few hook drains that may wait for `source`.
+    fn admit_drain(&self, source: u32) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            self.fail();
+            return false;
+        };
+        let waiting = state.draining.entry(source).or_default();
+        let admitted = *waiting < MAX_SOURCE_DRAINS;
+        *waiting += usize::from(admitted);
+        admitted
+    }
+
+    /// Ends one drain admitted by [`Coordinator::admit_drain`].
+    fn end_drain(&self, source: u32) {
+        match self.state.lock() {
+            Ok(mut state) => {
+                if let Some(waiting) = state.draining.get_mut(&source) {
+                    *waiting = waiting.saturating_sub(1);
+                }
+            }
+            Err(_) => self.fail(),
+        }
+    }
+
+    /// Ends the hand-off of a ticket whose call failed.
+    ///
+    /// Reports that overtook the failure are recorded. Without one the ticket
+    /// stays for reports still queued, until its worker is retired; a hand-off
+    /// that never left has none.
+    fn abandon(&self, ticket: u64, written: bool) {
+        let Ok(mut state) = self.state.lock() else {
+            self.fail();
+            return;
+        };
+        let Some(entry) = state.tickets.get_mut(&ticket) else {
+            return;
+        };
+        entry.initial = false;
+        if !entry.updates.is_empty() {
+            entry.processing = true;
+            drop(state);
+            process_ticket(self, ticket);
+        } else if entry.retired || !written {
+            state.drop_ticket(ticket);
+        }
+    }
+
+    /// The accounts that serve, or that at least take bindings, in UID order.
+    fn accounts_at(&self, serving: bool) -> Vec<u32> {
+        let Ok(state) = self.state.lock() else {
+            self.fail();
+            return Vec::new();
+        };
+        let admitted = |stage| stage == Stage::Serving || (!serving && stage == Stage::Prepared);
+        let workers = state.workers.iter();
+        workers
+            .filter(|(_, worker)| admitted(worker.stage))
+            .map(|(&uid, _)| uid)
+            .collect()
+    }
+
+    /// Whether the account's worker passed every startup phase.
+    fn serving(&self, uid: u32) -> bool {
+        self.accounts_at(true).contains(&uid)
+    }
+
+    /// Marks the first preparation of `uid` as decided.
+    fn passed_first_round(&self, uid: u32) {
+        match self.state.lock() {
+            Ok(mut state) => {
+                state.first_round.remove(&uid);
+            }
+            Err(_) => self.fail(),
+        }
+    }
+
+    /// Whether every account's first preparation is decided.
+    fn first_round_over(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.first_round.is_empty())
+    }
+
+    /// The next binding the store of `uid` lacks. Without one the account takes
+    /// bindings directly from now on, decided under the same lock.
+    fn owed_binding(&self, uid: u32) -> Result<Option<BindingFacts>, String> {
+        let mut state = self.state.lock().map_err(|_| "state unavailable")?;
+        let worker = state.workers.get_mut(&uid).ok_or("unknown account")?;
+        let next = worker.owed.values().next().cloned();
+        if next.is_none() {
+            worker.stage = Stage::Prepared;
+        }
+        Ok(next)
+    }
+
+    /// Records that the store of `uid` answered for this exact binding.
+    fn settle_binding(&self, uid: u32, binding: &BindingFacts) {
+        let Ok(mut state) = self.state.lock() else {
+            self.fail();
+            return;
+        };
+        if let Some(worker) = state.workers.get_mut(&uid)
+            && worker.owed.get(&binding.address) == Some(binding)
+        {
+            worker.owed.remove(&binding.address);
+        }
     }
 
     /// Wakes the scheduler, including signals racing its next park.
@@ -371,6 +717,7 @@ impl Coordinator {
     /// Validates facts against the fixed worker identity before trusting them.
     fn valid_binding(&self, peer: u32, binding: &BindingFacts) -> bool {
         binding.recipient_note_bytes <= bridge_core::framing::MAX_RECIPIENT_NOTE_BYTES
+            && plausible_epoch(binding.endpoint_epoch)
             && self.target(&binding.address) == Some(peer)
             && Attestation::verified(
                 binding.address.clone(),
@@ -385,10 +732,19 @@ impl Coordinator {
 
     /// Reserves one bounded task slot before spawning a thread.
     fn spawn(self: &Arc<Self>, task: impl FnOnce(Arc<Self>) + Send + 'static) -> bool {
+        self.spawn_below(MAX_JOBS, task)
+    }
+
+    /// Like [`Coordinator::spawn`], but only while fewer than `limit` jobs run.
+    fn spawn_below(
+        self: &Arc<Self>,
+        limit: usize,
+        task: impl FnOnce(Arc<Self>) + Send + 'static,
+    ) -> bool {
         if self
             .jobs
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < MAX_JOBS).then_some(n + 1)
+                (n < limit).then_some(n + 1)
             })
             .is_err()
         {
@@ -415,19 +771,37 @@ impl Coordinator {
         true
     }
 
-    /// Calls a fixed peer and converts transport uncertainty into service failure.
+    /// Calls a fixed peer; an uncertain transport loses that account's worker.
+    /// An account without a usable worker is refused: its next worker may still
+    /// be in preparation, which has its own bound.
     fn call(&self, uid: u32, request: Request, timeout: Duration) -> Result<Response, ()> {
-        let Some(link) = self.links.get(&uid) else {
-            self.fail();
-            return Err(());
+        self.call_progress(uid, request, timeout, &mut false)
+    }
+
+    /// Like [`Coordinator::call`]; sets `written` once any byte of the request
+    /// may have reached the worker.
+    fn call_progress(
+        &self,
+        uid: u32,
+        request: Request,
+        timeout: Duration,
+        written: &mut bool,
+    ) -> Result<Response, ()> {
+        let slot = self.links.get(&uid).ok_or(())?;
+        let link = {
+            // Under one lock, so that the link belongs to the admitted worker.
+            let state = self.state.lock().map_err(|_| self.fail())?;
+            let up = |worker: &Worker| worker.stage != Stage::Down;
+            state.workers.get(&uid).filter(|row| up(row)).ok_or(())?;
+            slot.get().filter(|link| !link.is_closed()).ok_or(())?
         };
-        match link.call(request, timeout) {
-            Ok(response) => Ok(response),
-            Err(_) => {
-                self.fail();
-                Err(())
-            }
-        }
+        link.call_progress(request, timeout, written)
+            .map_err(|error| {
+                // Only this connection: its replacement may already be installed.
+                slot.note(error.to_owned());
+                link.close();
+                self.changed.notify_all();
+            })
     }
 
     /// Requires an explicit successful acknowledgement.
@@ -435,8 +809,29 @@ impl Coordinator {
         match self.call(uid, request, timeout)? {
             Response::Ok {} => Ok(()),
             _ => {
-                self.fail();
+                self.lose(uid, "worker refused an operation");
                 Err(())
+            }
+        }
+    }
+
+    /// Judges a store's answer to a binding; anything but these two answers
+    /// loses the account. A refusal means that the store already knows a newer
+    /// endpoint of that recipient: the binding is settled there.
+    fn binding_answered(&self, uid: u32, response: &Response) -> bool {
+        match response {
+            Response::Ok {} => true,
+            Response::Failed {} => {
+                bridge_core::service::log_event(
+                    "warn",
+                    "system_binding_refused",
+                    &[("uid", &uid.to_string())],
+                );
+                true
+            }
+            _ => {
+                self.lose(uid, "worker refused an operation");
+                false
             }
         }
     }
@@ -506,6 +901,7 @@ impl Coordinator {
                 fence: record.fence.clone(),
                 initial,
                 processing: false,
+                retired: false,
                 callback_open: false,
                 updates: VecDeque::new(),
                 hook: hook_target.map(|address| (address, record.deadline_ms)),
@@ -549,6 +945,7 @@ impl Coordinator {
                         fence: record.fence.clone(),
                         initial: false,
                         processing: false,
+                        retired: false,
                         callback_open: false,
                         updates: VecDeque::new(),
                         hook: Some((address.clone(), record.deadline_ms)),
@@ -618,44 +1015,6 @@ fn write_status(status: &Mutex<ServiceStatus>) -> Result<(), String> {
     result.map_err(str::to_owned)
 }
 
-/// Owns the worker children and always kills and reaps them on early exit.
-struct Children(Vec<Child>);
-
-impl Children {
-    /// Allows acknowledged workers a bounded interval to reap their own relays.
-    fn wait(&mut self, timeout: Duration) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let mut alive = false;
-            for child in &mut self.0 {
-                alive |= child
-                    .try_wait()
-                    .map_err(|_| "worker state unavailable")?
-                    .is_none();
-            }
-            if !alive {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err("worker shutdown timed out".into());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-}
-
-impl Drop for Children {
-    /// Kills all remaining workers before waiting for any one of them.
-    fn drop(&mut self) {
-        for child in &mut self.0 {
-            let _ = child.kill();
-        }
-        for child in &mut self.0 {
-            let _ = child.wait();
-        }
-    }
-}
-
 /// Launches exactly the configured account through the protected setpriv binary.
 fn start_child(
     account: &Account,
@@ -709,15 +1068,13 @@ fn start_child(
 }
 
 /// Confirms every kernel credential field after the worker has prepared.
-fn verify_child(account: &Account, child: &mut Child) -> Result<(), String> {
-    if child
-        .try_wait()
-        .map_err(|_| "worker state unavailable")?
-        .is_some()
-    {
+///
+/// It must not reap the worker: its process group is killed by number later.
+fn verify_child(account: &Account, pid: u32) -> Result<(), String> {
+    if supervise::exited(pid) {
         return Err("worker exited during startup".into());
     }
-    let status = fs::read_to_string(format!("/proc/{}/status", child.id()))
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))
         .map_err(|_| "worker kernel credentials unavailable")?;
     let field = |name: &str| {
         status
@@ -742,137 +1099,129 @@ fn verify_child(account: &Account, child: &mut Child) -> Result<(), String> {
             .into_iter()
             .all(no_caps)
         || field("NoNewPrivs:") != Some("1")
-        || child
-            .try_wait()
-            .map_err(|_| "worker state unavailable")?
-            .is_some()
+        || supervise::exited(pid)
     {
         return Err("worker credential check failed".into());
     }
     Ok(())
 }
 
-/// Runs each startup or shutdown phase concurrently without retaining state locks.
-fn phase(
-    shared: &Coordinator,
-    request: impl Fn(u32) -> Request + Sync,
-    timeout: Duration,
-) -> Result<Vec<(u32, Response)>, String> {
+/// Runs one shutdown phase concurrently on every serving worker; returns
+/// whether all of them acknowledged it.
+fn phase(shared: &Coordinator, request: impl Fn() -> Request, timeout: Duration) -> bool {
     std::thread::scope(|scope| {
         let calls: Vec<_> = shared
-            .links
-            .keys()
-            .map(|&uid| {
-                let request = request(uid);
-                scope.spawn(move || (uid, shared.call(uid, request, timeout)))
+            .accounts_at(true)
+            .into_iter()
+            .map(|uid| {
+                let request = request();
+                scope.spawn(move || shared.ack(uid, request, timeout).is_ok())
             })
             .collect();
-        calls
+        let failed = calls
             .into_iter()
-            .map(|call| {
-                let (uid, result) = call.join().map_err(|_| "worker phase panicked")?;
-                result
-                    .map(|response| (uid, response))
-                    .map_err(|_| "worker phase failed".to_string())
-            })
-            .collect()
+            .filter_map(|call| (!call.join().unwrap_or(false)).then_some(()));
+        failed.count() == 0
     })
 }
 
-/// Installs an update barrier, applies the verified binding everywhere and unfreezes only on full success.
+/// Installs an update barrier for one recipient and applies its verified binding
+/// in every store.
+///
+/// Each account answers for its own steps only: one that fails or is too slow is
+/// lost alone and gets the binding again before it serves next. An account that
+/// is down gets it then too.
 fn apply_binding(shared: &Coordinator, peer: u32, binding: BindingFacts) -> Result<(), ()> {
     if !shared.valid_binding(peer, &binding) {
-        shared.fail();
+        shared.lose(peer, "invalid binding facts");
         return Err(());
     }
-    let deadline = Instant::now() + Duration::from_secs(4);
+    shared
+        .epoch
+        .fetch_max(binding.endpoint_epoch, Ordering::SeqCst);
+    let deadline = Instant::now() + BINDING_WAIT;
     let target = binding.address.clone();
-    {
-        let mut state = shared.state.lock().map_err(|_| {
-            shared.fail();
-        })?;
-        while state.frozen.contains(&target) {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                shared.fail();
+    let accounts: Vec<u32> = {
+        let mut state = shared.state.lock().map_err(|_| shared.fail())?;
+        let mut frozen = false;
+        loop {
+            if !frozen && !state.frozen.contains(&target) {
+                frozen = true;
+                state.frozen.insert(target.clone());
+                if let Some(invalidated) = state.busy.get_mut(&target) {
+                    *invalidated = true;
+                }
+            }
+            let handed = state.tickets.values().any(|ticket| {
+                let hook = ticket.hook.as_ref();
+                hook.is_some_and(|(address, _)| *address == target)
+            });
+            if frozen && !handed {
+                break;
+            }
+            let left = deadline.checked_duration_since(Instant::now());
+            let Some(left) = left.filter(|_| !shared.fatal.load(Ordering::SeqCst)) else {
+                if frozen {
+                    state.frozen.remove(&target);
+                }
+                shared.lose(peer, "recipient stayed busy during a binding");
                 return Err(());
             };
-            let (next, wait) = shared.changed.wait_timeout(state, left).map_err(|_| {
-                shared.fail();
-            })?;
-            state = next;
-            if wait.timed_out() || shared.fatal.load(Ordering::SeqCst) {
-                shared.fail();
-                return Err(());
-            }
+            state = shared
+                .changed
+                .wait_timeout(state, left)
+                .map_err(|_| shared.fail())?
+                .0;
         }
-        state.frozen.insert(target.clone());
-        if let Some(invalidated) = state.busy.get_mut(&target) {
-            *invalidated = true;
+        // Callbacks run concurrently, so an older binding can arrive second. The
+        // newer one stands; every store would refuse the older.
+        let newest = state.newest.get(&target).copied().unwrap_or(0);
+        if newest > binding.endpoint_epoch {
+            state.frozen.remove(&target);
+            shared.changed.notify_all();
+            return Ok(());
         }
-        while state.tickets.values().any(|ticket| {
-            ticket
-                .hook
-                .as_ref()
-                .is_some_and(|(address, _)| *address == target)
-        }) {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                shared.fail();
-                return Err(());
-            };
-            let (next, wait) = shared.changed.wait_timeout(state, left).map_err(|_| {
-                shared.fail();
-            })?;
-            state = next;
-            if wait.timed_out() || shared.fatal.load(Ordering::SeqCst) {
-                shared.fail();
-                return Err(());
-            }
+        if state.newest.len() >= MAX_TICKETS {
+            state.newest.clear();
         }
+        state.newest.insert(target.clone(), binding.endpoint_epoch);
+        for worker in state.workers.values_mut() {
+            worker.owed.insert(target.clone(), binding.clone());
+        }
+        let workers = state.workers.iter();
+        workers
+            .filter(|(_, worker)| worker.stage != Stage::Down)
+            .map(|(&uid, _)| uid)
+            .collect()
+    };
+    let step = |accounts: Vec<u32>, request: &dyn Fn() -> Request| -> Vec<u32> {
+        let mut accounts = accounts;
+        accounts.retain(|&uid| shared.ack(uid, request(), RPC_TIMEOUT).is_ok());
+        accounts
+    };
+    let accounts = step(accounts, &|| Request::Freeze {
+        target: target.clone(),
+    });
+    let mut accounts = accounts;
+    accounts.retain(|&uid| {
+        let request = Request::ApplyBinding {
+            binding: binding.clone(),
+            now_ms: current_unix_millis(),
+        };
+        shared
+            .call(uid, request, RPC_TIMEOUT)
+            .is_ok_and(|response| shared.binding_answered(uid, &response))
+    });
+    let accounts = step(accounts, &|| Request::Unfreeze {
+        target: target.clone(),
+    });
+    for &uid in &accounts {
+        shared.settle_binding(uid, &binding);
     }
-    let result: Result<(), ()> = (|| {
-        for &uid in shared.links.keys() {
-            let left = deadline.checked_duration_since(Instant::now()).ok_or(())?;
-            shared.ack(
-                uid,
-                Request::Freeze {
-                    target: target.clone(),
-                },
-                left,
-            )?;
-        }
-        for &uid in shared.links.keys() {
-            let left = deadline.checked_duration_since(Instant::now()).ok_or(())?;
-            shared.ack(
-                uid,
-                Request::ApplyBinding {
-                    binding: binding.clone(),
-                    now_ms: current_unix_millis(),
-                },
-                left,
-            )?;
-        }
-        for &uid in shared.links.keys() {
-            let left = deadline.checked_duration_since(Instant::now()).ok_or(())?;
-            shared.ack(
-                uid,
-                Request::Unfreeze {
-                    target: target.clone(),
-                },
-                left,
-            )?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        shared.fail();
-        return Err(());
-    }
-    let mut state = shared.state.lock().map_err(|_| {
-        shared.fail();
-    })?;
+    let mut state = shared.state.lock().map_err(|_| shared.fail())?;
     state.frozen.remove(&target);
     shared.changed.notify_all();
-    Ok(())
+    accounts.contains(&peer).then_some(()).ok_or(())
 }
 
 /// Checks the full source-produced fence and path before a payload is routed.
@@ -897,12 +1246,16 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                 shared.fail();
                 return;
             };
+            // The target's worker is gone and took the ticket with it.
             let Some(entry) = state.tickets.get_mut(&ticket) else {
-                shared.fail();
                 return;
             };
             let Some(update) = entry.updates.pop_front() else {
                 entry.processing = false;
+                if entry.retired {
+                    state.drop_ticket(ticket);
+                    shared.changed.notify_all();
+                }
                 return;
             };
             (entry.source, update)
@@ -913,7 +1266,6 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                 return;
             };
             let Some(entry) = state.tickets.get(&ticket) else {
-                shared.fail();
                 return;
             };
             if entry.initial
@@ -921,7 +1273,11 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                 || entry.hook.is_some()
                 || !entry.updates.is_empty()
             {
-                shared.fail();
+                if entry.retired {
+                    // Its worker is lost already; a new one is not to blame.
+                    continue;
+                }
+                shared.lose(entry.target, "callback closed out of order");
                 return;
             }
             state.tickets.remove(&ticket);
@@ -939,10 +1295,7 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                         state.tickets.get(&ticket).map(|entry| entry.fence.clone())
                     }) {
                         Some(fence) => fence,
-                        None => {
-                            shared.fail();
-                            return;
-                        }
+                        None => return,
                     };
                     (
                         Request::RecordOutcome {
@@ -966,10 +1319,7 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                         state.tickets.get(&ticket).map(|entry| entry.fence.clone())
                     }) {
                         Some(fence) => fence,
-                        None => {
-                            shared.fail();
-                            return;
-                        }
+                        None => return,
                     };
                     (
                         Request::RecordEvidence {
@@ -985,8 +1335,10 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                     )
                 }
             };
+        // A lost source keeps its attempt uncertain; the callbacks still have to
+        // release the recipient.
         if shared.ack(source, request, RPC_TIMEOUT).is_err() {
-            return;
+            bridge_core::service::log_event("warn", "delivery_report_unrecorded", &[]);
         }
         if callback_open {
             let Ok(mut state) = shared.state.lock() else {
@@ -994,7 +1346,6 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                 return;
             };
             let Some(entry) = state.tickets.get_mut(&ticket) else {
-                shared.fail();
                 return;
             };
             entry.callback_open = true;
@@ -1004,22 +1355,11 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                 shared.fail();
                 return;
             };
-            let Some(entry) = state.tickets.remove(&ticket) else {
-                shared.fail();
+            let Some(entry) = state.drop_ticket(ticket) else {
                 return;
             };
-            if !entry.updates.is_empty() {
-                shared.fail();
-            }
-            if let Some((address, _)) = entry.hook
-                && !state.tickets.values().any(|other| {
-                    other
-                        .hook
-                        .as_ref()
-                        .is_some_and(|(pending, _)| *pending == address)
-                })
-            {
-                state.busy.remove(&address);
+            if !entry.updates.is_empty() && !entry.retired {
+                shared.lose(entry.target, "callback after a final outcome");
             }
             shared.changed.notify_all();
             return;
@@ -1028,6 +1368,7 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
 }
 
 /// Authenticates a callback using the fixed peer, source and every fence field.
+/// Returns whether its ticket still waits for a job to record it.
 fn observe_ticket(
     shared: &Arc<Coordinator>,
     peer: u32,
@@ -1035,23 +1376,23 @@ fn observe_ticket(
     ticket: u64,
     fence: AttemptFence,
     update: TicketUpdate,
-) {
+) -> bool {
     let run = {
         let Ok(mut state) = shared.state.lock() else {
             shared.fail();
-            return;
+            return false;
         };
         let Some(entry) = state.tickets.get_mut(&ticket) else {
-            shared.fail();
-            return;
+            shared.lose(peer, "callback without a ticket");
+            return false;
         };
         if entry.target != peer
             || entry.source != source
             || entry.fence != fence
             || entry.updates.len() >= 16
         {
-            shared.fail();
-            return;
+            shared.lose(peer, "callback does not match its ticket");
+            return false;
         }
         entry.updates.push_back(update);
         if entry.initial || entry.processing {
@@ -1061,9 +1402,7 @@ fn observe_ticket(
             true
         }
     };
-    if run && !shared.spawn(move |shared| process_ticket(&shared, ticket)) {
-        shared.fail();
-    }
+    run && !shared.spawn(move |shared| process_ticket(&shared, ticket))
 }
 
 /// Places the immediate native outcome before callbacks that raced its response.
@@ -1074,7 +1413,6 @@ fn initial_outcome(shared: &Coordinator, ticket: u64, outcome: WireOutcome) {
             return;
         };
         let Some(entry) = state.tickets.get_mut(&ticket) else {
-            shared.fail();
             return;
         };
         if !entry.initial {
@@ -1095,6 +1433,57 @@ fn initial_outcome(shared: &Coordinator, ticket: u64, outcome: WireOutcome) {
     }
 }
 
+/// The fences by which a source knows its attempts.
+fn fences(records: &[AttemptRecord]) -> Vec<AttemptFence> {
+    records.iter().map(|record| record.fence.clone()).collect()
+}
+
+/// Returns attempts that no recipient saw to their source as known unsent.
+fn defer_unsent(shared: &Coordinator, source: u32, fences: impl IntoIterator<Item = AttemptFence>) {
+    for fence in fences {
+        let request = Request::RecordOutcome {
+            fence,
+            outcome: WireOutcome::DeferredKnownUnsent {
+                evidence: "delivery unavailable before handoff".into(),
+            },
+            now_ms: current_unix_millis(),
+        };
+        if shared.ack(source, request, RPC_TIMEOUT).is_err() {
+            return;
+        }
+    }
+}
+
+/// Asks one source for frames within `left`, the rest of the hook's own time.
+///
+/// The hook's time says nothing about the source, which keeps the ordinary RPC
+/// bound. Frames it reserves after the hook gave up were never handed out.
+fn drain_source(
+    shared: &Arc<Coordinator>,
+    source: u32,
+    request: Request,
+    left: Duration,
+) -> Option<Response> {
+    if !shared.admit_drain(source) {
+        return None;
+    }
+    // A rendezvous: the reply is either taken here or returned to the sender.
+    let (sender, receiver) = mpsc::sync_channel(0);
+    let admitted = shared.spawn(move |shared| {
+        if let Ok(response) = shared.call(source, request, RPC_TIMEOUT)
+            && let Err(mpsc::SendError(Response::InjectFrames { records })) = sender.send(response)
+        {
+            defer_unsent(&shared, source, fences(&records));
+        }
+        shared.end_drain(source);
+    });
+    if !admitted {
+        shared.end_drain(source);
+        return None;
+    }
+    receiver.recv_timeout(left).ok()
+}
+
 /// Selects the first source with frames, stopping on a superseded binding.
 /// Registers each selected frame before handing it out.
 ///
@@ -1102,7 +1491,7 @@ fn initial_outcome(shared: &Coordinator, ticket: u64, outcome: WireOutcome) {
 /// frames that fit beside them. A reservation above the hook reply bound
 /// from the fixed peer is a protocol failure, like invalid binding facts.
 fn drain_hook(
-    shared: &Coordinator,
+    shared: &Arc<Coordinator>,
     peer: u32,
     binding: BindingFacts,
     tool_boundary: bool,
@@ -1111,7 +1500,7 @@ fn drain_hook(
     if !shared.valid_binding(peer, &binding)
         || reserved_wire_bytes > bridge_core::dispatch::MAX_HOOK_RESERVED_WIRE_BYTES
     {
-        shared.fail();
+        shared.lose(peer, "invalid hook drain");
         return Err(());
     }
     let target = binding.address.clone();
@@ -1119,7 +1508,8 @@ fn drain_hook(
         source_uid: 0,
         frames: Vec::new(),
     };
-    let sources = {
+    let mut sources = shared.accounts_at(true);
+    {
         let mut state = shared.state.lock().map_err(|_| {
             shared.fail();
         })?;
@@ -1132,11 +1522,9 @@ fn drain_hook(
         }
         state.busy.insert(target.clone(), false);
         let previous = state.turns.get(&target).copied().unwrap_or(0);
-        let mut sources: Vec<_> = shared.links.keys().copied().collect();
         let pivot = sources.iter().position(|uid| *uid > previous).unwrap_or(0);
         sources.rotate_left(pivot);
-        sources
-    };
+    }
     let deadline = Instant::now() + HOOK_TIMEOUT;
     let timing = DispatchTiming::default();
     for source in sources {
@@ -1149,18 +1537,18 @@ fn drain_hook(
         else {
             break;
         };
-        match shared.call(
-            source,
-            Request::DrainInject {
-                binding: binding.clone(),
-                tool_boundary,
-                now_ms: current_unix_millis(),
-                lease_ms: timing.lease_ms,
-                handoff_ms: timing.handoff_ms,
-                reserved_wire_bytes,
-            },
-            left,
-        )? {
+        let request = Request::DrainInject {
+            binding: binding.clone(),
+            tool_boundary,
+            now_ms: current_unix_millis(),
+            lease_ms: timing.lease_ms,
+            handoff_ms: timing.handoff_ms,
+            reserved_wire_bytes,
+        };
+        let Some(response) = drain_source(shared, source, request, left) else {
+            continue;
+        };
+        match response {
             Response::InjectFrames { records } if records.is_empty() => {}
             // Only empty replies reach another source, so no earlier frame needs settlement.
             Response::InjectSuperseded {} => break,
@@ -1174,25 +1562,17 @@ fn drain_hook(
                         EffectiveMode::Inject,
                     )
                 }) {
-                    shared.fail();
-                    return Err(());
+                    shared.lose(source, "drained frames do not match the hook");
+                    break;
                 }
                 let frames = match shared.hook_tickets(source, peer, &target, records) {
                     Ok(frames) => frames,
                     Err(records) => {
-                        for record in records {
-                            shared.ack(
-                                source,
-                                Request::RecordOutcome {
-                                    fence: record.fence,
-                                    outcome: WireOutcome::DeferredKnownUnsent {
-                                        evidence: "hook delivery unavailable before handoff".into(),
-                                    },
-                                    now_ms: current_unix_millis(),
-                                },
-                                RPC_TIMEOUT,
-                            )?;
-                        }
+                        // The hook must not wait for these commits. This job
+                        // needs no limit: each running drain starts at most one.
+                        shared.spawn_below(usize::MAX, move |shared| {
+                            defer_unsent(&shared, source, fences(&records));
+                        });
                         shared.release(&target, None);
                         return Ok(idle());
                     }
@@ -1211,10 +1591,7 @@ fn drain_hook(
                     frames,
                 });
             }
-            _ => {
-                shared.fail();
-                return Err(());
-            }
+            _ => shared.lose(source, "worker refused a hook drain"),
         }
     }
     shared.release(&target, None);
@@ -1235,13 +1612,21 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
     /// Number of immediately consecutive attempts before yielding to other recipients.
     const BURST: usize = 4;
     let attempt = || -> Result<bool, ()> {
-        let first = match shared.call(
-            target_uid,
-            Request::AttestMessage {
-                target: target.clone(),
-            },
-            RPC_TIMEOUT,
-        )? {
+        let attested = if shared.serving(target_uid) {
+            shared.call(
+                target_uid,
+                Request::AttestMessage {
+                    target: target.clone(),
+                },
+                RPC_TIMEOUT,
+            )?
+        } else {
+            // Its account is being restarted: a visible hold, like any other.
+            Response::Held {
+                reason: "target unavailable".into(),
+            }
+        };
+        let first = match attested {
             Response::Binding { binding } => binding,
             response @ (Response::Held { .. } | Response::Failed {}) => {
                 let reason = match response {
@@ -1260,12 +1645,12 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
                 return Ok(false);
             }
             _ => {
-                shared.fail();
+                shared.lose(target_uid, "invalid attestation reply");
                 return Err(());
             }
         };
         if first.address != target || !shared.valid_binding(target_uid, &first) {
-            shared.fail();
+            shared.lose(target_uid, "invalid attestation");
             return Err(());
         }
         if !shared.current(&target) {
@@ -1288,7 +1673,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             } => record,
             Response::Attempt { attempt: None, .. } | Response::Held { .. } => return Ok(false),
             _ => {
-                shared.fail();
+                shared.lose(source, "worker refused a reservation");
                 return Err(());
             }
         };
@@ -1299,7 +1684,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             AttemptState::Reserved,
             EffectiveMode::Message,
         ) {
-            shared.fail();
+            shared.lose(source, "reservation does not match");
             return Err(());
         }
         let fresh = if shared.current(&target) {
@@ -1317,7 +1702,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
                 }
                 Ok(Response::Held { .. } | Response::Failed {}) | Err(()) => None,
                 _ => {
-                    shared.fail();
+                    shared.lose(target_uid, "invalid attestation");
                     None
                 }
             }
@@ -1349,7 +1734,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             } => (record, delivery_scope),
             Response::Released { .. } => return Ok(false),
             _ => {
-                shared.fail();
+                shared.lose(source, "worker refused an invocation");
                 return Err(());
             }
         };
@@ -1362,7 +1747,7 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
                 EffectiveMode::Message,
             )
         {
-            shared.fail();
+            shared.lose(source, "invocation does not match");
             return Err(());
         }
         if !shared.current(&target) {
@@ -1380,21 +1765,33 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
             return Ok(false);
         }
         let Some(ticket) = shared.ticket(source, target_uid, &invoking, true, false) else {
-            shared.fail();
-            return Err(());
+            // The index is full. Nothing was sent yet.
+            defer_unsent(shared, source, [invoking.fence]);
+            return Ok(false);
         };
         let active_input = invoking.active_input();
-        let delivered = match shared.call(
-            target_uid,
-            Request::SendMessage {
-                source_uid: source,
-                ticket,
-                binding: fresh,
-                attempt: invoking,
-                delivery_scope,
-            },
-            SEND_TIMEOUT,
-        )? {
+        let fence = invoking.fence.clone();
+        let mut written = false;
+        let delivered = match shared
+            .call_progress(
+                target_uid,
+                Request::SendMessage {
+                    source_uid: source,
+                    ticket,
+                    binding: fresh,
+                    attempt: invoking,
+                    delivery_scope,
+                },
+                SEND_TIMEOUT,
+                &mut written,
+            )
+            .inspect_err(|()| {
+                shared.abandon(ticket, written);
+                // Uncertain as soon as any byte may have left.
+                if !written {
+                    defer_unsent(shared, source, [fence]);
+                }
+            })? {
             Response::Outcome { outcome } => {
                 let accepted = matches!(
                     outcome,
@@ -1406,7 +1803,8 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
                 accepted
             }
             _ => {
-                shared.fail();
+                shared.lose(target_uid, "worker refused a hand-off");
+                shared.abandon(ticket, true);
                 return Err(());
             }
         };
@@ -1429,7 +1827,6 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
                 break;
             }
             Err(()) => {
-                shared.fail();
                 more = false;
                 break;
             }
@@ -1441,106 +1838,222 @@ fn dispatch_message(shared: &Coordinator, source: u32, target_uid: u32, target: 
     shared.release(&target, Some(target_uid));
 }
 
-/// Processes bounded inbound callbacks while startup and normal calls remain reentrant.
-fn dispatch_incoming(shared: Arc<Coordinator>, incoming: mpsc::Receiver<Incoming>) {
+/// Processes the inbound callbacks of one worker until its connection ends,
+/// while startup and normal calls remain reentrant.
+fn dispatch_incoming(
+    shared: &Arc<Coordinator>,
+    peer_uid: u32,
+    link: &Link,
+    incoming: &mpsc::Receiver<Incoming>,
+) {
+    let mut backlog = Backlog::default();
     loop {
-        if shared.stopping.load(Ordering::SeqCst) && shared.starting.load(Ordering::SeqCst) {
-            for link in shared.links.values() {
-                link.close();
-            }
+        let interrupted = shared.stopping.load(Ordering::SeqCst) && !shared.serving(peer_uid);
+        if interrupted || shared.fatal.load(Ordering::SeqCst) {
+            link.close();
             break;
         }
+        backlog.start(shared, link, peer_uid);
+        let pause = if backlog.is_empty() { 100 } else { 10 };
+        match incoming.recv_timeout(Duration::from_millis(pause)) {
+            Ok(input @ (Incoming::Request { .. } | Incoming::Event { .. })) => {
+                handle_incoming(shared, link, input, &mut backlog);
+            }
+            // The closing notice itself is dropped when the queue is full.
+            Err(mpsc::RecvTimeoutError::Timeout) if !link.is_closed() => {}
+            _ => break,
+        }
+    }
+    link.close();
+    // What the worker reported is recorded before it is replaced.
+    for ticket in backlog.tickets {
         if shared.fatal.load(Ordering::SeqCst) {
             break;
         }
-        let input = match incoming.recv_timeout(Duration::from_millis(100)) {
-            Ok(input) => input,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => {
-                shared.fail();
-                break;
+        process_ticket(shared, ticket);
+    }
+}
+
+/// Callbacks of one worker that wait for a job.
+#[derive(Default)]
+struct Backlog {
+    /// Requests by number, with the bindings they apply.
+    bindings: VecDeque<(u64, BindingFacts)>,
+    /// Tickets with a queued report.
+    tickets: VecDeque<u64>,
+}
+
+impl Backlog {
+    /// Whether nothing waits.
+    fn is_empty(&self) -> bool {
+        self.bindings.is_empty() && self.tickets.is_empty()
+    }
+
+    /// Starts what the limits admit now, reports first: bindings can depend on
+    /// them.
+    fn start(&mut self, shared: &Arc<Coordinator>, link: &Link, peer: u32) {
+        while let Some(&ticket) = self.tickets.front() {
+            if !shared.spawn(move |shared| process_ticket(&shared, ticket)) {
+                return;
             }
-        };
-        match input {
-            Incoming::Closed { peer_uid } => {
-                if !shared.links.contains_key(&peer_uid) || !shared.stopping.load(Ordering::SeqCst)
-                {
-                    shared.fail();
+            self.tickets.pop_front();
+        }
+        while let Some((request_id, binding)) = self.bindings.front().cloned() {
+            let apply = move |shared: &Arc<Coordinator>| {
+                apply_binding(shared, peer, binding).map(|()| Response::Ok {})
+            };
+            if !start_request(shared, link, peer, request_id, apply) {
+                return;
+            }
+            self.bindings.pop_front();
+        }
+    }
+}
+
+/// Runs one request of an account as a job, if its share and the common limit
+/// admit one more; returns whether they did.
+fn start_request(
+    shared: &Arc<Coordinator>,
+    link: &Link,
+    peer: u32,
+    request_id: u64,
+    handle: impl FnOnce(&Arc<Coordinator>) -> Result<Response, ()> + Send + 'static,
+) -> bool {
+    let Some(slot) = shared.links.get(&peer) else {
+        return false;
+    };
+    // Only this account's one dispatcher adds requests.
+    if slot.requests.load(Ordering::SeqCst) >= PEER_JOBS {
+        return false;
+    }
+    slot.requests.fetch_add(1, Ordering::SeqCst);
+    // The reply belongs to this connection, never to its replacement.
+    let link = link.clone();
+    let started = shared.spawn_below(REQUEST_JOBS, move |shared| {
+        let response = handle(&shared).unwrap_or(Response::Failed {});
+        answer(&shared, &link, request_id, response);
+        shared.links[&peer].requests.fetch_sub(1, Ordering::SeqCst);
+    });
+    if !started {
+        slot.requests.fetch_sub(1, Ordering::SeqCst);
+    }
+    started
+}
+
+/// Answers one request. Frames for a hook whose worker is gone go back to their
+/// source if no byte of them can have left; otherwise they stay uncertain.
+fn answer(shared: &Coordinator, link: &Link, request_id: u64, response: Response) {
+    let (source, handed): (u32, Vec<_>) = match &response {
+        Response::HookFrames { source_uid, frames } => {
+            let handed = |frame: &HookFrame| (frame.ticket, frame.record.fence.clone());
+            (*source_uid, frames.iter().map(handed).collect())
+        }
+        _ => (0, Vec::new()),
+    };
+    let mut written = false;
+    let sent = link.respond_progress(request_id, response, &mut written);
+    if sent.is_err() && !handed.is_empty() {
+        let (tickets, fences): (Vec<_>, Vec<_>) = handed.into_iter().unzip();
+        if !written {
+            defer_unsent(shared, source, fences);
+        }
+        shared.retire_unanswered(&tickets);
+    }
+}
+
+/// Starts, queues or routes one inbound callback of the worker behind `link`.
+fn handle_incoming(shared: &Arc<Coordinator>, link: &Link, input: Incoming, backlog: &mut Backlog) {
+    let mut wait_for = |ticket, waits| {
+        if waits {
+            backlog.tickets.push_back(ticket);
+        }
+    };
+    match input {
+        Incoming::Closed { .. } => {}
+        Incoming::Request {
+            peer_uid,
+            request_id,
+            request,
+        } => {
+            match request {
+                // Many sessions may start at once: their bindings wait in turn.
+                Request::ApplyBinding { binding, .. } => {
+                    if backlog.bindings.len() >= MAX_WAITING {
+                        shared.lose(peer_uid, "too many waiting bindings");
+                        return;
+                    }
+                    backlog.bindings.push_back((request_id, binding));
+                    backlog.start(shared, link, peer_uid);
                 }
-                break;
-            }
-            Incoming::Request {
-                peer_uid,
-                request_id,
-                request,
-            } => {
-                if !shared.spawn(move |shared| {
-                    let response = match request {
-                        Request::ApplyBinding { binding, .. } => {
-                            apply_binding(&shared, peer_uid, binding).map(|()| Response::Ok {})
-                        }
-                        Request::HookDrain {
-                            binding,
-                            tool_boundary,
-                            reserved_wire_bytes,
-                        } => drain_hook(
-                            &shared,
+                // A hook cannot wait: it gets nothing and its frames stay queued.
+                Request::HookDrain {
+                    binding,
+                    tool_boundary,
+                    reserved_wire_bytes,
+                } => {
+                    let drain = move |shared: &Arc<Coordinator>| {
+                        drain_hook(
+                            shared,
                             peer_uid,
                             binding,
                             tool_boundary,
                             reserved_wire_bytes,
-                        ),
-                        _ => {
-                            shared.fail();
-                            Err(())
-                        }
+                        )
                     };
-                    if let Some(link) = shared.links.get(&peer_uid) {
-                        if link
-                            .respond(request_id, response.unwrap_or(Response::Failed {}))
-                            .is_err()
-                        {
-                            shared.fail();
-                        }
-                    } else {
-                        shared.fail();
+                    if !start_request(shared, link, peer_uid, request_id, drain) {
+                        answer(
+                            shared,
+                            link,
+                            request_id,
+                            Response::HookFrames {
+                                source_uid: 0,
+                                frames: Vec::new(),
+                            },
+                        );
                     }
-                }) {
-                    shared.fail();
-                    break;
+                }
+                _ => {
+                    shared.lose(peer_uid, "unexpected worker request");
+                    let _ = link.respond(request_id, Response::Failed {});
                 }
             }
-            Incoming::Event { peer_uid, event } => match event {
-                Event::Hello {} | Event::Ready {} => {}
-                Event::HookFinished {
-                    source_uid,
-                    ticket,
-                    fence,
-                    outcome,
-                }
-                | Event::LateOutcome {
-                    source_uid,
-                    ticket,
-                    fence,
-                    outcome,
-                } => observe_ticket(
-                    &shared,
+        }
+        Incoming::Event { peer_uid, event } => match event {
+            Event::Hello {} | Event::Ready {} => {}
+            Event::HookFinished {
+                source_uid,
+                ticket,
+                fence,
+                outcome,
+            }
+            | Event::LateOutcome {
+                source_uid,
+                ticket,
+                fence,
+                outcome,
+            } => wait_for(
+                ticket,
+                observe_ticket(
+                    shared,
                     peer_uid,
                     source_uid,
                     ticket,
                     fence,
                     TicketUpdate::Outcome(outcome),
                 ),
-                Event::LateEvidence {
-                    source_uid,
-                    ticket,
-                    publisher,
-                    event_id,
-                    fence,
-                    tier,
-                    detail,
-                } => observe_ticket(
-                    &shared,
+            ),
+            Event::LateEvidence {
+                source_uid,
+                ticket,
+                publisher,
+                event_id,
+                fence,
+                tier,
+                detail,
+            } => wait_for(
+                ticket,
+                observe_ticket(
+                    shared,
                     peer_uid,
                     source_uid,
                     ticket,
@@ -1552,21 +2065,24 @@ fn dispatch_incoming(shared: Arc<Coordinator>, incoming: mpsc::Receiver<Incoming
                         detail,
                     },
                 ),
-                Event::CallbackClosed {
-                    source_uid,
-                    ticket,
-                    fence,
-                } => observe_ticket(
-                    &shared,
+            ),
+            Event::CallbackClosed {
+                source_uid,
+                ticket,
+                fence,
+            } => wait_for(
+                ticket,
+                observe_ticket(
+                    shared,
                     peer_uid,
                     source_uid,
                     ticket,
                     fence,
                     TicketUpdate::Closed,
                 ),
-                _ => shared.fail(),
-            },
-        }
+            ),
+            _ => shared.lose(peer_uid, "unexpected worker event"),
+        },
     }
 }
 
@@ -1594,7 +2110,8 @@ fn poll_source(shared: &Coordinator, source: u32, after: Option<NativeAddress>) 
                 .windows
                 .insert(source, recipients.into_iter().collect());
         }
-        _ => shared.fail(),
+        Ok(_) => shared.lose(source, "worker refused to list its work"),
+        Err(()) => {}
     }
     shared.wake_scheduler();
 }
@@ -1603,20 +2120,17 @@ fn poll_source(shared: &Coordinator, source: u32, after: Option<NativeAddress>) 
 fn schedule(shared: &Arc<Coordinator>) {
     let thread = std::thread::current();
     let _ = shared.scheduler.set(thread.clone());
-    for link in shared.links.values() {
+    for link in shared.links.values().filter_map(Slot::get) {
         link.set_scheduler(thread.clone());
     }
     let mut maintenance_due = Instant::now();
     let mut poll_due = Instant::now();
     while !shared.fatal.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst) {
-        if shared.links.values().any(Link::is_closed) {
-            shared.fail();
-            break;
-        }
+        let serving = shared.accounts_at(true);
         let now = Instant::now();
         if now >= maintenance_due {
             maintenance_due = now + Duration::from_secs(1);
-            for &uid in shared.links.keys() {
+            for &uid in &serving {
                 let admitted = shared
                     .state
                     .lock()
@@ -1650,10 +2164,10 @@ fn schedule(shared: &Arc<Coordinator>) {
         if periodic_poll {
             poll_due = now + Duration::from_millis(300);
         }
-        for (&uid, link) in &shared.links {
+        for &uid in &serving {
             let cursor = match shared.state.lock() {
                 Ok(mut state) => {
-                    if link.take_work_hint() {
+                    if shared.links[&uid].take_work_hint() {
                         state.work_hints.insert(uid);
                     }
                     state.take_poll(uid, periodic_poll)
@@ -1679,15 +2193,14 @@ fn schedule(shared: &Arc<Coordinator>) {
                 shared.fail();
                 break;
             };
-            if state.tickets.values().any(|ticket| {
-                ticket
-                    .hook
-                    .as_ref()
-                    .is_some_and(|(_, deadline)| *deadline <= current_unix_millis())
-            }) {
-                // The hook may still be flushing; only stopping its worker makes another handoff safe.
-                shared.fail();
-                break;
+            for ticket in state.tickets.values() {
+                let hook = ticket.hook.as_ref();
+                if !ticket.processing
+                    && hook.is_some_and(|(_, deadline)| *deadline <= current_unix_millis())
+                {
+                    // The hook may still be flushing; only stopping its worker makes another handoff safe.
+                    shared.lose(ticket.target, "hook outlived its hand-off deadline");
+                }
             }
             let mut candidates: HashMap<NativeAddress, Vec<u32>> = HashMap::new();
             for (&source, window) in &state.windows {
@@ -1759,7 +2272,8 @@ fn schedule(shared: &Arc<Coordinator>) {
     }
 }
 
-/// Runs one generation, stops the whole unit on any worker failure, and reaps every child.
+/// Runs one generation. A lost worker is replaced by its account's supervisor;
+/// only a stop signal or a fault of the coordinator itself ends the service.
 fn coordinate(config: SystemConfig, scopes: BTreeMap<Scope, u32>) -> Result<(), String> {
     let invocation =
         std::env::var("INVOCATION_ID").map_err(|_| "systemd invocation unavailable")?;
@@ -1805,192 +2319,47 @@ fn coordinate(config: SystemConfig, scopes: BTreeMap<Scope, u32>) -> Result<(), 
             .collect(),
     }));
     write_status(&status)?;
-    let (sender, receiver) = mpsc::sync_channel(64);
-    let mut children = Children(Vec::new());
-    let mut links = BTreeMap::new();
-    let launched = (|| -> Result<(), String> {
-        for account in &config.accounts {
-            if stopped.load(Ordering::SeqCst) {
-                return Err("startup interrupted".into());
-            }
-            let (child, stream) = start_child(account, &executable, generation)?;
-            if let Ok(mut status) = status.lock() {
-                if let Some(entry) = status.accounts.get_mut(&account.name) {
-                    entry.worker_pid = child.id();
-                }
-            } else {
-                return Err("status state unavailable".into());
-            }
-            children.0.push(child);
-            links.insert(
-                account.uid,
-                Link::new(stream, generation, account.uid, sender.clone())
-                    .map_err(str::to_owned)?,
-            );
-        }
-        Ok(())
-    })();
-    if let Err(error) = launched {
-        if let Ok(mut status) = status.lock() {
-            status.state = "failed";
-            for account in status.accounts.values_mut() {
-                account.state = "failed";
-            }
-        }
-        let _ = write_status(&status);
-        return Err(error);
-    }
-    drop(sender);
-    let shared = Arc::new(Coordinator::new(scopes, links, Arc::clone(&stopped)));
-    let dispatcher = {
-        let shared = Arc::clone(&shared);
-        std::thread::spawn(move || dispatch_incoming(shared, receiver))
-    };
+    let accounts: Vec<u32> = config.accounts.iter().map(|account| account.uid).collect();
+    let shared = Arc::new(Coordinator::new(scopes, &accounts, Arc::clone(&stopped)));
+    shared.active.store(true, Ordering::SeqCst);
+    let supervisors: Vec<_> = config
+        .accounts
+        .into_iter()
+        .map(|account| {
+            let shared = Arc::clone(&shared);
+            let uid = account.uid;
+            let mut launcher = supervise::AccountLauncher {
+                account,
+                executable: executable.clone(),
+                generation,
+            };
+            std::thread::spawn(move || {
+                supervise::supervise(&shared, uid, generation, &mut launcher)
+            })
+        })
+        .collect();
     let status_done = Arc::new(AtomicBool::new(false));
     let status_thread = {
         let shared = Arc::clone(&shared);
         let status = Arc::clone(&status);
         let done = Arc::clone(&status_done);
         std::thread::spawn(move || {
+            let mut due = Instant::now();
             while !done.load(Ordering::SeqCst) {
-                if write_status(&status).is_err() {
-                    shared.fail();
-                    break;
-                }
-                for _ in 0..20 {
-                    if done.load(Ordering::SeqCst) {
+                let changed = refresh_status(&shared, &status);
+                if changed || Instant::now() >= due {
+                    due = Instant::now() + Duration::from_secs(2);
+                    if write_status(&status).is_err() {
+                        shared.fail();
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
                 }
+                std::thread::sleep(Duration::from_millis(100));
             }
         })
     };
-    let run = (|| -> Result<(), String> {
-        let prepared = phase(
-            &shared,
-            |_| Request::Prepare { epoch: generation },
-            Duration::from_secs(60),
-        )?;
-        let mut max_epoch = 0;
-        for (uid, response) in prepared {
-            let Some(account) = config.accounts.iter().find(|account| account.uid == uid) else {
-                return Err("unknown prepared worker".into());
-            };
-            let Response::Prepared {
-                uid: actual,
-                max_epoch: epoch,
-                scopes: actual_scopes,
-            } = response
-            else {
-                return Err("worker preparation refused".into());
-            };
-            let expected: HashSet<_> = account
-                .scopes
-                .iter()
-                .map(|scope| {
-                    (
-                        scope.host.clone(),
-                        scope.harness.clone(),
-                        scope.namespace.clone(),
-                    )
-                })
-                .collect();
-            let actual_set: HashSet<_> = actual_scopes.iter().cloned().collect();
-            if actual != uid || actual_set != expected || actual_set.len() != actual_scopes.len() {
-                return Err("worker scopes differ from configured scopes".into());
-            }
-            max_epoch = max_epoch.max(epoch);
-        }
-        for (account, child) in config.accounts.iter().zip(&mut children.0) {
-            verify_child(account, child)?;
-        }
-        let ready = phase(
-            &shared,
-            |_| Request::SetEpochFloor { epoch: max_epoch },
-            Duration::from_secs(60),
-        )?;
-        {
-            let mut status = status.lock().map_err(|_| "status state unavailable")?;
-            for (uid, response) in ready {
-                let Response::Ready { relay_pid } = response else {
-                    return Err("worker initialization refused".into());
-                };
-                if relay_pid == 0 {
-                    return Err("worker relay is unavailable".into());
-                }
-                let account = config
-                    .accounts
-                    .iter()
-                    .find(|account| account.uid == uid)
-                    .ok_or("unknown ready worker")?;
-                let entry = status
-                    .accounts
-                    .get_mut(&account.name)
-                    .ok_or("missing account status")?;
-                entry.relay_pid = relay_pid;
-            }
-        }
-        for (_, response) in phase(&shared, |_| Request::Activate {}, Duration::from_secs(60))? {
-            if !matches!(response, Response::Ok {}) {
-                return Err("worker activation refused".into());
-            }
-        }
-        if shared.fatal.load(Ordering::SeqCst) || stopped.load(Ordering::SeqCst) {
-            return Err("startup interrupted".into());
-        }
-        {
-            let mut status = status.lock().map_err(|_| "status state unavailable")?;
-            status.state = "ready";
-            for account in status.accounts.values_mut() {
-                account.state = "ready";
-            }
-        }
-        write_status(&status)?;
-        shared.active.store(true, Ordering::SeqCst);
-        shared.starting.store(false, Ordering::SeqCst);
-        schedule(&shared);
-        if shared.fatal.load(Ordering::SeqCst) {
-            return Err("worker or coordinator failed".into());
-        }
-        shared.active.store(false, Ordering::SeqCst);
-        // The workers fence new ingress before the bounded drain of admitted jobs.
-        for (_, response) in phase(&shared, |_| Request::Quiesce {}, RPC_TIMEOUT)? {
-            if !matches!(response, Response::Ok {}) {
-                return Err("worker quiesce refused".into());
-            }
-        }
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while Instant::now() < deadline && !shared.fatal.load(Ordering::SeqCst) {
-            let hooks = match shared.state.lock() {
-                Ok(state) => state.tickets.values().any(|ticket| ticket.hook.is_some()),
-                Err(_) => {
-                    shared.fail();
-                    break;
-                }
-            };
-            if shared.jobs.load(Ordering::SeqCst) == 0 && !hooks {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if shared.fatal.load(Ordering::SeqCst) {
-            return Err("worker failed during shutdown".into());
-        }
-        for (_, response) in phase(&shared, |_| Request::Stop {}, RPC_TIMEOUT)? {
-            if !matches!(response, Response::Ok {}) {
-                return Err("worker stop refused".into());
-            }
-        }
-        children.wait(Duration::from_secs(5))?;
-        Ok(())
-    })();
-    shared.active.store(false, Ordering::SeqCst);
-    for link in shared.links.values() {
-        link.close();
-    }
-    shared.fatal.store(true, Ordering::SeqCst);
-    let _ = dispatcher.join();
+    schedule(&shared);
+    let run = finish(&shared, supervisors);
     status_done.store(true, Ordering::SeqCst);
     let _ = status_thread.join();
     if let Ok(mut status) = status.lock() {
@@ -2000,9 +2369,90 @@ fn coordinate(config: SystemConfig, scopes: BTreeMap<Scope, u32>) -> Result<(), 
             account.state = final_state;
         }
     }
-    let final_status = write_status(&status);
-    drop(children);
-    run.and(final_status)
+    run.and(write_status(&status))
+}
+
+/// Ends the generation after its scheduler returned: in order on a stop signal,
+/// abruptly after a fault of the coordinator. Every worker is gone afterwards.
+fn finish(
+    shared: &Coordinator,
+    supervisors: Vec<std::thread::JoinHandle<bool>>,
+) -> Result<(), String> {
+    let run = if shared.fatal.load(Ordering::SeqCst) {
+        Err("coordinator failed".to_owned())
+    } else {
+        stop_workers(shared)
+    };
+    if run.is_err() {
+        shared.fail();
+    }
+    let mut clean = true;
+    for supervisor in supervisors {
+        clean &= supervisor.join().unwrap_or(false);
+    }
+    run.and(if clean {
+        Ok(())
+    } else {
+        Err("worker shutdown timed out".into())
+    })
+}
+
+/// Copies the workers' progress into the status; returns whether it changed.
+///
+/// The service is `ready` only while every configured account serves. After it
+/// was ready once, a lost account shows as `degraded` until it serves again.
+fn refresh_status(shared: &Coordinator, status: &Mutex<ServiceStatus>) -> bool {
+    let (Ok(state), Ok(mut status)) = (shared.state.lock(), status.lock()) else {
+        shared.fail();
+        return false;
+    };
+    let mut changed = false;
+    for account in status.accounts.values_mut() {
+        let Some(worker) = state.workers.get(&account.uid) else {
+            continue;
+        };
+        let name = match worker.stage {
+            Stage::Serving => "ready",
+            _ if account.state == "starting" => "starting",
+            _ => "restarting",
+        };
+        // The last process is gone and its number may belong to another one.
+        let pid = if name == "restarting" { 0 } else { worker.pid };
+        let next = (pid, worker.relay_pid, name);
+        changed |= next != (account.worker_pid, account.relay_pid, account.state);
+        (account.worker_pid, account.relay_pid, account.state) = next;
+    }
+    let ready = status.accounts.values().all(|row| row.state == "ready");
+    status.state = match (ready, status.state) {
+        (true, _) => "ready",
+        (false, "starting") => "starting",
+        (false, _) => "degraded",
+    };
+    changed
+}
+
+/// Fences new ingress, drains admitted jobs within a bound, then stops every
+/// serving worker. A worker lost meanwhile does not keep the others from it.
+fn stop_workers(shared: &Coordinator) -> Result<(), String> {
+    shared.active.store(false, Ordering::SeqCst);
+    let mut clean = phase(shared, || Request::Quiesce {}, STOP_TIMEOUT);
+    let deadline = Instant::now() + STOP_DRAIN;
+    while Instant::now() < deadline && !shared.fatal.load(Ordering::SeqCst) {
+        let hooks = match shared.state.lock() {
+            Ok(state) => state.tickets.values().any(|ticket| ticket.hook.is_some()),
+            Err(_) => return Err("coordinator failed during shutdown".into()),
+        };
+        if shared.jobs.load(Ordering::SeqCst) == 0 && !hooks {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    clean &= phase(shared, || Request::Stop {}, STOP_TIMEOUT);
+    if clean && !shared.fatal.load(Ordering::SeqCst) {
+        Ok(())
+    } else {
+        Err("worker failed during shutdown".into())
+    }
 }
 
 /// Starts a same-user worker with its inherited private coordinator connection.
@@ -2140,6 +2590,7 @@ mod tests {
 
     /// Creates an isolated coordinator with fixed namespaces and no OS processes.
     fn coordinator(links: BTreeMap<u32, Link>) -> Arc<Coordinator> {
+        let accounts: Vec<u32> = links.keys().copied().collect();
         let scopes = [Harness::CLAUDE_CODE, Harness::OPENCODE]
             .map(|harness| {
                 let scope = Scope {
@@ -2150,10 +2601,28 @@ mod tests {
                 (scope, 2000)
             })
             .into();
-        let coordinator = Coordinator::new(scopes, links, Arc::new(AtomicBool::new(false)));
+        let coordinator = Coordinator::new(scopes, &accounts, Arc::new(AtomicBool::new(false)));
+        for (uid, link) in links {
+            coordinator.install(uid, link, 0).unwrap();
+            coordinator.serve(uid, 0).unwrap();
+        }
         coordinator.active.store(true, Ordering::SeqCst);
-        coordinator.starting.store(false, Ordering::SeqCst);
         Arc::new(coordinator)
+    }
+
+    /// Handles the callbacks of all synthetic workers from their one queue.
+    fn dispatch_all(shared: Arc<Coordinator>, incoming: mpsc::Receiver<Incoming>) {
+        let mut backlog = Backlog::default();
+        while let Ok(input) = incoming.recv_timeout(Duration::from_secs(10)) {
+            let (Incoming::Request { peer_uid, .. }
+            | Incoming::Event { peer_uid, .. }
+            | Incoming::Closed { peer_uid }) = &input;
+            if matches!(input, Incoming::Closed { .. }) {
+                break;
+            }
+            let link = shared.links[peer_uid].get().unwrap();
+            handle_incoming(&shared, &link, input, &mut backlog);
+        }
     }
 
     /// Supplies a real source store behind a synthetic coordinator RPC peer.
@@ -2469,14 +2938,21 @@ mod tests {
             let drain = scope.spawn(|| drain_hook(&shared, 2000, wrong_actor.clone(), true, 0));
             let request = source.request();
             source.drain(request, wrong_actor.endpoint_epoch);
-            assert!(drain.join().unwrap().is_err());
+            assert!(matches!(
+                drain.join().unwrap().unwrap(),
+                Response::HookFrames { frames, .. } if frames.is_empty()
+            ));
         });
-        assert!(shared.fatal.load(Ordering::SeqCst));
+        // The refusing source is lost, the hook and the service are not.
+        assert!(shared.links[&1000].get().unwrap().is_closed());
+        assert!(!shared.fatal.load(Ordering::SeqCst));
         assert!(source.storage.attempt(1).unwrap().is_none());
 
-        let shared = coordinator(BTreeMap::new());
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (link, _worker) = HookWorker::new(1000, tx);
+        let shared = coordinator(BTreeMap::from([(1000, link)]));
         assert!(drain_hook(&shared, 1000, binding(), true, 0).is_err());
-        assert!(shared.fatal.load(Ordering::SeqCst));
+        assert!(shared.links[&1000].get().unwrap().is_closed());
     }
 
     /// Payload bytes per keep-all event: two never share one frame.
@@ -2781,7 +3257,8 @@ mod tests {
             )
             .is_err()
         );
-        assert!(shared.fatal.load(Ordering::SeqCst));
+        // No innocent source is asked or lost.
+        assert!(!shared.links[&1000].get().unwrap().is_closed());
         assert!(source.incoming.try_recv().is_err());
         {
             let state = shared.state.lock().unwrap();
@@ -2841,7 +3318,10 @@ mod tests {
     /// Scope lookup and callbacks are fenced by the actual fixed peer and every fence field.
     #[test]
     fn exact_scope_and_forged_ticket_are_refused() {
-        let shared = coordinator(BTreeMap::new());
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (forger, _forger) = HookWorker::new(1000, tx.clone());
+        let (honest, _honest) = HookWorker::new(2000, tx);
+        let shared = coordinator(BTreeMap::from([(1000, forger), (2000, honest)]));
         let binding = binding();
         assert_eq!(shared.target(&binding.address), Some(2000));
         let mut wrong = binding.address.clone();
@@ -2867,8 +3347,12 @@ mod tests {
                 evidence: "forged".into(),
             }),
         );
-        assert!(shared.fatal.load(Ordering::SeqCst));
-        assert!(shared.state.lock().unwrap().tickets.contains_key(&ticket));
+        // The forger alone loses its connection; nothing was recorded.
+        assert!(shared.links[&1000].get().unwrap().is_closed());
+        assert!(!shared.links[&2000].get().unwrap().is_closed());
+        assert!(!shared.fatal.load(Ordering::SeqCst));
+        let state = shared.state.lock().unwrap();
+        assert!(state.tickets[&ticket].updates.is_empty());
     }
 
     /// Held reasons are recorded only after validating the worker's category.
@@ -2903,7 +3387,7 @@ mod tests {
             let shared = coordinator(links);
             let dispatcher_shared = Arc::clone(&shared);
             let dispatcher =
-                std::thread::spawn(move || dispatch_incoming(dispatcher_shared, incoming_rx));
+                std::thread::spawn(move || dispatch_all(dispatcher_shared, incoming_rx));
             let target_thread = std::thread::spawn(move || {
                 let Incoming::Request {
                     request_id,
@@ -3071,8 +3555,7 @@ mod tests {
                 .unwrap();
         });
         let dispatcher_shared = Arc::clone(&shared);
-        let dispatcher =
-            std::thread::spawn(move || dispatch_incoming(dispatcher_shared, incoming_rx));
+        let dispatcher = std::thread::spawn(move || dispatch_all(dispatcher_shared, incoming_rx));
         dispatch_message(&shared, 1000, 2000, binding.address.clone());
         assert!(!observed_rx.recv_timeout(Duration::from_secs(3)).unwrap());
         if !close_callback {
@@ -3284,7 +3767,7 @@ mod tests {
         });
         let dispatcher = {
             let shared = Arc::clone(&shared);
-            std::thread::spawn(move || dispatch_incoming(shared, incoming_rx))
+            std::thread::spawn(move || dispatch_all(shared, incoming_rx))
         };
         dispatch_message(&shared, 1000, 2000, binding().address);
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -3600,12 +4083,8 @@ mod tests {
             state.busy.remove(&binding.address);
             shared.changed.notify_all();
         }
-        assert!(
-            done_rx
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap()
-                .is_ok()
-        );
+        // No account is connected here, so only the barrier itself is judged.
+        let _ = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         task.join().unwrap();
         assert!(
             !shared
@@ -3615,6 +4094,121 @@ mod tests {
                 .frozen
                 .contains(&binding.address)
         );
+    }
+
+    /// The status is `ready` only while every account serves; a later loss shows
+    /// as `degraded` with the one account that is being restarted.
+    #[test]
+    fn status_is_ready_only_while_every_account_serves() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let shared = Coordinator::new(BTreeMap::new(), &[1000, 2000], stopping);
+        let account = |uid| AccountStatus {
+            uid,
+            worker_pid: 0,
+            relay_pid: 0,
+            state: "starting",
+            version: "test",
+        };
+        let status = Mutex::new(ServiceStatus {
+            version: 1,
+            service_pid: 1,
+            invocation_id: String::new(),
+            updated_unix_ms: 0,
+            state: "starting",
+            accounts: [("a", 1000), ("b", 2000)]
+                .map(|(name, uid)| (name.to_owned(), account(uid)))
+                .into(),
+        });
+        let states = || {
+            refresh_status(&shared, &status);
+            let status = status.lock().unwrap();
+            let [a, b] = ["a", "b"].map(|name| status.accounts[name].state);
+            [status.state, a, b]
+        };
+        assert_eq!(states(), ["starting"; 3]);
+        shared.serve(1000, 11).unwrap();
+        shared.retire(1000);
+        assert_eq!(states(), ["starting"; 3]);
+        shared.serve(1000, 11).unwrap();
+        assert_eq!(states(), ["starting", "ready", "starting"]);
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .workers
+            .get_mut(&2000)
+            .unwrap()
+            .pid = 77;
+        shared.serve(2000, 12).unwrap();
+        assert_eq!(states(), ["ready"; 3]);
+        assert_eq!(status.lock().unwrap().accounts["b"].worker_pid, 77);
+        shared.retire(2000);
+        assert_eq!(states(), ["degraded", "ready", "restarting"]);
+        assert_eq!(status.lock().unwrap().accounts["b"].worker_pid, 0);
+        shared.serve(2000, 13).unwrap();
+        assert_eq!(states(), ["ready"; 3]);
+        assert!(!refresh_status(&shared, &status));
+        shared.stopping.store(true, Ordering::SeqCst);
+        assert!(shared.serve(2000, 14).is_err());
+    }
+
+    /// Every account may take a one-second commit for a binding: their time does
+    /// not add up against one shared deadline.
+    #[test]
+    fn a_binding_allows_every_account_its_own_slow_commit() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let mut links = BTreeMap::new();
+        let mut workers = Vec::new();
+        for uid in [1000, 1001, 1002, 1003, 2000] {
+            let (link, worker) = HookWorker::new(uid, tx.clone());
+            links.insert(uid, link);
+            workers.push((worker.link, worker.incoming));
+        }
+        let shared = coordinator(links);
+        std::thread::scope(|scope| {
+            for (link, incoming) in &mut workers {
+                scope.spawn(move || {
+                    for _ in 0..3 {
+                        let input = incoming.recv_timeout(Duration::from_secs(15));
+                        let Ok(Incoming::Request {
+                            request_id,
+                            request,
+                            ..
+                        }) = input
+                        else {
+                            return;
+                        };
+                        if matches!(request, Request::ApplyBinding { .. }) {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                        let _ = link.respond(request_id, Response::Ok {});
+                    }
+                });
+            }
+            assert!(apply_binding(&shared, 2000, binding()).is_ok());
+        });
+        assert!(!shared.fatal.load(Ordering::SeqCst));
+        assert!(workers.iter().all(|(link, _)| !link.is_closed()));
+    }
+
+    /// A binding overtaken by a newer one of its session changes no store and
+    /// costs no account its worker.
+    #[test]
+    fn an_overtaken_binding_reaches_no_store() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (link, mut worker) = HookWorker::new(2000, tx.clone());
+        let (other_link, mut other) = HookWorker::new(1000, tx);
+        let shared = coordinator(BTreeMap::from([(1000, other_link), (2000, link)]));
+        let older = binding();
+        let mut newer = binding();
+        newer.endpoint_epoch += 1;
+        renew_hook_binding(&shared, newer, [&mut other, &mut worker]);
+        assert!(apply_binding(&shared, 2000, older).is_ok());
+        assert!(worker.incoming.try_recv().is_err());
+        assert!(other.incoming.try_recv().is_err());
+        let state = shared.state.lock().unwrap();
+        assert!(state.frozen.is_empty());
+        assert!(state.workers.values().all(|worker| worker.owed.is_empty()));
     }
 
     /// A multi-frame flush keeps the recipient busy until every original fence settles.
@@ -3679,10 +4273,14 @@ mod tests {
         worker_thread.join().unwrap();
     }
 
-    /// An overdue hook fences the service rather than releasing its recipient.
+    /// An overdue hook costs only its own worker, and its recipient stays
+    /// reserved until that worker is retired.
     #[test]
-    fn expired_hook_stops_service_without_releasing_permit() {
-        let shared = coordinator(BTreeMap::new());
+    fn expired_hook_loses_its_worker_before_releasing_the_permit() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (source, _source) = HookWorker::new(1000, tx.clone());
+        let (target, _target) = HookWorker::new(2000, tx);
+        let shared = coordinator(BTreeMap::from([(1000, source), (2000, target)]));
         let binding = binding();
         let mut record = attempt(&binding, AttemptState::Invoking);
         record.deadline_ms = 1;
@@ -3691,10 +4289,420 @@ mod tests {
             state.busy.insert(binding.address.clone(), false);
         }
         let ticket = shared.ticket(1000, 2000, &record, false, true).unwrap();
-        schedule(&shared);
-        assert!(shared.fatal.load(Ordering::SeqCst));
+        let scheduler = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || schedule(&shared))
+        };
+        let lost = shared.links[&2000].get().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !lost.is_closed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lost.is_closed());
+        assert!(!shared.links[&1000].get().unwrap().is_closed());
+        assert!(!shared.fatal.load(Ordering::SeqCst));
+        {
+            let state = shared.state.lock().unwrap();
+            assert!(state.busy.contains_key(&binding.address));
+            assert!(state.tickets.contains_key(&ticket));
+        }
+        shared.stopping.store(true, Ordering::SeqCst);
+        scheduler.join().unwrap();
+        shared.retire(2000);
         let state = shared.state.lock().unwrap();
-        assert!(state.busy.contains_key(&binding.address));
-        assert!(state.tickets.contains_key(&ticket));
+        assert!(!state.busy.contains_key(&binding.address));
+        assert!(!state.tickets.contains_key(&ticket));
+    }
+
+    /// Frames that a source reserved after the hook's time ran out go back to
+    /// it as known unsent; the source keeps its connection.
+    #[test]
+    fn late_drained_frames_return_to_their_source() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (link, source) = HookWorker::new(1000, tx);
+        let shared = coordinator(BTreeMap::from([(1000, link)]));
+        let mut target = binding();
+        target.lifecycle = Lifecycle::Active;
+        target.capabilities.inject = true;
+        std::thread::scope(|scope| {
+            let drain = scope.spawn(|| drain_hook(&shared, 2000, target.clone(), true, 0));
+            let (id, request) = source.request();
+            assert!(matches!(request, Request::DrainInject { .. }));
+            assert!(matches!(
+                drain.join().unwrap().unwrap(),
+                Response::HookFrames { frames, .. } if frames.is_empty()
+            ));
+            let mut record = attempt(&target, AttemptState::Invoking);
+            record.effective_mode = EffectiveMode::Inject;
+            let fence = record.fence.clone();
+            let records = vec![*record];
+            let reply = Response::InjectFrames { records };
+            source.link.respond(id, reply).unwrap();
+            let (id, request) = source.request();
+            assert!(matches!(
+                request,
+                Request::RecordOutcome { fence: settled, outcome: WireOutcome::DeferredKnownUnsent { .. }, .. }
+                    if settled == fence
+            ));
+            source.link.respond(id, Response::Ok {}).unwrap();
+        });
+        assert!(!shared.links[&1000].get().unwrap().is_closed());
+        let state = shared.state.lock().unwrap();
+        assert!(state.tickets.is_empty() && state.busy.is_empty());
+    }
+
+    /// Connects synthetic workers, each with its own product dispatcher, which
+    /// ends with the worker's connection.
+    fn dispatched<const N: usize>(uids: [u32; N]) -> (Arc<Coordinator>, [HookWorker; N]) {
+        let mut links = BTreeMap::new();
+        let mut queues = Vec::new();
+        let workers = uids.map(|uid| {
+            let (tx, rx) = mpsc::sync_channel(64);
+            let (link, worker) = HookWorker::new(uid, tx);
+            links.insert(uid, link.clone());
+            queues.push((uid, link, rx));
+            worker
+        });
+        let shared = coordinator(links);
+        for (uid, link, rx) in queues {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || dispatch_incoming(&shared, uid, &link, &rx));
+        }
+        (shared, workers)
+    }
+
+    /// Waits up to five seconds for a condition on the coordinator state.
+    fn settles(shared: &Coordinator, condition: impl Fn(&CoordinatorState) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if condition(&shared.state.lock().unwrap()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// A context hook's own request for frames.
+    fn hook_drain() -> Request {
+        let mut target = binding();
+        target.lifecycle = Lifecycle::Active;
+        target.capabilities.inject = true;
+        Request::HookDrain {
+            binding: target,
+            tool_boundary: true,
+            reserved_wire_bytes: 0,
+        }
+    }
+
+    /// Asserts that `source` gets exactly this attempt back as known unsent.
+    fn returned_unsent(source: &HookWorker, expected: &AttemptFence) {
+        let (id, request) = source.request();
+        assert!(matches!(
+            request,
+            Request::RecordOutcome { fence, outcome: WireOutcome::DeferredKnownUnsent { .. }, .. }
+                if fence == *expected
+        ));
+        source.link.respond(id, Response::Ok {}).unwrap();
+    }
+
+    /// Many sessions of one account start at once while other accounts hold jobs
+    /// too: their bindings wait in turn, a hook is answered, nobody is lost.
+    #[test]
+    fn a_burst_of_bindings_costs_no_account_its_worker() {
+        let (shared, [worker]) = dispatched([2000]);
+        shared.jobs.fetch_add(4, Ordering::SeqCst);
+        let address = binding().address;
+        shared.state.lock().unwrap().frozen.insert(address.clone());
+        let HookWorker { link, incoming, .. } = worker;
+        std::thread::scope(|scope| {
+            let calls: Vec<_> = (0..63)
+                .map(|_| {
+                    let request = Request::ApplyBinding {
+                        binding: binding(),
+                        now_ms: 1,
+                    };
+                    scope.spawn(|| link.call(request, Duration::from_secs(30)))
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(500));
+            let asked = Instant::now();
+            let reply = link.call(hook_drain(), Duration::from_secs(5));
+            assert!(
+                matches!(reply, Ok(Response::HookFrames { frames, .. }) if frames.is_empty()),
+                "the hook was not answered"
+            );
+            assert!(asked.elapsed() < Duration::from_secs(1));
+            assert!(shared.jobs.load(Ordering::SeqCst) <= 4 + 12);
+            let responder = link.clone();
+            std::thread::spawn(move || {
+                while let Ok(Incoming::Request { request_id, .. }) = incoming.recv() {
+                    let _ = responder.respond(request_id, Response::Ok {});
+                }
+            });
+            shared.state.lock().unwrap().frozen.remove(&address);
+            shared.changed.notify_all();
+            for call in calls {
+                assert!(matches!(call.join().unwrap(), Ok(Response::Ok {})));
+            }
+        });
+        assert!(!link.is_closed() && !shared.fatal.load(Ordering::SeqCst));
+    }
+
+    /// While other accounts hold every job, a hook gets an empty answer, and a
+    /// report or a binding waits until a job is free.
+    #[test]
+    fn a_full_coordinator_loses_no_innocent_account() {
+        let (shared, [source, target]) = dispatched([1000, 2000]);
+        let binding = binding();
+        let record = attempt(&binding, AttemptState::Invoking);
+        let busy = |state: &mut CoordinatorState| state.busy.insert(record_address(), false);
+        busy(&mut shared.state.lock().unwrap());
+        let ticket = shared.ticket(1000, 2000, &record, false, true).unwrap();
+        shared.jobs.fetch_add(MAX_JOBS, Ordering::SeqCst);
+        let reply = target.link.call(hook_drain(), Duration::from_secs(5));
+        assert!(
+            matches!(reply, Ok(Response::HookFrames { frames, .. }) if frames.is_empty()),
+            "the hook was not answered"
+        );
+        let finished = Event::HookFinished {
+            source_uid: 1000,
+            ticket,
+            fence: record.fence.clone(),
+            outcome: WireOutcome::HookSubmitted {
+                evidence: "fixture flush".into(),
+            },
+        };
+        target.link.event(finished).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!target.link.is_closed());
+        assert!(source.incoming.try_recv().is_err());
+        shared.jobs.fetch_sub(MAX_JOBS, Ordering::SeqCst);
+        let (id, request) = source.request();
+        assert!(matches!(
+            request,
+            Request::RecordOutcome {
+                outcome: WireOutcome::HookSubmitted { .. },
+                ..
+            }
+        ));
+        source.link.respond(id, Response::Ok {}).unwrap();
+        assert!(settles(&shared, |state| state.tickets.is_empty()));
+    }
+
+    /// The one recipient address of these tests.
+    fn record_address() -> NativeAddress {
+        binding().address
+    }
+
+    /// An epoch far ahead of the clock costs its own account the worker and
+    /// reaches neither the common epoch nor another store.
+    #[test]
+    fn a_far_future_binding_stays_with_its_account() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (other_link, other) = HookWorker::new(1000, tx.clone());
+        let (link, worker) = HookWorker::new(2000, tx);
+        let shared = coordinator(BTreeMap::from([(1000, other_link), (2000, link)]));
+        let mut future = binding();
+        future.endpoint_epoch = current_unix_millis() + 2 * 24 * 60 * 60 * 1000;
+        // An accepted binding would ask the other store and end with its worker.
+        other.link.close();
+        assert!(apply_binding(&shared, 2000, future).is_err());
+        assert_eq!(shared.epoch.load(Ordering::SeqCst), 0);
+        let state = shared.state.lock().unwrap();
+        assert!(state.newest.is_empty());
+        assert!(state.workers.values().all(|worker| worker.owed.is_empty()));
+        // The loss itself is announced, but nothing was asked.
+        let asked = worker.incoming.try_recv();
+        assert!(!matches!(asked, Ok(Incoming::Request { .. })));
+        assert!(shared.links[&2000].get().unwrap().is_closed());
+        let mut near = binding();
+        near.endpoint_epoch = current_unix_millis() + 60 * 60 * 1000;
+        assert!(shared.valid_binding(2000, &near));
+    }
+
+    /// Frames reserved for a hook whose worker died before any byte of the reply
+    /// go back to their source.
+    #[test]
+    fn frames_for_a_dead_hook_worker_return_to_their_source() {
+        let (shared, [source, target]) = dispatched([1000, 2000]);
+        let hook = std::thread::spawn({
+            let link = target.link.clone();
+            move || link.call(hook_drain(), Duration::from_secs(5))
+        });
+        let (id, request) = source.request();
+        let Request::DrainInject { binding, .. } = request else {
+            panic!("expected an inject drain");
+        };
+        shared.lose(2000, "test loss");
+        shared.retire(2000);
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .busy
+            .insert(binding.address.clone(), false);
+        let mut record = attempt(&binding, AttemptState::Invoking);
+        record.effective_mode = EffectiveMode::Inject;
+        let fence = record.fence.clone();
+        let records = vec![*record];
+        let reply = Response::InjectFrames { records };
+        source.link.respond(id, reply).unwrap();
+        returned_unsent(&source, &fence);
+        assert!(settles(&shared, |state| {
+            state.tickets.is_empty() && state.busy.is_empty()
+        }));
+        assert!(hook.join().unwrap().is_err());
+    }
+
+    /// Routes one message whose target is lost either before or after it took
+    /// the hand-off; returns the source and the attempt's fence.
+    fn lose_target_of_message(taken: bool) -> (HookWorker, AttemptFence) {
+        let (shared, [source, target]) = dispatched([1000, 2000]);
+        let binding = binding();
+        let address = binding.address.clone();
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .busy
+            .insert(address.clone(), false);
+        let task = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || dispatch_message(&shared, 1000, 2000, address)
+        });
+        let attest = || {
+            let (id, request) = target.request();
+            assert!(matches!(request, Request::AttestMessage { .. }));
+            let binding = binding.clone();
+            target
+                .link
+                .respond(id, Response::Binding { binding })
+                .unwrap();
+        };
+        let grant = |state| {
+            let (id, _) = source.request();
+            if state == AttemptState::Invoking && !taken {
+                shared.lose(2000, "test loss");
+            }
+            let reply = Response::Attempt {
+                attempt: Some(attempt(&binding, state)),
+                delivery_scope: None,
+            };
+            source.link.respond(id, reply).unwrap();
+        };
+        attest();
+        grant(AttemptState::Reserved);
+        attest();
+        grant(AttemptState::Invoking);
+        let fence = attempt(&binding, AttemptState::Invoking).fence.clone();
+        if taken {
+            let (_, request) = target.request();
+            assert!(matches!(request, Request::SendMessage { .. }));
+            shared.lose(2000, "test loss");
+        } else {
+            returned_unsent(&source, &fence);
+        }
+        task.join().unwrap();
+        shared.retire(2000);
+        assert!(shared.state.lock().unwrap().tickets.is_empty());
+        (source, fence)
+    }
+
+    /// A message whose target was lost before any byte left stays queued.
+    #[test]
+    fn a_message_that_never_left_returns_to_its_source() {
+        lose_target_of_message(false);
+    }
+
+    /// A message that the target may have seen stays uncertain.
+    #[test]
+    fn a_message_that_may_have_left_is_never_deferred() {
+        let (source, _) = lose_target_of_message(true);
+        let more = source.incoming.recv_timeout(Duration::from_millis(300));
+        assert!(more.is_err());
+    }
+
+    /// What a worker reported before its loss is still recorded, in order.
+    #[test]
+    fn a_retired_worker_keeps_its_queued_reports() {
+        let (shared, [source, _target]) = dispatched([1000, 2000]);
+        let binding = binding();
+        let record = attempt(&binding, AttemptState::Invoking);
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .busy
+            .insert(binding.address.clone(), false);
+        let ticket = shared.ticket(1000, 2000, &record, false, true).unwrap();
+        let report = |update| {
+            observe_ticket(&shared, 2000, 1000, ticket, record.fence.clone(), update);
+        };
+        report(TicketUpdate::Evidence {
+            publisher: "source".into(),
+            event_id: "event".into(),
+            tier: EvidenceTier::HookEmitted,
+            detail: "fixture".into(),
+        });
+        let (id, request) = source.request();
+        assert!(matches!(request, Request::RecordEvidence { .. }));
+        report(TicketUpdate::Outcome(WireOutcome::HookSubmitted {
+            evidence: "fixture flush".into(),
+        }));
+        shared.retire(2000);
+        source.link.respond(id, Response::Ok {}).unwrap();
+        let (id, request) = source.request();
+        assert!(matches!(
+            request,
+            Request::RecordOutcome {
+                outcome: WireOutcome::HookSubmitted { .. },
+                ..
+            }
+        ));
+        source.link.respond(id, Response::Ok {}).unwrap();
+        assert!(settles(&shared, |state| {
+            state.tickets.is_empty() && state.busy.is_empty()
+        }));
+    }
+
+    /// An ordinary call never reaches a worker that is still in preparation.
+    #[test]
+    fn a_worker_in_preparation_gets_no_ordinary_call() {
+        let (shared, [_old]) = dispatched([1000]);
+        shared.retire(1000);
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (link, next) = HookWorker::new(1000, tx);
+        shared.install(1000, link.clone(), 1).unwrap();
+        let request = Request::Maintenance { now_ms: 1 };
+        let reply = shared.call(1000, request, Duration::from_millis(100));
+        assert!(reply.is_err());
+        assert!(!link.is_closed());
+        assert!(next.incoming.try_recv().is_err());
+    }
+
+    /// A store that knows a newer endpoint refuses a binding and keeps its worker.
+    #[test]
+    fn a_refused_binding_is_settled() {
+        let (shared, [other, own]) = dispatched([1000, 2000]);
+        std::thread::scope(|scope| {
+            let apply = scope.spawn(|| apply_binding(&shared, 2000, binding()));
+            for _ in 0..3 {
+                for (worker, refuses) in [(&other, true), (&own, false)] {
+                    let (id, request) = worker.request();
+                    let refused = refuses && matches!(request, Request::ApplyBinding { .. });
+                    let reply = if refused {
+                        Response::Failed {}
+                    } else {
+                        Response::Ok {}
+                    };
+                    worker.link.respond(id, reply).unwrap();
+                }
+            }
+            assert!(apply.join().unwrap().is_ok());
+        });
+        assert!(!other.link.is_closed() && !own.link.is_closed());
+        let state = shared.state.lock().unwrap();
+        assert!(state.workers.values().all(|worker| worker.owed.is_empty()));
     }
 }

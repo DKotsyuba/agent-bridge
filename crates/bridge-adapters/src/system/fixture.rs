@@ -10,6 +10,10 @@
 
 use super::*;
 
+/// Starts one worker process, as leader of its own process group, and returns
+/// it with the coordinator's end of its private connection.
+pub type FixtureLaunch = Box<dyn FnMut() -> (Child, UnixStream) + Send>;
+
 /// One account as the coordinator knows it.
 pub struct FixtureAccount {
     /// Synthetic UID that names the account in this coordinator only.
@@ -20,113 +24,134 @@ pub struct FixtureAccount {
     pub harness: String,
     /// Native store namespace of that scope.
     pub namespace: String,
-    /// The coordinator's end of the worker's private connection.
-    pub stream: UnixStream,
+    /// Starts the account's worker, once and after every loss.
+    pub launch: FixtureLaunch,
 }
 
-/// A running coordinator generation over externally started workers.
+/// Starts workers that all run under the caller's own UID.
+struct FixtureLauncher(FixtureLaunch);
+
+impl supervise::Launcher for FixtureLauncher {
+    /// Runs the test's own launch.
+    fn launch(&mut self) -> Result<(Child, UnixStream), String> {
+        Ok((self.0)())
+    }
+
+    /// The caller's UID, which every fixture worker shares.
+    fn process_uid(&self) -> u32 {
+        crate::os::process_facts(std::process::id())
+            .and_then(|facts| facts.uid)
+            .unwrap_or(0)
+    }
+
+    /// The caller has no separate account whose credentials could be checked.
+    fn verify(&self, _pid: u32) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A running coordinator generation over supervised workers.
 pub struct FixtureCoordinator {
     /// The product coordinator.
     shared: Arc<Coordinator>,
-    /// Its dispatcher and scheduler threads.
-    threads: Vec<std::thread::JoinHandle<()>>,
+    /// Its scheduler thread.
+    scheduler: Option<std::thread::JoinHandle<()>>,
+    /// One product supervisor per account.
+    supervisors: Vec<std::thread::JoinHandle<bool>>,
 }
 
 impl FixtureCoordinator {
-    /// Runs the product startup phases over `accounts` and starts routing.
-    ///
-    /// # Errors
-    ///
-    /// A worker that refuses a phase or loses its connection.
-    pub fn start(generation: u64, accounts: Vec<FixtureAccount>) -> Result<Self, String> {
-        let (sender, receiver) = mpsc::sync_channel(64);
-        let (mut scopes, mut links) = (BTreeMap::new(), BTreeMap::new());
-        for account in accounts {
-            let scope = Scope {
-                host: account.host,
-                harness: account.harness,
-                namespace: account.namespace,
-            };
-            scopes.insert(scope, account.uid);
-            let link = Link::new(account.stream, generation, account.uid, sender.clone())?;
-            links.insert(account.uid, link);
-        }
-        drop(sender);
+    /// Starts routing and the product supervisor of every account. Workers go
+    /// through the product startup phases; see [`FixtureCoordinator::ready`].
+    pub fn start(generation: u64, accounts: Vec<FixtureAccount>) -> Self {
+        let scope = |account: &FixtureAccount| Scope {
+            host: account.host.clone(),
+            harness: account.harness.clone(),
+            namespace: account.namespace.clone(),
+        };
+        let scopes = accounts.iter().map(|row| (scope(row), row.uid)).collect();
+        let uids: Vec<_> = accounts.iter().map(|account| account.uid).collect();
         let stopping = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Coordinator::new(scopes, links, stopping));
-        let dispatcher = {
-            let shared = Arc::clone(&shared);
-            std::thread::spawn(move || dispatch_incoming(shared, receiver))
-        };
-        let mut running = Self {
-            shared: Arc::clone(&shared),
-            threads: vec![dispatcher],
-        };
-        let timeout = Duration::from_secs(60);
-        let mut floor = 0;
-        for (_, response) in phase(&shared, |_| Request::Prepare { epoch: generation }, timeout)? {
-            let Response::Prepared { max_epoch, .. } = response else {
-                return Err("worker preparation refused".into());
-            };
-            floor = floor.max(max_epoch);
-        }
-        for (_, response) in phase(
-            &shared,
-            |_| Request::SetEpochFloor { epoch: floor },
-            timeout,
-        )? {
-            if !matches!(response, Response::Ready { .. }) {
-                return Err("worker initialization refused".into());
-            }
-        }
-        for (_, response) in phase(&shared, |_| Request::Activate {}, timeout)? {
-            if !matches!(response, Response::Ok {}) {
-                return Err("worker activation refused".into());
-            }
-        }
+        let shared = Arc::new(Coordinator::new(scopes, &uids, stopping));
         shared.active.store(true, Ordering::SeqCst);
-        shared.starting.store(false, Ordering::SeqCst);
-        // As in `coordinate`, one lost worker ends the generation for all.
-        running.threads.push(std::thread::spawn(move || {
-            schedule(&shared);
-            for link in shared.links.values() {
-                link.close();
-            }
-        }));
-        Ok(running)
+        let supervisors = accounts
+            .into_iter()
+            .map(|account| {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    let mut launcher = FixtureLauncher(account.launch);
+                    supervise::supervise(&shared, account.uid, generation, &mut launcher)
+                })
+            })
+            .collect();
+        let scheduler = {
+            let shared = Arc::clone(&shared);
+            Some(std::thread::spawn(move || schedule(&shared)))
+        };
+        Self {
+            shared,
+            scheduler,
+            supervisors,
+        }
+    }
+
+    /// Whether every account serves.
+    pub fn ready(&self) -> bool {
+        self.shared.accounts_at(true).len() == self.shared.links.len()
+    }
+
+    /// Whether account `uid` serves.
+    pub fn serving(&self, uid: u32) -> bool {
+        self.shared.serving(uid)
+    }
+
+    /// The current or last worker process of account `uid`.
+    pub fn pid(&self, uid: u32) -> u32 {
+        self.shared.state.lock().unwrap().workers[&uid].pid
     }
 
     /// Closes the private connection of account `uid` only, as a broken link.
     pub fn disconnect(&self, uid: u32) {
-        self.shared.links[&uid].close();
+        self.shared.lose(uid, "test disconnect");
     }
 
     /// Runs the product quiesce phase, which fences every worker's ingress and
-    /// new plans while its connection stays up.
+    /// new plans while its connection stays up. Returns whether all did.
+    pub fn quiesce(&self) -> bool {
+        phase(&self.shared, || Request::Quiesce {}, STOP_TIMEOUT)
+    }
+
+    /// Runs the product's orderly stop. A worker that is being replaced has
+    /// nothing to stop.
     ///
     /// # Errors
     ///
-    /// A worker that refuses the phase or loses its connection.
-    pub fn quiesce(&self) -> Result<(), String> {
-        phase(&self.shared, |_| Request::Quiesce {}, RPC_TIMEOUT).map(drop)
+    /// A serving worker that refused, was lost or had to be killed.
+    pub fn stop(mut self) -> Result<(), String> {
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        self.shared.wake_scheduler();
+        if let Some(scheduler) = self.scheduler.take() {
+            let _ = scheduler.join();
+        }
+        finish(&self.shared, std::mem::take(&mut self.supervisors))
     }
 
-    /// Whether this generation has failed.
+    /// Whether the whole service has failed.
     pub fn failed(&self) -> bool {
         self.shared.fatal.load(Ordering::SeqCst)
     }
 }
 
 impl Drop for FixtureCoordinator {
-    /// Ends the generation abruptly and joins its threads.
+    /// Ends the generation abruptly: every worker's process group is killed.
     fn drop(&mut self) {
         self.shared.fail();
         self.shared.wake_scheduler();
-        for link in self.shared.links.values() {
-            link.close();
+        for supervisor in self.supervisors.drain(..) {
+            let _ = supervisor.join();
         }
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
+        if let Some(scheduler) = self.scheduler.take() {
+            let _ = scheduler.join();
         }
     }
 }

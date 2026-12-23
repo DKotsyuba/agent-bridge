@@ -11,9 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::system_ipc::{
-    Event, Frame, Request, Response, read_frame, write_frame, write_frame_progress,
-};
+use crate::system_ipc::{Event, Frame, Request, Response, read_frame, write_frame_progress};
 
 /// Maximum simultaneous requests waiting for a reply on this connection.
 const MAX_PENDING: usize = 64;
@@ -92,7 +90,13 @@ impl State {
     }
 
     /// Writes under a bounded writer lock; any write failure closes the link.
-    fn send(&self, frame: &Frame, budget: Duration) -> Result<(), &'static str> {
+    /// `written` is set once any byte of the frame may have reached the peer.
+    fn send(
+        &self,
+        frame: &Frame,
+        budget: Duration,
+        written: &mut bool,
+    ) -> Result<(), &'static str> {
         let started = Instant::now();
         loop {
             if self.closed.load(Ordering::SeqCst) {
@@ -107,7 +111,7 @@ impl State {
             };
             match self.writer.try_lock() {
                 Ok(mut stream) => {
-                    let result = write_frame(&mut stream, frame, remaining);
+                    let result = write_frame_progress(&mut stream, frame, remaining, written);
                     drop(stream);
                     if result.is_err() {
                         self.close();
@@ -249,7 +253,18 @@ impl Link {
         request: Request,
         timeout: Duration,
     ) -> Result<Response, &'static str> {
-        self.call_with_writer_wait(request, timeout, || {})
+        self.call_progress(request, timeout, &mut false)
+    }
+
+    /// Like [`Link::call`]; sets `written` once any byte of the request may have
+    /// reached the peer. A failure without it proves that the peer saw nothing.
+    pub(crate) fn call_progress(
+        &self,
+        request: Request,
+        timeout: Duration,
+        written: &mut bool,
+    ) -> Result<Response, &'static str> {
+        self.call_with_writer_wait(request, timeout, written, || {})
     }
 
     /// Calls with a one-shot observation of writer contention for the concurrency test.
@@ -257,6 +272,7 @@ impl Link {
         &self,
         request: Request,
         timeout: Duration,
+        written: &mut bool,
         on_writer_wait: impl FnOnce(),
     ) -> Result<Response, &'static str> {
         let started = Instant::now();
@@ -304,7 +320,7 @@ impl Link {
                         request_id,
                         request,
                     };
-                    let result = write_frame(&mut stream, &frame, remaining);
+                    let result = write_frame_progress(&mut stream, &frame, remaining, written);
                     drop(stream);
                     if result.is_err() {
                         self.0.close();
@@ -336,6 +352,16 @@ impl Link {
 
     /// Sends the response to an inbound request or closes on failure.
     pub(crate) fn respond(&self, request_id: u64, response: Response) -> Result<(), &'static str> {
+        self.respond_progress(request_id, response, &mut false)
+    }
+
+    /// Like [`Link::respond`]; sets `written` once any byte may have left.
+    pub(crate) fn respond_progress(
+        &self,
+        request_id: u64,
+        response: Response,
+        written: &mut bool,
+    ) -> Result<(), &'static str> {
         self.0.send(
             &Frame::Response {
                 generation: self.0.generation,
@@ -343,6 +369,7 @@ impl Link {
                 response,
             },
             FRAME_TIMEOUT,
+            written,
         )
     }
 
@@ -354,6 +381,7 @@ impl Link {
                 event,
             },
             FRAME_TIMEOUT,
+            &mut false,
         )
     }
 
@@ -405,6 +433,7 @@ impl Link {
 mod tests {
     //! Socketpair tests cover reentrant RPC and fatal timeout handling.
     use super::*;
+    use crate::system_ipc::write_frame;
 
     /// Concurrent callers allocate IDs only after acquiring the writer, so
     /// every frame arrives in strictly increasing order.
@@ -423,9 +452,12 @@ mod tests {
                 let waiting_tx = waiting_tx.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    link.call_with_writer_wait(Request::Activate {}, Duration::from_secs(5), || {
-                        waiting_tx.send(()).unwrap()
-                    })
+                    link.call_with_writer_wait(
+                        Request::Activate {},
+                        Duration::from_secs(5),
+                        &mut false,
+                        || waiting_tx.send(()).unwrap(),
+                    )
                 })
             })
             .collect();

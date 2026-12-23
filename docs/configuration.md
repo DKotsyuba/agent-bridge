@@ -50,6 +50,38 @@ unverified native recipient is held rather than guessed; an uncertain hand-off
 is not automatically repeated. Linux Codex `auto` cannot promise an atomic
 idle-only native operation.
 
+Accounts fail separately. A worker that dies, loses its connection or does not
+answer in time is killed with its relay and started again after 0.5 seconds; the
+delay doubles with each further failure up to 60 seconds and starts over once a
+worker has served for a minute. The other accounts keep their workers. Messages
+to the missing account wait with a visible hold. A hand-off that its worker had in
+progress becomes a retained unknown outcome, never a repeat; one of which no byte
+had left the coordinator stays queued. An account that cannot start at all is
+tried at that rate without end. The whole service stops only on a stop signal or a
+fault of the coordinator itself.
+
+A new session is announced to every account in turn, so its `SessionStart` hook
+can wait up to 20 seconds for each account that hangs without dying. The installed
+hook client gives up after five seconds and lets the host continue. One account
+has at most 12 requests in work: further new sessions wait, and a context hook
+beyond that gets no Push, which stays queued for a later hook.
+
+An account whose database or session reports an endpoint epoch more than a day
+ahead of the clock is refused alone (`account epoch lies in the future` or
+`invalid binding facts`). Correct the host clock before you look for another cause.
+
+A start takes synced commits for every stored session in every account, so a
+saturated disk can delay `ready` by minutes.
+
+The coordinator logs each loss as `system_account_lost` with the `uid`, the first
+known cause (`detail`) and the delay (`restart_ms`). A worker that loses the
+coordinator logs `system_worker_failed` with `coordinator connection lost`: that
+is the consequence, so look for the cause in the coordinator's own entries, which
+only root and journal readers see. `/run/agent-bridge/status.json` reports
+`ready` only while every configured account has passed every startup phase,
+`starting` before that and `degraded` after a later loss, each with the state of
+every account. `worker_pid` is 0 while an account is `restarting`.
+
 Each account's own daemon configuration may optionally include `[pull]` with
 `config = "/ABS/path/pull.toml"`. The account worker, running as the account
 user after UID drop, loads and validates that file itself with the same
@@ -951,7 +983,7 @@ MCP results with `isError` or `is_error` present and not literally `false` are f
 
 Input limits are layered. Every ordinary hook input is capped at 64 KiB. The read ceiling is 1 MiB only for Claude Code or Codex invoked with a valid `--pull-gen <G>`; an input over 64 KiB is accepted only if it is a strict JSON object with no duplicate keys for a primary Run receipt event: `PostToolUse` of one exact Run start tool with a nonblank string `tool_use_id` and absent or null `agent_id` and `agent_transcript_path`. Inputs over 64 KiB that are ineligible, contain duplicate keys, or exceed 1 MiB fail locally before exchange. Expanded events also preflight the serialized registry-only admission frame, using the largest possible retry `spent_ms` metadata and trailing LF, to at most 64 KiB; ordinary events keep only the 64 KiB input cap and may exceed 64 KiB on the wire when registry fields alone fill the input. Normalization stays bounded: Codex serialized result strings decode up to 1 MiB, JSON text mirrors up to 4096 bytes, batches hold 1–20 jobs, and the normalized receipt is at most 2048 bytes. The provider receives only the unchanged bounded Pull request frame (at most 512 KiB; reply frame at most 256 KiB), and the channel request-line bound remains 128 KiB. Verification is synthetic only: an 80 KiB eligible Run input passed the hook binary and a contradictory batch result was refused; no live host qualification, activation, or full parity is claimed.
 
-The paired `agent-run hook bridge-pull` producer supports only `--transport codex_queue` (default) and `claude_uds`, matching the request harness, and refuses OpenCode and `--quiet`; it answers `empty` for non-root, other events or non-Run tools and `unavailable` for transport, harness, native-field or session mismatch, never falls back to legacy hooks, and keeps its existing status rules (0 after a reply line, 1 when no valid reply could be written with payload-free stderr, 124 missed deadline, 2 usage or local precondition); `shadow` makes no durable writes. The existing `agent-run hook bind --quiet` remains an independent binding-only fallback: it performs the same bindings (including per-job batch outcomes), prints `{}` instead of host context, keeps its stderr diagnostics and exit status (a failed batch job still exits 2), is refused on `hook context` and `hook bridge-pull`, and shares one binding with Pull in either order; it is not a context route.
+The paired `agent-run hook bridge-pull` producer supports only `--transport codex_queue` (default) and `claude_uds`, matching the request harness, and refuses OpenCode and `--quiet`; it answers `empty` for non-root, other events or non-Run tools and `unavailable` for transport, harness, native-field or session mismatch, never falls back to legacy hooks, and keeps its existing status rules (0 after a reply line, 1 when no valid reply could be written with payload-free stderr, 124 missed deadline, 2 usage or local precondition); `shadow` makes no durable writes. The existing `agent-run hook bind --quiet` remains an independent binding-only fallback: it performs the same bindings (including per-job batch outcomes), prints `{}` instead of host context, always exits 0, records failures in the Agent Run log, is refused on `hook context` and `hook bridge-pull`, and shares one binding with Pull in either order; it is not a context route.
 
 ### Checking Pull before adding `--pull-gen`
 

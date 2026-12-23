@@ -6,6 +6,8 @@ source, and the crates are not published to crates.io.
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-23
+
 ### Added
 
 - Pull producers accept `repeats`: whether text that was not delivered is offered
@@ -20,6 +22,26 @@ source, and the crates are not published to crates.io.
   cookies stay as they were. This also delivers a message above 10,000 bytes. A
   `PostToolUse` producer takes part only with `repeats = true`. No wire or schema
   changed. See [Push turn](docs/configuration.md#push-turn).
+- One slow or lost account no longer stops the Linux system service. Every late or
+  failed call to one account's worker used to end the service for all accounts,
+  and calls to several accounts shared one deadline: 2.4 seconds for a hook drain
+  and 4 seconds for a session binding, also while sessions were restored at
+  start. A disk or processor stall of that length was enough, and so were synced
+  commits of one second each on a saturated disk. Now each account has its own
+  bound that allows for such commits, a lost worker is replaced alone with a
+  doubling delay, and `status.json` reports `ready` only while every configured
+  account serves (`degraded` after a loss). A hook that runs out of time leaves the asked account
+  alone, and frames reserved too late for it stay queued. A session that starts
+  again while an earlier hook still holds unconfirmed frames waits for that hook.
+- The coordinator logs why it lost an account (`system_account_lost`).
+- One busy or broken account cannot cost another one its worker. An account has at
+  most 12 requests in work and the rest waits; an endpoint epoch more than a day
+  ahead of the clock is refused with its own account; a late answer to a hook's
+  request for Push no longer closes the connection. The hook is still answered
+  within three seconds, and frames that come later stay queued.
+- A hand-off of which no byte had left when its worker was lost stays queued
+  instead of ending as `outcome_unknown`, and reports that a lost worker had
+  already sent are still recorded.
 
 ## [0.12.1] - 2026-12-22
 

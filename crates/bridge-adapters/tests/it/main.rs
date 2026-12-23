@@ -33,6 +33,8 @@ mod pull_joint;
 mod qualify_codex;
 #[path = "../system_deliver.rs"]
 mod system_deliver;
+#[path = "../system_faults.rs"]
+mod system_faults;
 #[path = "../system_multi_uid.rs"]
 mod system_multi_uid;
 #[path = "../system_owner.rs"]
