@@ -45,7 +45,7 @@ impl supervise::Launcher for FixtureLauncher {
     }
 
     /// The caller has no separate account whose credentials could be checked.
-    fn verify(&self, _child: &mut Child) -> Result<(), String> {
+    fn verify(&self, _pid: u32) -> Result<(), String> {
         Ok(())
     }
 }

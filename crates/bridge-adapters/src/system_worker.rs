@@ -30,7 +30,7 @@ use crate::server::pull::{PullConfig, PullState, SYSTEM_DRAIN_RPC};
 use crate::server::{
     ChannelServer, Custody, DeliveryRef, DeliverySink, HookSelection, private_directory,
 };
-use crate::system_ipc::{BindingFacts, Event, Request, Response};
+use crate::system_ipc::{BindingFacts, Event, HookFrame, Request, Response, WireOutcome};
 use crate::system_link::{Incoming, Link};
 use bridge_core::framing::RecipientNote;
 
@@ -264,6 +264,27 @@ fn wait_for_relay(
     }
 }
 
+/// Bound of one hook drain call. The hook itself is answered after
+/// [`SYSTEM_DRAIN_RPC`]; this longer bound only finds a hung coordinator.
+const LATE_DRAIN_RPC: Duration = Duration::from_secs(20);
+
+/// Returns frames that came after their hook was answered: no hook saw them.
+fn return_late_frames(link: &Link, source_uid: u32, frames: Vec<HookFrame>) {
+    for frame in frames {
+        let event = Event::LateOutcome {
+            source_uid,
+            ticket: frame.ticket,
+            fence: frame.record.fence,
+            outcome: WireOutcome::DeferredKnownUnsent {
+                evidence: "hook was answered before its frames arrived".into(),
+            },
+        };
+        if link.event(event).is_err() {
+            return;
+        }
+    }
+}
+
 /// Routes native hooks and Claude callbacks back to their source via the parent.
 struct RemoteDelivery {
     /// Owner line used only when this worker delivers to its native account.
@@ -281,14 +302,34 @@ impl RemoteDelivery {
         tool_boundary: bool,
         reserved_wire_bytes: usize,
     ) -> Result<HookSelection, String> {
-        match self.link.call(
-            Request::HookDrain {
-                binding: facts(attestation, self.recipient_note.as_ref()),
-                tool_boundary,
-                reserved_wire_bytes,
-            },
-            SYSTEM_DRAIN_RPC,
-        ) {
+        let request = Request::HookDrain {
+            binding: facts(attestation, self.recipient_note.as_ref()),
+            tool_boundary,
+            reserved_wire_bytes,
+        };
+        let link = self.link.clone();
+        // A rendezvous: the reply is either taken here or returned to the sender.
+        let (sender, receiver) = mpsc::sync_channel(0);
+        std::thread::Builder::new()
+            .name("bridge-system-drain".into())
+            .spawn(move || {
+                let reply = link.call(request, LATE_DRAIN_RPC);
+                if let Err(mpsc::SendError(Ok(Response::HookFrames { source_uid, frames }))) =
+                    sender.send(reply)
+                {
+                    return_late_frames(&link, source_uid, frames);
+                }
+            })
+            .map_err(|_| "hook selection unavailable")?;
+        let reply = match receiver.recv_timeout(SYSTEM_DRAIN_RPC) {
+            // The hook is answered in time; only the coordinator is late.
+            Err(mpsc::RecvTimeoutError::Timeout) => return Ok(HookSelection::Idle),
+            // The call was never sent: too many others wait on this healthy link.
+            Ok(Err(_)) if !self.link.is_closed() => return Ok(HookSelection::Idle),
+            Ok(reply) => reply,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("hook selection failed"),
+        };
+        match reply {
             Ok(Response::HookFrames { source_uid, frames })
                 if frames.iter().all(|frame| {
                     let record = &frame.record;
@@ -328,17 +369,23 @@ impl RemoteDelivery {
 impl DeliverySink for RemoteDelivery {
     /// Waits until the parent has installed the binding in the source stores.
     fn observe_binding(&self, attestation: &Attestation, now_ms: u64) -> Result<(), String> {
-        match self.link.call(
-            Request::ApplyBinding {
+        let deadline = Instant::now() + crate::system::BINDING_TIMEOUT;
+        loop {
+            let request = Request::ApplyBinding {
                 binding: facts(attestation, self.recipient_note.as_ref()),
                 now_ms,
-            },
-            crate::system::BINDING_TIMEOUT,
-        ) {
-            Ok(Response::Ok {}) => Ok(()),
-            _ => {
-                self.link.close();
-                Err("binding synchronization failed".into())
+            };
+            match self.link.call(request, crate::system::BINDING_TIMEOUT) {
+                Ok(Response::Ok {}) => return Ok(()),
+                // Not sent: many sessions start at once and fill the link's call
+                // table. Every slot in it becomes free again.
+                Err(_) if !self.link.is_closed() && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    self.link.close();
+                    return Err("binding synchronization failed".into());
+                }
             }
         }
     }
@@ -1701,11 +1748,10 @@ mod tests {
         assert!(!pull_active(&phase, &link));
     }
 
-    /// A corrupted or unbounded manifest cannot reach a hook or message carrier.
-    #[test]
-    fn manifest_integrity_and_bounds() {
+    /// An invoking attempt with a matching manifest.
+    fn synthetic_attempt() -> AttemptRecord {
         let manifest = "frozen payload".to_owned();
-        let mut record = AttemptRecord {
+        AttemptRecord {
             fence: AttemptFence {
                 attempt_seq: 1,
                 recipient: "recipient".into(),
@@ -1734,7 +1780,13 @@ mod tests {
             accept_to_dispatch_ms: None,
             updated_ms: 0,
             note: None,
-        };
+        }
+    }
+
+    /// A corrupted or unbounded manifest cannot reach a hook or message carrier.
+    #[test]
+    fn manifest_integrity_and_bounds() {
+        let mut record = synthetic_attempt();
         assert!(valid_manifest(&record));
         record.manifest.push('!');
         assert!(!valid_manifest(&record));
@@ -1754,5 +1806,108 @@ mod tests {
         record.manifest = "x".repeat(bridge_core::framing::MAX_FRAMED_BYTES + 1);
         record.fence.manifest_hash = crate::server::sha256_hex(record.manifest.as_bytes());
         assert!(!valid_manifest(&record));
+    }
+
+    /// A remote sink of one session, its coordinator's link and requests.
+    fn remote() -> (RemoteDelivery, Attestation, Link, mpsc::Receiver<Incoming>) {
+        use bridge_core::dispatch::{Capabilities, Lifecycle};
+
+        let (local, parent) = UnixStream::pair().unwrap();
+        let (worker_tx, _) = mpsc::sync_channel(2);
+        let (parent_tx, parent_rx) = mpsc::sync_channel(128);
+        let sink = RemoteDelivery {
+            recipient_note: None,
+            link: Link::new(local, 1, 0, worker_tx).unwrap(),
+        };
+        let capabilities = Capabilities {
+            inject: true,
+            message: false,
+        };
+        let address = NativeAddress::new("host", Harness::CLAUDE_CODE, "store", "session");
+        let attestation = Attestation::verified(
+            address.unwrap(),
+            "session",
+            1,
+            Lifecycle::Active,
+            capabilities,
+            "proof",
+        );
+        let parent = Link::new(parent, 1, 2000, parent_tx).unwrap();
+        (sink, attestation.unwrap(), parent, parent_rx)
+    }
+
+    /// A coordinator that is a little late answers no hook, but costs the healthy
+    /// worker nothing: the hook goes on in time and the late frame is returned.
+    #[test]
+    fn a_late_drain_answers_the_hook_and_returns_its_frames() {
+        let (sink, attestation, parent, requests) = remote();
+        let asked = Instant::now();
+        let selection = sink.drain_hook(&attestation, 1, &DispatchTiming::default(), true);
+        assert!(asked.elapsed() < Duration::from_millis(3_500));
+        assert!(matches!(selection, Ok(HookSelection::Idle)));
+        let Ok(Incoming::Request { request_id, .. }) = requests.try_recv() else {
+            panic!("expected one hook drain request");
+        };
+        let record = synthetic_attempt();
+        let fence = record.fence.clone();
+        let frames = vec![HookFrame { ticket: 7, record }];
+        let reply = Response::HookFrames {
+            source_uid: 1000,
+            frames,
+        };
+        parent.respond(request_id, reply).unwrap();
+        let Ok(Incoming::Event {
+            event:
+                Event::LateOutcome {
+                    source_uid: 1000,
+                    ticket: 7,
+                    fence: returned,
+                    outcome: WireOutcome::DeferredKnownUnsent { .. },
+                },
+            ..
+        }) = requests.recv_timeout(Duration::from_secs(2))
+        else {
+            panic!("expected the late frame back");
+        };
+        assert_eq!(returned, fence);
+        assert!(!sink.link.is_closed());
+    }
+
+    /// More sessions than the link has call slots may bind at once: the rest
+    /// wait, a hook goes on without frames, and the link stays up.
+    #[test]
+    fn a_full_call_table_keeps_the_link() {
+        let (sink, attestation, parent, requests) = remote();
+        std::thread::scope(|scope| {
+            let bindings: Vec<_> = (0..80)
+                .map(|_| scope.spawn(|| sink.observe_binding(&attestation, 1)))
+                .collect();
+            let mut open = Vec::new();
+            while open.len() < 64 {
+                let Ok(Incoming::Request { request_id, .. }) =
+                    requests.recv_timeout(Duration::from_secs(5))
+                else {
+                    panic!("expected a binding");
+                };
+                open.push(request_id);
+            }
+            let drained = sink.drain_hook(&attestation, 1, &DispatchTiming::default(), true);
+            assert!(matches!(drained, Ok(HookSelection::Idle)));
+            for request_id in open {
+                parent.respond(request_id, Response::Ok {}).unwrap();
+            }
+            for _ in 64..80 {
+                let Ok(Incoming::Request { request_id, .. }) =
+                    requests.recv_timeout(Duration::from_secs(5))
+                else {
+                    panic!("expected a waiting binding");
+                };
+                parent.respond(request_id, Response::Ok {}).unwrap();
+            }
+            for binding in bindings {
+                assert!(binding.join().unwrap().is_ok());
+            }
+        });
+        assert!(!sink.link.is_closed());
     }
 }

@@ -31,8 +31,8 @@ pub(super) trait Launcher: Send {
     fn launch(&mut self) -> Result<(Child, UnixStream), String>;
     /// The UID the worker process must report.
     fn process_uid(&self) -> u32;
-    /// Checks the kernel credentials of the prepared worker.
-    fn verify(&self, child: &mut Child) -> Result<(), String>;
+    /// Checks the kernel credentials of the prepared worker process, unreaped.
+    fn verify(&self, pid: u32) -> Result<(), String>;
 }
 
 /// The product launcher: the configured account behind `setpriv`.
@@ -57,28 +57,28 @@ impl Launcher for AccountLauncher {
     }
 
     /// Requires the configured identity without any capability.
-    fn verify(&self, child: &mut Child) -> Result<(), String> {
-        verify_child(&self.account, child)
+    fn verify(&self, pid: u32) -> Result<(), String> {
+        verify_child(&self.account, pid)
     }
+}
+
+/// Whether a child has exited. It stays unreaped, so its process group number
+/// cannot be reused before the group is killed.
+pub(super) fn exited(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+        stat.rsplit_once(") ")
+            .is_none_or(|(_, rest)| rest.starts_with(['Z', 'X']))
+    })
 }
 
 /// A worker process whose group is always killed and whose leader is reaped.
 struct Process(Child);
 
 impl Process {
-    /// Whether the leader has exited. It stays unreaped, so its process group
-    /// number cannot be reused before the group is killed.
-    fn exited(&self) -> bool {
-        fs::read_to_string(format!("/proc/{}/stat", self.0.id())).map_or(true, |stat| {
-            stat.rsplit_once(") ")
-                .is_none_or(|(_, rest)| rest.starts_with(['Z', 'X']))
-        })
-    }
-
     /// Lets the disconnected worker stop its relay; returns whether it did.
     fn wait_exit(&self, shared: &Coordinator) -> bool {
         let deadline = Instant::now() + EXIT_TIMEOUT;
-        while !self.exited() {
+        while !exited(self.0.id()) {
             if Instant::now() >= deadline || shared.fatal.load(Ordering::SeqCst) {
                 return false;
             }
@@ -164,7 +164,7 @@ fn run_worker_once(
     launcher: &mut dyn Launcher,
 ) -> Result<(Duration, bool), String> {
     let (child, stream) = launcher.launch()?;
-    let mut process = Process(child);
+    let process = Process(child);
     let (sender, incoming) = mpsc::sync_channel(64);
     let link = Link::new(stream, generation, uid, sender)?;
     shared.install(uid, link.clone(), process.0.id())?;
@@ -176,7 +176,7 @@ fn run_worker_once(
             .map_err(|_| "worker dispatcher unavailable")?
     };
     let mut served = Duration::ZERO;
-    match bring_up(shared, uid, generation, &link, launcher, &mut process.0) {
+    match bring_up(shared, uid, generation, &link, launcher, process.0.id()) {
         Ok(()) => {
             let since = Instant::now();
             while !link.is_closed() {
@@ -201,7 +201,7 @@ fn bring_up(
     generation: u64,
     link: &Link,
     launcher: &dyn Launcher,
-    child: &mut Child,
+    pid: u32,
 ) -> Result<(), String> {
     let Response::Prepared {
         uid: actual,
@@ -227,7 +227,10 @@ fn bring_up(
     if actual != launcher.process_uid() || unique != expected || unique.len() != scopes.len() {
         return Err("worker scopes differ from configured scopes".into());
     }
-    launcher.verify(child)?;
+    launcher.verify(pid)?;
+    if !plausible_epoch(max_epoch) {
+        return Err("account epoch lies in the future".into());
+    }
     shared.epoch.fetch_max(max_epoch, Ordering::SeqCst);
     // Bindings of other accounts that changed while this one was away.
     while let Some(binding) = shared.owed_binding(uid)? {
@@ -235,8 +238,9 @@ fn bring_up(
             binding: binding.clone(),
             now_ms: current_unix_millis(),
         };
-        // A refusal means that the store already knows a newer endpoint.
-        link.call(request, RPC_TIMEOUT)?;
+        if !shared.binding_answered(uid, &link.call(request, RPC_TIMEOUT)?) {
+            return Err("worker refused an operation".into());
+        }
         shared.settle_binding(uid, &binding);
     }
     shared.passed_first_round(uid);
@@ -259,4 +263,102 @@ fn bring_up(
         return Err("worker activation refused".into());
     }
     shared.serve(uid, relay_pid)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Startup of one synthetic worker over a socketpair.
+    use super::*;
+
+    /// Names the account; it never starts a process.
+    struct NoLaunch;
+
+    impl Launcher for NoLaunch {
+        /// Unused: the tests connect their worker themselves.
+        fn launch(&mut self) -> Result<(Child, UnixStream), String> {
+            Err("no process".into())
+        }
+
+        /// The one account's UID.
+        fn process_uid(&self) -> u32 {
+            2000
+        }
+
+        /// There is no process to check.
+        fn verify(&self, _pid: u32) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Brings up a worker whose store reports `max_epoch` and refuses every
+    /// binding; returns the result and the service's highest epoch.
+    fn start(max_epoch: u64, owed: Option<BindingFacts>) -> (Result<(), String>, u64) {
+        let scope = Scope {
+            host: "host".into(),
+            harness: "claude-code".into(),
+            namespace: "store".into(),
+        };
+        let scopes = BTreeMap::from([(scope, 2000)]);
+        let shared = Coordinator::new(scopes, &[2000], Arc::new(AtomicBool::new(false)));
+        if let Some(binding) = owed {
+            let mut state = shared.state.lock().unwrap();
+            let worker = state.workers.get_mut(&2000).unwrap();
+            worker.owed.insert(binding.address.clone(), binding);
+        }
+        let (parent, child) = UnixStream::pair().unwrap();
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let link = Link::new(parent, 7, 2000, tx).unwrap();
+        let (tx, requests) = mpsc::sync_channel(8);
+        let worker = Link::new(child, 7, 0, tx).unwrap();
+        shared.install(2000, link.clone(), 1).unwrap();
+        std::thread::spawn(move || {
+            while let Ok(Incoming::Request {
+                request_id,
+                request,
+                ..
+            }) = requests.recv()
+            {
+                let reply = match request {
+                    Request::Prepare { .. } => Response::Prepared {
+                        uid: 2000,
+                        max_epoch,
+                        scopes: vec![("host".into(), "claude-code".into(), "store".into())],
+                    },
+                    Request::ApplyBinding { .. } => Response::Failed {},
+                    Request::SetEpochFloor { .. } => Response::Ready { relay_pid: 1 },
+                    _ => Response::Ok {},
+                };
+                let _ = worker.respond(request_id, reply);
+            }
+        });
+        let result = bring_up(&shared, 2000, 7, &link, &NoLaunch, 1);
+        (result, shared.epoch.load(Ordering::SeqCst))
+    }
+
+    /// A database with an epoch far ahead of the clock stops its own account
+    /// only; the common epoch stays as it was.
+    #[test]
+    fn a_far_future_store_stays_with_its_account() {
+        let hour = 60 * 60 * 1000;
+        let (result, epoch) = start(current_unix_millis() + 48 * hour, None);
+        assert!(result.is_err());
+        assert_eq!(epoch, 0);
+        let near = current_unix_millis() + hour;
+        assert_eq!(start(near, None), (Ok(()), near));
+    }
+
+    /// A process that ended is found without reaping it, so its number stays
+    /// reserved until its group is killed.
+    #[test]
+    fn an_exited_worker_stays_unreaped() {
+        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exited(child.id()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(exited(child.id()));
+        assert!(Path::new(&format!("/proc/{}", child.id())).exists());
+        assert!(child.wait().unwrap().success());
+        assert!(exited(child.id()));
+    }
 }

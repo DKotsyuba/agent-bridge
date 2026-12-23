@@ -391,6 +391,7 @@ impl Write for BoundedBuffer {
 
 /// Serializes under the bound, then writes a frame within one absolute timeout.
 /// An error after any bytes were written requires closing the socket.
+#[cfg(test)]
 pub(crate) fn write_frame(
     stream: &mut UnixStream,
     frame: &Frame,
