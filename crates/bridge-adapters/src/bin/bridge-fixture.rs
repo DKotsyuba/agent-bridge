@@ -55,6 +55,10 @@
 //!   requests get), `owner_log` (probe connections, the strict request
 //!   frames received and the harness child's pid), `owner_stop_harness` (ends only the harness child) and
 //!   `owner_die` (the owner exits at once, leaving the harness orphaned).
+//!   With `BRIDGE_FIXTURE_OWNER_HIDDEN` set the harness environment names no owner;
+//!   the owner registers the session itself: `session_open` (`channel`, `line`)
+//!   sends one line on a connection it keeps and answers the reply,
+//!   `session_send` (`line`) sends a later line, `session_close` ends it.
 //! - `bridge-fixture mcp <socket>` (or `mcp-seal`) with `_meta` JSON on
 //!   stdin: attests through `RegistryAttestor` (sealing a proof) and prints
 //!   the result. The harness `mcp` command takes `"seal": true`.
@@ -628,6 +632,24 @@ fn owner_serve(listener: UnixListener, state: Arc<Mutex<OwnerState>>) {
     }
 }
 
+/// Sends one line on a new connection to `channel` and reads one reply line. The
+/// connection stays open; an unusable one gives a null reply.
+fn open_session(channel: &Value, line: &str) -> (Option<UnixStream>, Value) {
+    let path = channel.as_str().unwrap_or_default();
+    let Ok(mut stream) = UnixStream::connect(path) else {
+        return (None, Value::Null);
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut answer = String::new();
+    if writeln!(stream, "{line}").is_ok() {
+        let _ = BufReader::new(&stream).read_line(&mut answer);
+    }
+    (
+        Some(stream),
+        serde_json::from_str(&answer).unwrap_or_default(),
+    )
+}
+
 /// The scripted stand-in owner process: binds its socket, starts the harness as
 /// its direct child and multiplexes owner commands with harness forwarding.
 fn owner(directory: &str) {
@@ -666,6 +688,12 @@ fn owner(directory: &str) {
         .arg("harness")
         .env("BRIDGE_NATIVE_OWNER_SOCKET", &socket)
         .env_remove("BRIDGE_NATIVE_OWNER_SOCKET_V2");
+    if std::env::var_os("BRIDGE_FIXTURE_OWNER_HIDDEN").is_some() {
+        command
+            .env_remove("BRIDGE_NATIVE_OWNER_SOCKET")
+            .env_remove("BRIDGE_NATIVE_OWNER_FEATURES");
+    }
+    let mut session: Option<UnixStream> = None;
     if v2_enabled {
         command.env("BRIDGE_NATIVE_OWNER_SOCKET_V2", &v2_socket);
     }
@@ -689,6 +717,20 @@ fn owner(directory: &str) {
                 let state = state.lock().unwrap();
                 json!({"probes": state.probes, "frames": state.frames, "v2_frames":state.v2_frames,"run_queries":state.run_queries,"harness_pid": child.id()})
             }
+            "session_open" => {
+                let line = command["line"].to_string();
+                let (stream, reply) = open_session(&command["channel"], &line);
+                session = stream;
+                reply
+            }
+            "session_send" => {
+                let line = format!("{}\n", command["line"]);
+                let sent = session
+                    .as_mut()
+                    .is_some_and(|stream| stream.write_all(line.as_bytes()).is_ok());
+                json!({"ok": sent})
+            }
+            "session_close" => json!({"ok": session.take().is_some()}),
             "owner_set_receipt" => {
                 state.lock().unwrap().run_receipt = command["receipt"].clone();
                 json!({"ok":true})

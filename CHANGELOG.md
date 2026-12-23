@@ -6,6 +6,24 @@ source, and the crates are not published to crates.io.
 
 ## [Unreleased]
 
+### Added
+
+- The owner of a harness without Bridge hooks can register its session on the
+  native channel: `session_offer`, `session_register` and `session_turn`. Messages
+  then reach the session through the owner socket, also during a turn, and nothing
+  enters the harness. The registration needs the same checks as the native owner
+  route, lives as long as its connection and names the only producers the session
+  accepts; every other one is refused as `recipient_restricted`. It works in the
+  standalone daemon and the Linux system service. An earlier release refuses the
+  offer. No setting or schema changed. See
+  [Supervised sessions](docs/linux-native-owner.md#supervised-sessions).
+
+### Fixed
+
+- Linux system service: a hook callback closed out of order no longer keeps its
+  recipient reserved after the account worker restarts, and a slow worker is no
+  longer lost only because several other accounts call it at the same time.
+
 ## [0.12.2] - 2026-12-23
 
 ### Added

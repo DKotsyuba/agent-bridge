@@ -65,17 +65,9 @@ impl OwnerOnlyCarrier {
         crate::registry::refresh_stale(&self.registry);
         let candidate = lock_registry(&self.registry).message_candidate(recipient)?;
         let (attestation, binding) = candidate.validate()?;
-        let socket = crate::owner::locate(
-            &self.registry,
-            binding.harness,
-            binding.peer_incarnation.as_ref(),
-        )?
-        .ok_or("the recipient has no supported native owner")?;
-        let active_input = self.active_input
-            && crate::owner::accepts_active_input(
-                binding.harness,
-                binding.peer_incarnation.as_ref(),
-            )?;
+        let socket = crate::owner::locate(&self.registry, &binding)?
+            .ok_or("the recipient has no supported native owner")?;
+        let active_input = self.active_input && crate::owner::accepts_active_input(&binding)?;
         lock_registry(&self.registry).message_current(&candidate)?;
         Ok((attestation, binding, socket, active_input))
     }

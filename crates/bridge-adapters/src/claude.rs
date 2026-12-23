@@ -1423,17 +1423,9 @@ impl ClaudeLaterCarrier {
         if candidate.discovered() {
             return Err("replacement requires a verified native hook".into());
         }
-        let socket = crate::owner::locate(
-            &self.registry,
-            binding.harness,
-            binding.peer_incarnation.as_ref(),
-        )?
-        .ok_or("native owner locator is no longer present")?;
-        let active_input = self.active_input
-            && crate::owner::accepts_active_input(
-                binding.harness,
-                binding.peer_incarnation.as_ref(),
-            )?;
+        let socket = crate::owner::locate(&self.registry, &binding)?
+            .ok_or("native owner locator is no longer present")?;
+        let active_input = self.active_input && crate::owner::accepts_active_input(&binding)?;
         lock_registry(&self.registry).message_current(&candidate)?;
         Ok((attestation, binding, socket, active_input))
     }
@@ -1614,15 +1606,15 @@ impl ClaudeLaterCarrier {
             Ok((_, binding)) => binding,
             Err(reason) => return defer(format!("recipient not attested: {reason}")),
         };
-        match crate::owner::checked_locator(binding.harness, binding.peer_incarnation.as_ref()) {
-            Ok(None) if attempt.active_input() => {
+        match crate::owner::has_owner(&binding) {
+            Ok(false) if attempt.active_input() => {
                 return defer("the native owner route changed before handoff".into());
             }
-            Ok(None) => {}
-            Ok(Some(_)) if attempt.proof_ref.starts_with(CLAUDE_INBOX_ROUTE) => {
+            Ok(false) => {}
+            Ok(true) if attempt.proof_ref.starts_with(CLAUDE_INBOX_ROUTE) => {
                 return defer("the Claude inbox route changed before handoff".into());
             }
-            Ok(Some(_)) => return self.send_owner(attempt, &address, delivery.source_uid),
+            Ok(true) => return self.send_owner(attempt, &address, delivery.source_uid),
             Err(reason) => return defer(reason),
         }
         if binding.epoch != attempt.fence.endpoint_epoch {
@@ -1970,9 +1962,7 @@ impl DispatchCarrier for ClaudeLaterCarrier {
             registry.message_candidate(recipient)?
         };
         let (_, binding) = candidate.validate()?;
-        if crate::owner::checked_locator(binding.harness, binding.peer_incarnation.as_ref())?
-            .is_some()
-        {
+        if crate::owner::has_owner(&binding)? {
             let (attestation, _, _, active_input) = self.owner_route(recipient)?;
             return crate::owner::attest(attestation, active_input);
         }

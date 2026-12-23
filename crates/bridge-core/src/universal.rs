@@ -660,6 +660,7 @@ fn storage_error(error: impl Into<CoreError>) -> ApiError {
         },
         CoreError::Conflict { .. } => failure(ErrorClass::Conflict, "custody_conflict"),
         CoreError::Unsupported(_) => failure(ErrorClass::Unsupported, "native_mode_unsupported"),
+        CoreError::Restricted(_) => failure(ErrorClass::Forbidden, "recipient_restricted"),
         CoreError::InvalidEnvelope(_) => failure(ErrorClass::Invalid, "invalid_envelope"),
         _ => failure(ErrorClass::Unavailable, "storage_unavailable"),
     }

@@ -705,6 +705,7 @@ mod tests {
             transcript: None,
             desktop_message_only: false,
             gateway: false,
+            supervised: None,
         };
         (dir, listener, binding)
     }

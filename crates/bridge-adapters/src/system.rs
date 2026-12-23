@@ -718,6 +718,9 @@ impl Coordinator {
     fn valid_binding(&self, peer: u32, binding: &BindingFacts) -> bool {
         binding.recipient_note_bytes <= bridge_core::framing::MAX_RECIPIENT_NOTE_BYTES
             && plausible_epoch(binding.endpoint_epoch)
+            && binding.producers.as_ref().is_none_or(|producers| {
+                producers.names.len() <= bridge_core::dispatch::MAX_ACCEPTED_PRODUCERS
+            })
             && self.target(&binding.address) == Some(peer)
             && Attestation::verified(
                 binding.address.clone(),
@@ -795,7 +798,7 @@ impl Coordinator {
             state.workers.get(&uid).filter(|row| up(row)).ok_or(())?;
             slot.get().filter(|link| !link.is_closed()).ok_or(())?
         };
-        link.call_progress(request, timeout, written)
+        link.call_progress(request.within(uid), timeout, written)
             .map_err(|error| {
                 // Only this connection: its replacement may already be installed.
                 slot.note(error.to_owned());
@@ -1265,7 +1268,7 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                 shared.fail();
                 return;
             };
-            let Some(entry) = state.tickets.get(&ticket) else {
+            let Some(entry) = state.tickets.get_mut(&ticket) else {
                 return;
             };
             if entry.initial
@@ -1277,7 +1280,12 @@ fn process_ticket(shared: &Coordinator, ticket: u64) {
                     // Its worker is lost already; a new one is not to blame.
                     continue;
                 }
-                shared.lose(entry.target, "callback closed out of order");
+                let target = entry.target;
+                // Only the retirement of its worker settles this ticket now: a
+                // ticket left in processing would hold its recipient for ever.
+                entry.processing = false;
+                drop(state);
+                shared.lose(target, "callback closed out of order");
                 return;
             }
             state.tickets.remove(&ticket);
@@ -2551,6 +2559,7 @@ mod tests {
             multi_event_frames: false,
             active_input: false,
             recipient_note_bytes: 0,
+            producers: None,
         }
     }
 
@@ -4664,6 +4673,34 @@ mod tests {
         assert!(settles(&shared, |state| {
             state.tickets.is_empty() && state.busy.is_empty()
         }));
+    }
+
+    /// A callback closed out of order loses the worker, not the recipient.
+    #[test]
+    fn a_callback_closed_out_of_order_frees_its_recipient() {
+        let (shared, [_source, _target]) = dispatched([1000, 2000]);
+        let binding = binding();
+        let record = attempt(&binding, AttemptState::Invoking);
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .busy
+            .insert(binding.address.clone(), false);
+        let ticket = shared.ticket(1000, 2000, &record, false, true).unwrap();
+        let fence = record.fence.clone();
+        observe_ticket(&shared, 2000, 1000, ticket, fence, TicketUpdate::Closed);
+        assert!(settles(&shared, |state| {
+            state.tickets.values().all(|entry| !entry.processing)
+        }));
+        assert!(
+            shared.links[&2000]
+                .get()
+                .is_none_or(|link| link.is_closed())
+        );
+        shared.retire(2000);
+        let state = shared.state.lock().unwrap();
+        assert!(state.tickets.is_empty() && state.busy.is_empty());
     }
 
     /// An ordinary call never reaches a worker that is still in preparation.

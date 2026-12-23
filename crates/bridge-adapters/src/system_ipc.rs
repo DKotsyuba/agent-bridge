@@ -9,7 +9,9 @@ use std::io::{self, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use bridge_core::dispatch::{AttemptFence, AttemptRecord, Capabilities, Lifecycle, Outcome};
+use bridge_core::dispatch::{
+    AcceptedProducers, AttemptFence, AttemptRecord, Capabilities, Lifecycle, Outcome,
+};
 use bridge_core::recovery::EvidenceTier;
 use bridge_core::types::NativeAddress;
 use serde::{Deserialize, Serialize};
@@ -62,6 +64,25 @@ pub(crate) struct BindingFacts {
     /// UTF-8 bytes reserved for the destination's configured note, including its newline.
     #[serde(default)]
     pub recipient_note_bytes: usize,
+    /// The only producers the target accepts, with their account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producers: Option<AcceptedProducers>,
+}
+
+impl Request {
+    /// Narrows the producers of a custody operation to those of `account`, the
+    /// account whose store applies it: publisher names are unique only there.
+    pub(crate) fn within(mut self, account: u32) -> Self {
+        if let Request::ApplyBinding { binding, .. }
+        | Request::ReserveMessage { binding, .. }
+        | Request::MarkInvoking { binding, .. }
+        | Request::DrainInject { binding, .. } = &mut self
+            && let Some(producers) = &mut binding.producers
+        {
+            *producers = producers.within(account);
+        }
+        self
+    }
 }
 
 /// An explicitly scoped coordinator operation, never an arbitrary command.
@@ -493,6 +514,7 @@ mod tests {
             multi_event_frames: true,
             active_input: false,
             recipient_note_bytes: 0,
+            producers: None,
         }
     }
 

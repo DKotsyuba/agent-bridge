@@ -319,6 +319,52 @@ pub struct Attestation {
     multi_event_frames: bool,
     /// The proven native owner also accepts input for a running session.
     active_input: bool,
+    /// The only producers this route accepts; `None` accepts every one.
+    producers: Option<AcceptedProducers>,
+}
+
+/// Most producers one route can name.
+pub const MAX_ACCEPTED_PRODUCERS: usize = 8;
+
+/// The only producers a restricted recipient accepts, all of one account.
+///
+/// Publisher names are unique only within the store of one account. An adapter
+/// that serves a store must narrow the list with [`Self::within`] before core
+/// sees it, because core compares names alone.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedProducers {
+    /// UID of the account whose store holds these publishers.
+    pub account: u32,
+    /// Publisher names; an empty list accepts nothing.
+    pub names: Vec<crate::PublisherId>,
+}
+
+impl AcceptedProducers {
+    /// The list as the store of `account` must apply it: unchanged for the named
+    /// account, empty for every other one.
+    pub fn within(&self, account: u32) -> Self {
+        let mut own = self.clone();
+        if own.account != account {
+            own.names.clear();
+        }
+        own
+    }
+
+    /// Whether `publisher` is one of the names.
+    pub(crate) fn accepts(&self, publisher: &str) -> bool {
+        self.names.iter().any(|name| name.as_str() == publisher)
+    }
+
+    /// The SQL condition on an event row `e` that selects only these publishers.
+    fn condition(&self) -> String {
+        let names: Vec<String> = self
+            .names
+            .iter()
+            .map(|name| format!("'{}'", name.as_str().replace('\'', "''")))
+            .collect();
+        format!(" AND e.publisher_id IN ({})", names.join(","))
+    }
 }
 
 impl Attestation {
@@ -366,6 +412,7 @@ impl Attestation {
             proof_ref,
             multi_event_frames: false,
             active_input: false,
+            producers: None,
         })
     }
 
@@ -386,6 +433,20 @@ impl Attestation {
     pub fn with_active_input(mut self, enabled: bool) -> Self {
         self.active_input = enabled;
         self
+    }
+
+    /// Limits the route to the named producers; `None` removes the limit.
+    ///
+    /// Core refuses new events of any other publisher once the binding is
+    /// observed and never selects or invokes one under this attestation.
+    pub fn with_producers(mut self, producers: Option<AcceptedProducers>) -> Self {
+        self.producers = producers;
+        self
+    }
+
+    /// The only producers this route accepts, or `None` without a limit.
+    pub fn producers(&self) -> Option<&AcceptedProducers> {
+        self.producers.as_ref()
     }
 
     /// Whether the adapter opted this route into active input.
@@ -1532,12 +1593,13 @@ fn reserve_in(
     let now = to_sql(now_ms)?;
     fence_binding(tx, attestation, now_ms)?;
     supersede_stale_snapshots(tx, Some(&recipient))?;
-    let resume_gate =
-        if mode == EffectiveMode::Message && attestation.proof_ref.starts_with(LIVE_RESUME_ROUTE) {
-            RESUME_HISTORY_GATE
-        } else {
-            ""
-        };
+    let mut route_gate = attestation
+        .producers
+        .as_ref()
+        .map_or_else(String::new, AcceptedProducers::condition);
+    if mode == EffectiveMode::Message && attestation.proof_ref.starts_with(LIVE_RESUME_ROUTE) {
+        route_gate.push_str(RESUME_HISTORY_GATE);
+    }
     let active_input =
         mode == EffectiveMode::Message && attestation.proof_ref.starts_with(ACTIVE_INPUT_ROUTE);
     let keep_message_work = mode == EffectiveMode::Inject || active_input;
@@ -1545,7 +1607,7 @@ fn reserve_in(
     if let Some(reason) = hold {
         let waiting: bool = tx.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM events e WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate}
+                "SELECT EXISTS (SELECT 1 FROM events e WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{route_gate}
                  AND NOT {NEWER_SNAPSHOT} AND (e.mode IN {} OR (e.urgent = 1 AND {})))",
                 widest_modes(mode),
                 tool_boundary
@@ -1574,7 +1636,7 @@ fn reserve_in(
                 &format!(
                     "SELECT e.publisher_id, e.event_id, e.policy_class, e.scope_key, e.lineage_key, e.urgent
                      FROM events e
-                     WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate} AND NOT {NEWER_SNAPSHOT} AND ({modes})
+                     WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{route_gate} AND NOT {NEWER_SNAPSHOT} AND ({modes})
                      ORDER BY {DISPATCH_ORDER}
                      LIMIT 1"
                 ),
@@ -1653,7 +1715,7 @@ fn reserve_in(
     if policy_class == "batch" {
         let mut statement = tx.prepare(&format!(
             "SELECT e.publisher_id, e.event_id FROM events e
-             WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate} AND ({modes}) AND e.scope_key = ?3 AND e.urgent = ?4
+             WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{route_gate} AND ({modes}) AND e.scope_key = ?3 AND e.urgent = ?4
              ORDER BY e.acceptance_seq LIMIT {MAX_MANIFEST_MEMBERS}"
         ))?;
         candidates = statement
@@ -1667,7 +1729,7 @@ fn reserve_in(
         Some(tx.prepare(&format!(
             "SELECT e.publisher_id, e.event_id, {bucket}, e.acceptance_seq FROM events e
              JOIN events h ON h.publisher_id = ?3 AND h.event_id = ?4
-             WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{resume_gate} AND ({modes}) AND e.publisher_id = h.publisher_id
+             WHERE {DISPATCH_CANDIDATE}{RETRY_READY}{route_gate} AND ({modes}) AND e.publisher_id = h.publisher_id
                AND e.policy_class = 'keep_all' AND e.mode = h.mode
                AND e.delivery_scope_key = h.delivery_scope_key
                AND ({bucket}, e.acceptance_seq) > (?5,?6)
@@ -1999,6 +2061,10 @@ impl Storage {
     /// event arrives: publication then refuses, before acceptance, a mode this
     /// recipient is known not to support, and a stale endpoint is fenced.
     /// A stale epoch is a [`CoreError::Fence`] refusal.
+    ///
+    /// An attestation with a producer limit ([`Attestation::with_producers`]) also
+    /// makes publication refuse every other producer, until this store observes the
+    /// address without a limit under a newer epoch, or closes.
     pub fn observe_binding(
         &mut self,
         attestation: &Attestation,
@@ -2007,6 +2073,7 @@ impl Storage {
         let tx = self.begin()?;
         fence_binding(&tx, attestation, now_ms)?;
         tx.commit()?;
+        self.admission.observe_producers(attestation);
         Ok(())
     }
 
@@ -2449,6 +2516,12 @@ impl Storage {
                 tx,
                 "the attested endpoint no longer matches the reserved address or epoch".into(),
             );
+        }
+        if attestation.producers.as_ref().is_some_and(|producers| {
+            let mut members = record.members.iter();
+            members.any(|member| !producers.accepts(&member.publisher))
+        }) {
+            return release(tx, "the recipient does not accept this producer".into());
         }
         let active_input = record.active_input() && attestation.takes_active_input();
         let route = active_input.then(|| attestation.active_input_route());

@@ -730,6 +730,7 @@ impl From<CoreError> for Refusal {
             CoreError::Fence(_) => "fence",
             CoreError::Busy(_) => "busy",
             CoreError::Unsupported(_) => "unsupported",
+            CoreError::Restricted(_) => "forbidden",
             CoreError::Storage(_) | CoreError::Integrity(_) => "internal",
         };
         Refusal::new(class, error.to_string())

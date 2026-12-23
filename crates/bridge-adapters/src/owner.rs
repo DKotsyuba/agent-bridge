@@ -57,7 +57,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::desktop::{connect, read_exact, remaining};
 use crate::os;
-use crate::registry::{Registry, owner_executable_current};
+use crate::registry::{RecipientBinding, Registry, owner_executable_current};
 use crate::server::lock_registry;
 
 /// Environment variable of the native process that names its owner socket.
@@ -129,18 +129,32 @@ pub(crate) fn checked_locator(
     bracketed(harness, managed, locator)
 }
 
-/// Whether the owner of `harness` advertises active input in the harness
-/// environment. Any other value than `active_v1` is absence; an environment
-/// that cannot be read is an error, so nothing is sent on a guess.
-pub(crate) fn accepts_active_input(
-    harness: (u32, u64),
-    managed: Option<&os::attempt::KernelIncarnation>,
-) -> Result<bool, String> {
-    bracketed(harness, managed, |pid| {
+/// Whether the owner of `recipient` advertises active input, in its registration
+/// or else in the harness environment. Any other value than `active_v1` is
+/// absence; an environment that cannot be read is an error, so nothing is sent on
+/// a guess.
+pub(crate) fn accepts_active_input(recipient: &RecipientBinding) -> Result<bool, String> {
+    if let Some(own) = &recipient.supervised {
+        return Ok(own.active_input);
+    }
+    let managed = recipient.peer_incarnation.as_ref();
+    bracketed(recipient.harness, managed, |pid| {
         os::process_env_checked(pid, FEATURES)
             .map(|value| value.is_some_and(|value| value == ACTIVE_INPUT))
             .map_err(|_| "native owner features are unreadable".into())
     })
+}
+
+/// Whether the features of a session registration include active input.
+pub(crate) fn lists_active_input(features: &[String]) -> bool {
+    features.iter().any(|feature| feature == ACTIVE_INPUT)
+}
+
+/// Whether `recipient` has a native owner, registered or named by the harness
+/// environment; see [`checked_locator`] for the errors.
+pub(crate) fn has_owner(recipient: &RecipientBinding) -> Result<bool, String> {
+    Ok(recipient.supervised.is_some()
+        || checked_locator(recipient.harness, recipient.peer_incarnation.as_ref())?.is_some())
 }
 
 /// Attests an owner-routed recipient for the message path: an idle one as
@@ -193,29 +207,44 @@ fn bracketed<T>(
 }
 
 /// Validates a present owner locator for the exact harness incarnation and
-/// proves the live owner with a read-only connection that writes nothing.
+/// proves the live owner with a read-only connection that writes nothing. The
+/// socket of a registered session is the locator; otherwise the harness
+/// environment names it.
 ///
-/// Returns `Ok(None)` when the harness environment has no locator (legacy
+/// Returns `Ok(None)` when neither names one (legacy
 /// route) and the validated socket path otherwise. Any malformed, unqualified,
 /// dead or mismatched owner is an error: a present locator holds and never
 /// falls back to another route. Takes the registry lock only briefly for
 /// in-memory checks, never across socket I/O.
 pub(crate) fn locate(
     registry: &Mutex<Registry>,
+    recipient: &RecipientBinding,
+) -> Result<Option<PathBuf>, String> {
+    let managed = recipient.peer_incarnation.as_ref();
+    let socket = match &recipient.supervised {
+        Some(own) => own.socket.clone(),
+        None => match checked_locator(recipient.harness, managed)? {
+            Some(raw) => PathBuf::from(raw),
+            None => return Ok(None),
+        },
+    };
+    let uid = lock_registry(registry).owner_uid();
+    prove_socket(&socket, recipient.harness, managed, uid)?;
+    Ok(Some(socket))
+}
+
+/// Requires `socket` to be private and served by the exact owner of `harness`,
+/// over a connection that writes nothing.
+pub(crate) fn prove_socket(
+    socket: &Path,
     harness: (u32, u64),
     managed: Option<&os::attempt::KernelIncarnation>,
-) -> Result<Option<PathBuf>, String> {
-    let raw = checked_locator(harness, managed)?;
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let socket = PathBuf::from(raw);
-    let uid = lock_registry(registry).owner_uid();
-    check_socket(&socket, uid)?;
-    let stream = connect(&socket, Instant::now() + PROBE_BUDGET)
+    uid: u32,
+) -> Result<(), String> {
+    check_socket(socket, uid)?;
+    let stream = connect(socket, Instant::now() + PROBE_BUDGET)
         .map_err(|_| "native owner socket is not connectable".to_string())?;
-    verify_peer(&stream, harness, managed, uid)?;
-    Ok(Some(socket))
+    verify_peer(&stream, harness, managed, uid)
 }
 
 /// Requires `path` to be a canonical absolute socket, mode 0600 and owned by
@@ -252,7 +281,7 @@ pub(crate) fn check_socket(path: &Path, uid: u32) -> Result<(), String> {
 /// the build the owner loaded ([`owner_executable_current`]). Process
 /// facts are re-read here, so a reused or replaced process never inherits an
 /// earlier proof.
-fn verify_peer(
+pub(crate) fn verify_peer(
     stream: &UnixStream,
     harness: (u32, u64),
     managed: Option<&os::attempt::KernelIncarnation>,

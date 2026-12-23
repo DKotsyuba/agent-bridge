@@ -435,6 +435,9 @@ pub struct Harnessed {
     stdout: BufReader<ChildStdout>,
 }
 
+/// Features value that hides the owner from the harness; see [`Harnessed::start_hidden`].
+const HIDDEN_OWNER: &str = "hidden";
+
 impl Harnessed {
     /// Starts a distinct owned synthetic Run recovery endpoint in an existing
     /// private directory after the previous socket path has been removed.
@@ -562,6 +565,12 @@ impl Harnessed {
         )
     }
 
+    /// Like [`Harnessed::start_owned`], but nothing in the harness environment
+    /// names the owner; it must register the session on the channel.
+    pub fn start_hidden(harness: Harness, store: &Path, directory: &Path) -> Harnessed {
+        Self::start_owned_with_features(harness, store, directory, HIDDEN_OWNER)
+    }
+
     /// Starts a synthetic managed owner with an explicit launch and optional
     /// separate v2/receipt sockets; no inherited locator is ever retained.
     pub fn start_owned_v2(
@@ -621,6 +630,7 @@ impl Harnessed {
             .env_remove("BRIDGE_NATIVE_OWNER_SOCKET_V2")
             .env_remove("BRIDGE_NATIVE_OWNER_FEATURES")
             .env_remove("BRIDGE_FIXTURE_OWNER_V2")
+            .env_remove("BRIDGE_FIXTURE_OWNER_HIDDEN")
             .env_remove("AGENT_RUN_LAUNCH_ID")
             .env(variable, value)
             .env_remove("CODEX_APP_TOOLS_PIPE_PATH")
@@ -633,8 +643,14 @@ impl Harnessed {
         if v2_enabled {
             command.env("BRIDGE_FIXTURE_OWNER_V2", "1");
         }
-        if let Some(features) = features {
-            command.env("BRIDGE_NATIVE_OWNER_FEATURES", features);
+        match features {
+            Some(HIDDEN_OWNER) => {
+                command.env("BRIDGE_FIXTURE_OWNER_HIDDEN", "1");
+            }
+            Some(features) => {
+                command.env("BRIDGE_NATIVE_OWNER_FEATURES", features);
+            }
+            None => {}
         }
         let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();

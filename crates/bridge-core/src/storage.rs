@@ -10,7 +10,7 @@
 //! from the per-event delivery state (`delivery`), which tracks attempts and
 //! unresolved effects.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -460,7 +460,7 @@ pub struct Storage {
     /// Coalesced notification after durable acceptance.
     pub(crate) accepted: Option<std::sync::mpsc::SyncSender<()>>,
     /// In-memory admission fences, serialized with publications by the owner.
-    admission: Admission,
+    pub(crate) admission: Admission,
 }
 
 /// Volatile admission fences; the service holds the storage mutex while using them.
@@ -469,7 +469,14 @@ pub(crate) struct Admission {
     ingress_active: bool,
     /// Canonical recipients temporarily fenced from new custody.
     frozen_recipients: HashSet<String>,
+    /// Recipients that accept only named producers, with the endpoint epoch that
+    /// said so. Memory only: selection applies the limit of the live attestation,
+    /// so a lost entry costs the early refusal and nothing else.
+    restricted: HashMap<String, (u64, crate::dispatch::AcceptedProducers)>,
 }
+
+/// Most producer limits kept; past it the oldest epoch is forgotten.
+const MAX_RESTRICTED: usize = 4_096;
 
 impl Admission {
     /// Refuses a new mutation while coordinated ingress is fenced.
@@ -492,6 +499,46 @@ impl Admission {
         }
         Ok(())
     }
+
+    /// Refuses a producer that a restricted recipient does not accept.
+    fn check_producer(&self, envelope: &Envelope) -> Result<(), CoreError> {
+        let recipient = envelope.recipient.to_canonical_string();
+        match self.restricted.get(&recipient) {
+            Some((_, producers)) if !producers.accepts(envelope.publisher.as_str()) => Err(
+                CoreError::Restricted(format!("{recipient} does not accept this producer")),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// Records or removes the producer limit of one observed endpoint.
+    ///
+    /// An unlimited observation of the same epoch keeps the limit: a hook of the
+    /// same endpoint can be applied after the registration that set it.
+    pub(crate) fn observe_producers(&mut self, attestation: &crate::dispatch::Attestation) {
+        let recipient = attestation.address().to_canonical_string();
+        let epoch = attestation.endpoint_epoch();
+        match attestation.producers() {
+            Some(producers) => {
+                if self.restricted.len() >= MAX_RESTRICTED
+                    && !self.restricted.contains_key(&recipient)
+                    && let Some(oldest) = self
+                        .restricted
+                        .iter()
+                        .min_by_key(|(_, (epoch, _))| *epoch)
+                        .map(|(recipient, _)| recipient.clone())
+                {
+                    self.restricted.remove(&oldest);
+                }
+                self.restricted
+                    .insert(recipient, (epoch, producers.clone()));
+            }
+            None => {
+                self.restricted
+                    .retain(|known, (old, _)| *known != recipient || *old >= epoch);
+            }
+        }
+    }
 }
 
 impl Default for Admission {
@@ -500,6 +547,7 @@ impl Default for Admission {
         Self {
             ingress_active: true,
             frozen_recipients: HashSet::new(),
+            restricted: HashMap::new(),
         }
     }
 }
@@ -762,6 +810,8 @@ impl Storage {
     ///   [`CoreError::Unsupported`] before acceptance; an admitted auto event
     ///   has its effective path selected and gated at dispatch, where an
     ///   unloaded effective path is a visible hold with no native effect;
+    /// - a recipient whose live registration accepts only other producers:
+    ///   [`CoreError::Restricted`] before acceptance;
     /// - an event that could never be rendered (forbidden controls, escaped
     ///   size over the manifest bound) is refused before acceptance;
     /// - a locally frozen recipient or fenced coordinated ingress refuses
@@ -941,6 +991,7 @@ pub(crate) fn publish_in(
     }
 
     admission.check_recipient(&envelope.recipient)?;
+    admission.check_producer(envelope)?;
     if let Some(tag) = source_tag(tx, envelope.publisher.as_str())? {
         framing::check_renderable_with_tag(envelope, &tag)?;
     } else {
