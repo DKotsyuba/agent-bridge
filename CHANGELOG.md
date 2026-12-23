@@ -4,6 +4,23 @@ All notable changes to Agent Bridge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions describe the
 source, and the crates are not published to crates.io.
 
+## [Unreleased]
+
+### Added
+
+- Pull producers accept `repeats`: whether text that was not delivered is offered
+  again at a later event. It defaults to yes at `UserPromptSubmit` and no at
+  `PostToolUse`. An earlier daemon refuses a Pull file with this key.
+
+### Fixed
+
+- Pull items can no longer hold a queued message back for good in Claude Code and
+  Codex. After three deliver plans, the next hook whose producers all repeat their
+  text gives a waiting message the whole reply and starts no producer, so their
+  cookies stay as they were. This also delivers a message above 10,000 bytes. A
+  `PostToolUse` producer takes part only with `repeats = true`. No wire or schema
+  changed. See [Push turn](docs/configuration.md#push-turn).
+
 ## [0.12.1] - 2026-12-22
 
 ### Fixed

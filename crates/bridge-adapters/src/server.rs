@@ -230,6 +230,17 @@ pub enum HookSelection {
     Idle,
 }
 
+impl HookSelection {
+    /// The selected frames in delivery order; none when idle.
+    fn into_frames(self) -> Vec<(DeliveryRef, AttemptRecord)> {
+        match self {
+            Self::Attempt { delivery, record } => vec![(delivery, *record)],
+            Self::Frames(frames) => frames,
+            Self::Idle => Vec::new(),
+        }
+    }
+}
+
 /// Narrow delivery boundary used by local adapters and the system coordinator.
 ///
 /// Implementations must preserve source ownership and never hold storage or
@@ -1467,6 +1478,10 @@ fn serve_hook(
 /// rendered before these last checks, and its write is counted: frames of a
 /// write that failed before the peer took any byte stay queued the same way,
 /// while a failure after any byte left keeps an unknown outcome.
+///
+/// Frames that Push took on its own turn arrive already reserved and follow the
+/// same rules. A drain that had the whole reply restarts the count to that turn
+/// unless its frames stay queued.
 fn reply_hook(
     state: &ChannelState,
     peer: os::PeerIdentity,
@@ -1476,8 +1491,13 @@ fn reply_hook(
     reader: &mut BufReader<UnixStream>,
     writer: &mut impl Write,
 ) {
+    let mut first = None;
     let (pulled, shadow, shadow_completion) = match step {
         pull::Step::Plain => (None, None, None),
+        pull::Step::PushFirst(frames) => {
+            first = Some(frames);
+            (None, None, None)
+        }
         pull::Step::Pulled(pulled) => (Some(pulled), None, None),
         pull::Step::Shadow(window, completion) => (None, Some(window), completion),
         pull::Step::Held | pull::Step::Abandoned => {
@@ -1487,9 +1507,13 @@ fn reply_hook(
         }
     };
     let pull_text = pulled.as_ref().map_or("", pull::Pulled::text);
-    let mut frames = match &admission.drain {
-        None => Vec::new(),
-        Some(attestation) => {
+    let push_first = first.is_some();
+    // Whether Push had the whole reply to itself in a drain that worked.
+    let mut whole_reply = push_first;
+    let mut frames = match (first, &admission.drain) {
+        (Some(frames), _) => frames,
+        (None, None) => Vec::new(),
+        (None, Some(attestation)) => {
             if !pull::system_drain_allowed(state, admission, attestation.endpoint_epoch()) {
                 let _ = write_response(writer, &ChannelResponse::Ok);
                 return;
@@ -1525,7 +1549,9 @@ fn reply_hook(
                 log_event("info", "drain_deferred", &[("code", "reply_window")]);
                 Ok(HookSelection::Idle)
             } else {
-                match pulled.as_ref().map_or(0, pull::Pulled::reserved_wire_bytes) {
+                let reserved = pulled.as_ref().map_or(0, pull::Pulled::reserved_wire_bytes);
+                whole_reply = reserved == 0;
+                match reserved {
                     0 => state
                         .delivery
                         .drain_hook(attestation, now, &state.timing, tool_boundary),
@@ -1539,10 +1565,9 @@ fn reply_hook(
                 }
             };
             match drained {
-                Ok(HookSelection::Attempt { delivery, record }) => vec![(delivery, *record)],
-                Ok(HookSelection::Frames(frames)) => frames,
-                Ok(HookSelection::Idle) => Vec::new(),
+                Ok(selection) => selection.into_frames(),
                 Err(_) => {
+                    whole_reply = false;
                     log_event("warn", "drain_refused", &[]);
                     Vec::new()
                 }
@@ -1553,6 +1578,10 @@ fn reply_hook(
     if frames.iter().any(|(_, record)| record.deadline_ms <= now) {
         let evidence = "hook frame deadline elapsed before reply";
         defer_unsent(state, frames.drain(..), evidence, now);
+        whole_reply = false;
+    }
+    if whole_reply && frames.is_empty() {
+        pull::push_served(state, admission, false);
     }
     if frames.is_empty() && pull_text.is_empty() {
         let _ = write_response(writer, &ChannelResponse::Ok);
@@ -1642,6 +1671,9 @@ fn reply_hook(
         }
         Err(_) => None,
     };
+    if whole_reply {
+        pull::push_served(state, admission, push_first);
+    }
     let outcome = match confirmation {
         Some(ChannelRequest::Flushed { digest: echoed }) if echoed == digest => {
             let mut evidence = format!(

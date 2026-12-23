@@ -8907,6 +8907,81 @@ fn a_restarted_daemon_delivers_again_after_a_compaction_it_missed() {
     );
 }
 
+/// A producer that answers every tool result, run by the real `bridge-hook`,
+/// holds a message above the reply limit back for three calls. The fourth call
+/// runs no producer and gets the message alone; the fifth runs it again with
+/// the cookie of the third.
+#[test]
+fn a_real_hook_gets_a_long_message_between_the_items_of_every_tool_call() {
+    let scripts = TempDir::new("pt-bin");
+    let [producer, log] = RestartLab::producer(&scripts.0, "lint finding", "seen");
+    // This producer has something new at every call.
+    let script = std::fs::read_to_string(&producer).unwrap();
+    std::fs::write(&producer, script.replace("same_context", "never")).unwrap();
+    let shell = std::fs::canonicalize("/bin/sh").unwrap();
+    let config = pull_peer_config(&shell.to_string_lossy())
+        .replace(r#""memory"]"#, &format!("{producer:?}]"))
+        .replace(r#""UserPromptSubmit"]"#, r#""PostToolUse"]"#)
+        .replace("UserPromptSubmit = 4000", "PostToolUse = 4000")
+        .replace(
+            "max_bytes = 4096",
+            "max_bytes = 4096\nrepeats = true\ntools.claude-code = [\"*\"]",
+        );
+    let mut lab = Lab::new("pull-turn");
+    start_pull_channel(&mut lab, Some(&config));
+    let [home, state] = ["home", "state"].map(|name| lab.dir.0.join(name));
+    let hook_pull = write_pull_hook_wrapper(&lab.dir.0, &home, &state, &[]);
+    let mut harness = Harnessed::start(Harness::CLAUDE_CODE, &lab.claude_store);
+    let session = "ses-turn";
+    let long = "long message ".repeat(1_000);
+    let channel = lab.socket.clone();
+    let opened = run_pull_hook(
+        &mut harness,
+        &hook_pull,
+        &channel,
+        Harness::CLAUDE_CODE,
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": session}),
+    );
+    assert_eq!(opened["stdout"], "", "{opened}");
+    let address = lab.claude_address(session);
+    lab.publish("evt-long", &address, Mode::Inject, &long);
+    let contexts: Vec<String> = (0..5)
+        .map(|call| {
+            let reply = run_pull_hook(
+                &mut harness,
+                &hook_pull,
+                &channel,
+                Harness::CLAUDE_CODE,
+                json!({
+                    "hook_event_name": "PostToolUse",
+                    "session_id": session,
+                    "tool_name": "Edit",
+                    "tool_use_id": format!("call-{call}"),
+                }),
+            );
+            let stdout: serde_json::Value =
+                serde_json::from_str(reply["stdout"].as_str().unwrap()).unwrap();
+            let context = &stdout["hookSpecificOutput"]["additionalContext"];
+            context
+                .as_str()
+                .unwrap_or_else(|| panic!("{reply}"))
+                .to_owned()
+        })
+        .collect();
+    for (call, context) in contexts.iter().enumerate() {
+        assert_eq!(context.contains("lint finding"), call != 3, "call {call}");
+        assert_eq!(context.contains(long.trim_end()), call == 3, "call {call}");
+    }
+    let requests = producer_requests(&log);
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3]["last_delivered"]["cookie"], "seen");
+    assert_eq!(requests[3]["last_delivered"]["same_context"], true);
+    let submitted = |attempt: AttemptRecord| attempt.state == AttemptState::HookSubmitted;
+    assert!(eventually(10_000, || lab
+        .attempt("evt-long")
+        .is_some_and(submitted)));
+}
+
 /// Starts one raw peer exchange in the background and returns the thread that
 /// yields its recorded result.
 fn raw_exchange(

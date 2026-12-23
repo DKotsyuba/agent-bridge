@@ -2313,7 +2313,8 @@ impl Storage {
     /// assembled outside custody, at four wire bytes per byte of text. An event
     /// that does not fit beside that context stays queued and is logged as
     /// `push_deferred`; one too large for any reply of its harness goes out only
-    /// in a reply of its own. Nothing bounds how many replies can defer it.
+    /// in a reply of its own. The caller bounds how many replies can defer it, by
+    /// draining without such context from time to time.
     fn drain_hook_frames_in(
         mut tx: Transaction<'_>,
         attestation: &Attestation,
