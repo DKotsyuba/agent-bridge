@@ -106,7 +106,7 @@
  * fails `t1_hooks_observed` and is kept in `t1_hook_failures`, and every
  * daemon warning is ordered in `daemon_warnings`.
  *
- * Usage: `cargo +1.98.1 build --offline -p bridge-adapters --bins`, then
+ * Usage: `cargo +1.101.0 build --offline -p bridge-adapters --bins`, then
  * `BRIDGE_Q4_PAID=1 node qualification/codex-lifecycle-probe.cjs` (env:
  * `BRIDGE_BIN_DIR`, `CODEX_EXE`, default `codex` on PATH). Writes
  * `checks.json` in a fresh private directory; exits 0 only when every

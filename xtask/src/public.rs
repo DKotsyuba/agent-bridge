@@ -467,7 +467,7 @@ mod tests {
     /// The smallest tree that satisfies every rule, as `(path, content)`.
     fn good() -> Vec<(String, String)> {
         let ci = format!(
-            "os: [macos-15, ubuntu-24.04]\nruns-on: ${{{{ matrix.os }}}}\n- uses: actions/checkout@{SHA} # v4\n- run: cargo +1.98.1 xtask check-public\n"
+            "os: [macos-15, ubuntu-24.04]\nruns-on: ${{{{ matrix.os }}}}\n- uses: actions/checkout@{SHA} # v4\n- run: cargo +1.101.0 xtask check-public\n"
         );
         [
             ("README.md", "# Bridge\n[g](docs/guide.md#start) [c](CONTRIBUTING.md) [s](SECURITY.md) [l](CHANGELOG.md) [a](agent.md) [b](AGENTS.md)\n"),
@@ -479,7 +479,7 @@ mod tests {
             ("AGENTS.md", "# Agents\n"),
             ("LICENSE", "MIT License\n"),
             ("Cargo.toml", "[workspace.package]\nversion = \"0.2.0\"\n"),
-            ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.98.1\"\n"),
+            ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.101.0\"\n"),
             (".github/workflows/ci.yml", ci.as_str()),
         ]
         .map(|(path, text)| (path.to_string(), text.to_string()))
@@ -592,7 +592,7 @@ mod tests {
             replace(
                 files,
                 ci,
-                "runs-on: macos-15\n- uses: actions/checkout@v4\n- run: cargo +1.98.1 xtask check-public\n",
+                "runs-on: macos-15\n- uses: actions/checkout@v4\n- run: cargo +1.101.0 xtask check-public\n",
             )
         });
         expect(&found, "action is not pinned");
@@ -601,7 +601,7 @@ mod tests {
                 files,
                 ci,
                 &format!(
-                    "runs-on: macos-15\n- uses: a/b@{SHA}\n- run: node codex-native-probe.cjs; cargo +1.98.1 xtask check-public\n"
+                    "runs-on: macos-15\n- uses: a/b@{SHA}\n- run: node codex-native-probe.cjs; cargo +1.101.0 xtask check-public\n"
                 ),
             )
         });

@@ -50,7 +50,7 @@
  * authentication. No working Claude application, chat or global
  * configuration is touched.
  *
- * Usage: `cargo +1.98.1 build --offline -p bridge-adapters --bins`, then
+ * Usage: `cargo +1.101.0 build --offline -p bridge-adapters --bins`, then
  * `node qualification/claude-lifecycle-probe.cjs` (env: `BRIDGE_BIN_DIR`,
  * `CLAUDE_EXE`, `BRIDGE_Q4_PAID=1`); `--self-test` runs the pure validators
  * without any native process. Writes `checks.json` in a fresh private

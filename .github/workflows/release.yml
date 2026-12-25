@@ -95,8 +95,8 @@ jobs:
       - name: Prepare toolchain and isolated environment
         run: |
           set -euo pipefail
-          rustup toolchain install 1.98.1 --profile minimal
-          cargo +1.98.1 fetch --locked
+          rustup toolchain install 1.101.0 --profile minimal
+          cargo +1.101.0 fetch --locked
           mkdir -p "$RUNNER_TEMP/t"
           for name in TMPDIR TMP TEMP; do echo "$name=$RUNNER_TEMP/t" >> "$GITHUB_ENV"; done
           node="$(command -v node)"
@@ -107,7 +107,7 @@ jobs:
           fi
           echo "BRIDGE_TEST_NODE=$node" >> "$GITHUB_ENV"
       - name: Qualify isolated install and lifecycle
-        run: cargo +1.98.1 xtask qualify --prefix "$RUNNER_TEMP/t/qualification"
+        run: cargo +1.101.0 xtask qualify --prefix "$RUNNER_TEMP/t/qualification"
       - name: Build and verify release bundle
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -117,7 +117,7 @@ jobs:
           test -z "$(git status --porcelain)"
           label="$(git rev-parse --short=12 HEAD)"
           bundle="$RUNNER_TEMP/bundle"
-          cargo +1.98.1 xtask package --label "$label" --out "$bundle" > "$RUNNER_TEMP/package.json"
+          cargo +1.101.0 xtask package --label "$label" --out "$bundle" > "$RUNNER_TEMP/package.json"
           sums="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sums_sha256"])' "$RUNNER_TEMP/package.json")"
           python3 -c 'import json,os,sys; assert json.load(open(sys.argv[1]))["manifest"]["target"] == os.environ["TARGET"]' "$RUNNER_TEMP/package.json"
           target/release/bridge verify "$bundle" --sums-sha256 "$sums"

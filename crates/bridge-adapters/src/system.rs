@@ -746,7 +746,7 @@ impl Coordinator {
     ) -> bool {
         if self
             .jobs
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < limit).then_some(n + 1)
             })
             .is_err()

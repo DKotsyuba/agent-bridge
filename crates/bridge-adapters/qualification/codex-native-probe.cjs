@@ -95,7 +95,7 @@
  * that may exist but cannot be read back or removed is a failure
  * (`queue_cleanup`), never green. The original event is never replayed.
  *
- * Usage: `cargo +1.98.1 build --offline -p bridge-adapters --bins`, then
+ * Usage: `cargo +1.101.0 build --offline -p bridge-adapters --bins`, then
  * `node qualification/codex-native-probe.cjs` (or `--self-test-config`:
  * the synthetic config control, no Codex and no model). Environment:
  * `BRIDGE_BIN_DIR`, `CODEX_EXE` (default: the Desktop-bundled build),

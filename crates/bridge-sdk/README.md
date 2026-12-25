@@ -152,7 +152,7 @@ name, operation, event, kind and payload are runtime inputs, and Bridge and the 
 no producer catalog. It is not a production business outbox. Build it with:
 
 ```sh
-cargo +1.98.1 build -p bridge-sdk --example producer --offline --locked
+cargo +1.101.0 build -p bridge-sdk --example producer --offline --locked
 ```
 
 ## Compatibility and tests

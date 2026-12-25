@@ -33,7 +33,7 @@ producer's direct path and do not substitute for a native owner.
 Build from current source with the pinned toolchain and committed lockfile:
 
 ```sh
-cargo +1.98.1 build --offline --locked --release \
+cargo +1.101.0 build --offline --locked --release \
   -p bridge-core -p bridge-adapters -p bridge-interfaces \
   --bin bridge --bin bridge-hook --bin bridge-native-daemon \
   --bin bridge-root-mcp --bin bridge-root-relay --bin bridge-daemon

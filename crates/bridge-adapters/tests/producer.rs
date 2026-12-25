@@ -528,7 +528,7 @@ impl Custody for CommitGate {
         use std::sync::atomic::Ordering;
         let gated = self
             .countdown
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
                 (value > 0).then(|| value - 1)
             })
             .is_ok_and(|value| value == 1);

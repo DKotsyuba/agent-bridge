@@ -21,12 +21,12 @@ exact running session and tells you honestly whether it arrived.
 Requires macOS Apple silicon (supported release target) or Linux x86_64/ARM64
 ([development candidate](docs/linux-native-owner.md); native wake is route-specific;
 Windows unsupported), a C compiler, Bash with `sha256sum` or `shasum`, and
-[rustup](https://rustup.rs) (Rust 1.98.1). Current `main` source differs from published
+[rustup](https://rustup.rs) (Rust 1.101.0). Current `main` source differs from published
 `v0.13.0` release archives; crates are not on crates.io.
 
 ```sh
-cargo +1.98.1 fetch --locked
-cargo +1.98.1 xtask package
+cargo +1.101.0 fetch --locked
+cargo +1.101.0 xtask package
 ```
 
 A successful run builds the release binaries offline, writes a verified local bundle under

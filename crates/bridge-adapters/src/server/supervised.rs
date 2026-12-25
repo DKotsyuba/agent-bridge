@@ -35,7 +35,7 @@ struct Place<'a>(&'a AtomicUsize);
 impl<'a> Place<'a> {
     /// Takes a place, or `None` when all are held.
     fn take(held: &'a AtomicUsize) -> Option<Self> {
-        held.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+        held.try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
             (count < MAX_SESSIONS).then_some(count + 1)
         })
         .ok()

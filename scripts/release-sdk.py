@@ -98,7 +98,7 @@ def main():
             (target / "Cargo.toml").write_text(manifest(member, workspace))
             shutil.copyfile(ROOT / "LICENSE", target / "LICENSE")
             shutil.copyfile(ROOT / "Cargo.lock", target / "Cargo.lock")
-            command = ["cargo", "+1.98.1"]
+            command = ["cargo", "+1.101.0"]
             subprocess.run(command + ["metadata", "--offline", "--format-version", "1", "--manifest-path", str(target / "Cargo.toml")], env=environment, stdout=subprocess.DEVNULL, check=True)
             if not external_identities(target / "Cargo.lock") <= identities:
                 raise ValueError("Standalone SDK changed external dependency identities")
@@ -110,8 +110,8 @@ def main():
             "# Agent Bridge SDK source\n\n"
             "Both crates have standalone manifests and locked dependency identities.\n"
             "They are not published to crates.io. Test with:\n\n```sh\n"
-            "cargo +1.98.1 test --offline --locked --manifest-path bridge-protocol/Cargo.toml\n"
-            "cargo +1.98.1 test --offline --locked --manifest-path bridge-sdk/Cargo.toml\n```\n"
+            "cargo +1.101.0 test --offline --locked --manifest-path bridge-protocol/Cargo.toml\n"
+            "cargo +1.101.0 test --offline --locked --manifest-path bridge-sdk/Cargo.toml\n```\n"
         )
         output.parent.mkdir(parents=True, exist_ok=True)
         with tarfile.open(output, "x:gz") as archive:

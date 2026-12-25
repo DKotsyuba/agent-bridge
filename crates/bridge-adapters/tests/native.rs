@@ -1413,7 +1413,7 @@ impl Custody for FlakyCustody {
     fn run(&self, action: &mut dyn FnMut(&mut Storage)) -> bool {
         if self
             .failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok()

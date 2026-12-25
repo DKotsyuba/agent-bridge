@@ -43,7 +43,7 @@
  * Case map retained in `checks.case_map`, each entry `qualified`,
  * `pending_model` or `unsupported_in_scope` — nothing is erased or waived.
  *
- * Usage: `cargo +1.98.1 build --offline -p bridge-adapters --bins`, then
+ * Usage: `cargo +1.101.0 build --offline -p bridge-adapters --bins`, then
  * `BRIDGE_Q4_ROLLOUT=<probe-owned rollout> BRIDGE_Q4_THREAD=<thread id> \
  *    node qualification/frontend-lifecycle-probe.cjs`
  * (`CODEX_EXE` optional, default: `codex` resolved on PATH). `--self-test`

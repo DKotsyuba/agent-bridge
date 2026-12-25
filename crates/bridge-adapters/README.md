@@ -399,8 +399,8 @@ reference](../../docs/configuration.md#native-owner-route).
 ## Tests
 
 ```sh
-TMPDIR=<short owned dir> cargo +1.98.1 test --offline -p bridge-adapters
-BRIDGE_QUALIFY_CODEX_EXE=<codex> cargo +1.98.1 test --offline -p bridge-adapters --test qualify_codex -- --ignored
+TMPDIR=<short owned dir> cargo +1.101.0 test --offline -p bridge-adapters
+BRIDGE_QUALIFY_CODEX_EXE=<codex> cargo +1.101.0 test --offline -p bridge-adapters --test qualify_codex -- --ignored
 ```
 
 `tests/native.rs` runs the real channel, the real `bridge-hook` and core
@@ -419,7 +419,7 @@ The rules below are for the other probes.
 
 Each probe needs explicit operator provisioning, an exact harness build and, for most,
 a paid model. **None runs in `cargo test` or CI.** Build first with
-`cargo +1.98.1 build --offline -p bridge-adapters --bins`, run the `node
+`cargo +1.101.0 build --offline -p bridge-adapters --bins`, run the `node
 qualification/...` commands below from the `crates/bridge-adapters` directory (the
 `cargo` commands work from anywhere in the workspace), and set `TMPDIR` (and, for
 the universal probe, `TMP` and `TEMP`) to one short absolute directory you own: probes
@@ -428,7 +428,7 @@ store, so run it deliberately and keep its logs and session identifiers private.
 
 | Probe | Model | Command | What a pass demonstrates |
 |---|---|---|---|
-| Q1 Codex helper classification | no | `BRIDGE_QUALIFY_CODEX_EXE=<codex> cargo +1.98.1 test --offline -p bridge-adapters --test qualify_codex -- --ignored --nocapture` | Conservative classification only: native errors after the write are never known-unsent, and any acceptance has a native readback. Not a positive queue qualification. |
+| Q1 Codex helper classification | no | `BRIDGE_QUALIFY_CODEX_EXE=<codex> cargo +1.101.0 test --offline -p bridge-adapters --test qualify_codex -- --ignored --nocapture` | Conservative classification only: native errors after the write are never known-unsent, and any acceptance has a native readback. Not a positive queue qualification. |
 | Q2 Claude hooks, caller, inject, `later`, pause | small, low effort, budget-capped | `node qualification/claude-native-probe.cjs` | `checks.json` with no failures: closed native tool inventory and manual permissions; root and child attested from the real tool-use id; the hook-injected marker quoted while a planted project-memory canary is absent; a message of exactly 16384 UTF-8 payload bytes (`message_payload_exact_16384_utf8_bytes`) answered in a distinct unprompted turn with actor-bound evidence; pause applied with the event held and no turn in the paused window; a distinct turn after resume. |
 | Q3 config control | no (fake App Server) | `node qualification/codex-native-probe.cjs --self-test-config` | The probe's own config subtree survives projection, its own hook is trusted and the foreign one disabled, the override warning is detected, and planted fake credentials appear in no retained file or console output, including after an interrupt. |
 | Q3 Codex gate only | no | `CODEX_PROBE_GATE_ONLY=1 node qualification/codex-native-probe.cjs` | Hooks isolated and exact-tool approval effective. Ends with `gate_only_run` by design. |

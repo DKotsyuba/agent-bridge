@@ -21,7 +21,7 @@ or a different configuration is unqualified until its probes are run again.
 |---|---|
 | Source | `main` (Cargo version `0.13.0`, distinct from published `v0.13.0` release archives), producer API v1 (wire contract revision 4, core and native contracts revision 3), storage schema 11 |
 | Platforms | macOS Apple silicon (`aarch64-apple-darwin`, supported release target); Linux x86_64 and ARM64 (source and local-bundle candidates) |
-| Toolchain | Rust 1.98.1 |
+| Toolchain | Rust 1.101.0 |
 
 The historical native observations below were recorded on earlier named builds
 and source revisions (`0.2.0` through `0.5.1` candidates). Native host
@@ -37,7 +37,7 @@ earlier observations do not qualify published `v0.13.0` or `main`.
 | macOS Apple silicon | Supported release target. Source checks and the isolated package lifecycle (`cargo xtask qualify`) run here. |
 | macOS Intel | Not a target and not tested. |
 | Linux ARM64 | Development candidate: offline release build, protected native MCP process/IPC and synthetic owner-boundary checks are exercised. OpenCode 2.2.5 native plugin setup is separate evidence. The legacy Codex helper is unavailable; native-owner and protected live App Server routes require their own platform qualification. Real host attribution, native wake and processing remain unqualified (manual real-host qualification has not passed). See [Linux native-owner integration](linux-native-owner.md). |
-| Linux x86_64 | Development candidate: local source checks, protected native IPC fixtures and 30 isolated package/install/lifecycle checks are exercised on Ubuntu 24.04 with Rust 1.98.1. Install, upgrade, rollback, database preservation and final socket cleanup passed. The managed Codex live App Server observation below additionally qualifies its stated local route. This does not qualify native-owner wake or other Linux harness builds; ARM64 receipts are separate. |
+| Linux x86_64 | Development candidate: local source checks, protected native IPC fixtures and 30 isolated package/install/lifecycle checks are exercised on Ubuntu 24.04 with Rust 1.101.0. Install, upgrade, rollback, database preservation and final socket cleanup passed. The managed Codex live App Server observation below additionally qualifies its stated local route. This does not qualify native-owner wake or other Linux harness builds; ARM64 receipts are separate. |
 | Windows | Not supported. |
 
 ## Source checks (no host, no model)
@@ -169,7 +169,7 @@ To repeat (Linux, unprivileged `bwrap`, native `claude` and `codex` executables,
 about ten minutes), set `TMPDIR` to a short owned directory on disk and run:
 
 ```sh
-cargo +1.98.1 build --offline --locked -p bridge-adapters --bins
+cargo +1.101.0 build --offline --locked -p bridge-adapters --bins
 python3 -I crates/bridge-adapters/qualification/host-context-probe.py \
   --bin-dir target/debug --claude "$(command -v claude)" --codex "$(command -v codex)"
 ```
@@ -324,7 +324,7 @@ that misses its deadline:
 
 ```sh
 BRIDGE_JOINT_LSP_ROOT=/ABS/agent-lsp BRIDGE_TEST_NODE=/ABS/node \
-  cargo +1.98.1 test --offline -p bridge-adapters --test it -- --ignored opencode_joint
+  cargo +1.101.0 test --offline -p bridge-adapters --test it -- --ignored opencode_joint
 ```
 
 ## Pull shadow comparison report

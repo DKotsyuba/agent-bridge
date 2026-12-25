@@ -6,6 +6,12 @@ source, and the crates are not published to crates.io.
 
 ## [Unreleased]
 
+### Changed
+
+- Rust 1.101.0 builds and checks the project. New dependency releases are resolved
+  only after they are a week old. Unused dependencies fail the lint check. Release
+  binaries no longer contain build machine paths.
+
 ## [0.13.0] - 2026-12-23
 
 ### Added

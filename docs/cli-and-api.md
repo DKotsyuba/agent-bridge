@@ -62,7 +62,7 @@ older daemon or a system account, both values are unknown.
 
 ```sh
 # Build and package from a source checkout (recommended)
-cargo +1.98.1 xtask package
+cargo +1.101.0 xtask package
 
 # Or package prebuilt binaries directly
 bridge package --from target/release --out /ABS/dist/bundle \
