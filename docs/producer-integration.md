@@ -258,7 +258,7 @@ generation, access and sandbox rules remain the producer's.
 `crates/bridge-sdk/examples/producer.rs` is a tiny generic MCP stdin/stdout onboarding
 probe whose tool name, operation, event, kind and payload are runtime inputs. It is not
 a production outbox. Build it with
-`cargo +1.98.1 build -p bridge-sdk --example producer --offline --locked`.
+`cargo +1.101.0 build -p bridge-sdk --example producer --offline --locked`.
 
 Pin **both** `bridge-protocol` and `bridge-sdk` versions with exact commits or
 release archive checksums and build the consumer offline against those artifacts

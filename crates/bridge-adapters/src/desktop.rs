@@ -174,6 +174,7 @@ fn deliver(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module, reason = "existing file layout")]
 mod tests {
     //! Real Unix-socket native-host framing and conservative outcome controls.
     use super::*;

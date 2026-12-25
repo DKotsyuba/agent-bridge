@@ -21,9 +21,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install the pinned toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal -c rustfmt -c clippy
+        run: rustup toolchain install 1.101.0 --profile minimal -c rustfmt -c clippy
       - name: Fetch locked dependencies
-        run: cargo +1.98.1 fetch --locked
+        run: cargo +1.101.0 fetch --locked
       - name: Short project temporary directory
         run: |
           mkdir -p "$RUNNER_TEMP/t"
@@ -57,19 +57,19 @@ jobs:
           tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/nextest-bin"
           echo "$RUNNER_TEMP/nextest-bin" >> "$GITHUB_PATH"
       - name: Format
-        run: cargo +1.98.1 fmt --all --check
+        run: cargo +1.101.0 fmt --all --check
       - name: Clippy
-        run: cargo +1.98.1 clippy --offline --workspace --all-targets -- -D warnings
+        run: cargo +1.101.0 clippy --offline --workspace --all-targets -- -D warnings
       - name: Test
         run: |
-          cargo +1.98.1 nextest run --offline --workspace --no-fail-fast
-          cargo +1.98.1 test --offline --workspace --doc --no-fail-fast
+          cargo +1.101.0 nextest run --offline --workspace --no-fail-fast
+          cargo +1.101.0 test --offline --workspace --doc --no-fail-fast
       - name: No test daemon survives
         if: always()
-        run: cargo +1.98.1 xtask check-daemons
+        run: cargo +1.101.0 xtask check-daemons
       - name: Private Rustdoc
-        run: cargo +1.98.1 doc --offline --workspace --no-deps --document-private-items
+        run: cargo +1.101.0 doc --offline --workspace --no-deps --document-private-items
         env:
           RUSTDOCFLAGS: -D warnings
       - name: Public repository checks
-        run: cargo +1.98.1 xtask check-public
+        run: cargo +1.101.0 xtask check-public

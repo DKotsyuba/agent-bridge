@@ -19,18 +19,18 @@ fail closed, never infer evidence, never repeat an uncertain delivery.
 
 ## Build and check
 
-Use the pinned toolchain (`rust-toolchain.toml`, Rust 1.98.1) and fetch
+Use the pinned toolchain (`rust-toolchain.toml`, Rust 1.101.0) and fetch
 dependencies once; later commands run offline against `Cargo.lock`.
 
 ```sh
-cargo +1.98.1 fetch --locked
-cargo +1.98.1 fmt --all --check
-cargo +1.98.1 clippy --offline --workspace --all-targets -- -D warnings
-BRIDGE_TEST_NODE="$(command -v node)" cargo +1.98.1 nextest run --offline --workspace --no-fail-fast \
-  && cargo +1.98.1 test --offline --workspace --doc --no-fail-fast
-RUSTDOCFLAGS="-D warnings" cargo +1.98.1 doc --offline --workspace --no-deps --document-private-items
-cargo +1.98.1 xtask check-public
-cargo +1.98.1 xtask check-daemons
+cargo +1.101.0 fetch --locked
+cargo +1.101.0 fmt --all --check
+cargo +1.101.0 clippy --offline --workspace --all-targets -- -D warnings
+BRIDGE_TEST_NODE="$(command -v node)" cargo +1.101.0 nextest run --offline --workspace --no-fail-fast \
+  && cargo +1.101.0 test --offline --workspace --doc --no-fail-fast
+RUSTDOCFLAGS="-D warnings" cargo +1.101.0 doc --offline --workspace --no-deps --document-private-items
+cargo +1.101.0 xtask check-public
+cargo +1.101.0 xtask check-daemons
 ```
 
 These are the checks CI runs on `macos-15` and `ubuntu-24.04`. Test environment

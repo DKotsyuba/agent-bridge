@@ -30,7 +30,7 @@ a root-owned private home as a globally accessible installation.
 | macOS on Apple silicon (supported release target) or Linux x86_64/ARM64 (source and local-bundle candidate) | accepted local-bundle installation targets; Linux native owner/wake qualification remains untested (Windows is unsupported) |
 | Xcode command line tools on macOS; a C compiler/linker on Linux | native builds, including bundled SQLite |
 | Bash and `sha256sum` or `shasum` | installer and pre-execution SHA-256 verification |
-| [rustup](https://rustup.rs) with Rust 1.98.1 | pinned in `rust-toolchain.toml` |
+| [rustup](https://rustup.rs) with Rust 1.101.0 | pinned in `rust-toolchain.toml` |
 | A short directory you own for `TMPDIR` | Unix socket paths are limited to about 100 bytes |
 | An exact Codex, Claude Code or managed OpenCode build, run as the same user | the native session you want to reach; OpenCode requires a supervisor/owner and lifecycle plugin; see the [qualification matrix](qualification.md) |
 | Node.js (to run the full tests) | the full workspace tests need an absolute `BRIDGE_TEST_NODE` for the deterministic Desktop regressions, and native probes use Node; building, installing and running Bridge or the SDK does not |
@@ -45,10 +45,10 @@ never substitute an unconfining executable. A missing native owner holds deliver
 ## 2. Build and test
 
 ```sh
-rustup toolchain install 1.98.1 --profile minimal -c rustfmt -c clippy
-cargo +1.98.1 fetch --locked                     # the only step that uses the network
+rustup toolchain install 1.101.0 --profile minimal -c rustfmt -c clippy
+cargo +1.101.0 fetch --locked                     # the only step that uses the network
 export TMPDIR="$HOME/.agent-bridge-tmp" TMP="$HOME/.agent-bridge-tmp" TEMP="$HOME/.agent-bridge-tmp" && mkdir -p -m 700 "$TMPDIR"
-BRIDGE_TEST_NODE="$(command -v node)" cargo +1.98.1 nextest run --offline --workspace && cargo +1.98.1 test --offline --workspace --doc --no-fail-fast
+BRIDGE_TEST_NODE="$(command -v node)" cargo +1.101.0 nextest run --offline --workspace && cargo +1.101.0 test --offline --workspace --doc --no-fail-fast
 ```
 
 The tests use isolated synthetic state only (temporary databases, private
@@ -63,19 +63,19 @@ running Bridge or the SDK).
 ### Full workspace checks
 
 ```sh
-cargo +1.98.1 fmt --all --check
-cargo +1.98.1 clippy --offline --workspace --all-targets -- -D warnings
-BRIDGE_TEST_NODE="$(command -v node)" cargo +1.98.1 nextest run --offline --workspace --no-fail-fast
-cargo +1.98.1 test --offline --workspace --doc --no-fail-fast
-RUSTDOCFLAGS="-D warnings" cargo +1.98.1 doc --offline --workspace --no-deps --document-private-items
-cargo +1.98.1 xtask check-public
-cargo +1.98.1 xtask check-daemons   # after the tests: fails if a test daemon survived
+cargo +1.101.0 fmt --all --check
+cargo +1.101.0 clippy --offline --workspace --all-targets -- -D warnings
+BRIDGE_TEST_NODE="$(command -v node)" cargo +1.101.0 nextest run --offline --workspace --no-fail-fast
+cargo +1.101.0 test --offline --workspace --doc --no-fail-fast
+RUSTDOCFLAGS="-D warnings" cargo +1.101.0 doc --offline --workspace --no-deps --document-private-items
+cargo +1.101.0 xtask check-public
+cargo +1.101.0 xtask check-daemons   # after the tests: fails if a test daemon survived
 ```
 
 ## 3. Package and install
 
 ```sh
-cargo +1.98.1 xtask package
+cargo +1.101.0 xtask package
 ```
 
 This builds every binary in release mode (offline, locked) and writes a verified
@@ -107,7 +107,7 @@ To rehearse the whole install/upgrade/rollback cycle in a throwaway prefix witho
 touching your installation, a harness or the network:
 
 ```sh
-cargo +1.98.1 xtask qualify --prefix "$TMPDIR/bridge-qualify"   # the prefix must not exist
+cargo +1.101.0 xtask qualify --prefix "$TMPDIR/bridge-qualify"   # the prefix must not exist
 ```
 
 ## 4. Private state and credentials

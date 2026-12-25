@@ -49,7 +49,7 @@
  * requires actor-bound positive evidence from the
  * daemon's transcript reconciliation (`message_positive_evidence`).
  *
- * Usage: `cargo +1.98.1 build --offline -p bridge-adapters --bins`, then
+ * Usage: `cargo +1.101.0 build --offline -p bridge-adapters --bins`, then
  * `node qualification/claude-native-probe.cjs`. Environment:
  * `BRIDGE_BIN_DIR` (default `<repo>/target/debug`), `CLAUDE_EXE` (default:
  * resolved `claude` on PATH). Writes `checks.json` in a fresh private

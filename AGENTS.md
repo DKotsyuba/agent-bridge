@@ -8,7 +8,7 @@ Full docs map: [docs/index.md](docs/index.md).
 
 - **Source state:** `main` currently carries Cargo version `0.13.0`, storage
   schema 11 (`crates/bridge-core/src/schema.rs`), producer API v1 (wire
-  revision 4, core/native revision 3), and Rust `1.98.1` (`rust-toolchain.toml`).
+  revision 4, core/native revision 3), and Rust `1.101.0` (`rust-toolchain.toml`).
   Published `v0.13.0` release archives differ from `main`; do not imply
   unreleased changes on `main` are in published `0.13.0`.
 - **Platforms:** macOS Apple silicon is the supported release platform; Linux
@@ -46,18 +46,18 @@ task explicitly authorizes changing family metadata.
 
 ## Checks and test rules
 
-Run `cargo +1.98.1 fetch --locked` once, then run all Cargo commands `--offline`
-using Rust `1.98.1`. Before finishing code or doc changes, run every gate below
+Run `cargo +1.101.0 fetch --locked` once, then run all Cargo commands `--offline`
+using Rust `1.101.0`. Before finishing code or doc changes, run every gate below
 (CI runs these on `macos-15` and `ubuntu-24.04` in `.github/workflows/ci.yml`):
 
 ```sh
-cargo +1.98.1 fmt --all --check
-cargo +1.98.1 clippy --offline --workspace --all-targets -- -D warnings
-BRIDGE_TEST_NODE="$(command -v node)" cargo +1.98.1 nextest run --offline --workspace --no-fail-fast
-cargo +1.98.1 test --offline --workspace --doc --no-fail-fast
-RUSTDOCFLAGS="-D warnings" cargo +1.98.1 doc --offline --workspace --no-deps --document-private-items
-cargo +1.98.1 xtask check-public
-cargo +1.98.1 xtask check-daemons
+cargo +1.101.0 fmt --all --check
+cargo +1.101.0 clippy --offline --workspace --all-targets -- -D warnings
+BRIDGE_TEST_NODE="$(command -v node)" cargo +1.101.0 nextest run --offline --workspace --no-fail-fast
+cargo +1.101.0 test --offline --workspace --doc --no-fail-fast
+RUSTDOCFLAGS="-D warnings" cargo +1.101.0 doc --offline --workspace --no-deps --document-private-items
+cargo +1.101.0 xtask check-public
+cargo +1.101.0 xtask check-daemons
 ```
 
 - **Temporary directory:** set `TMPDIR`, `TMP`, and `TEMP` to a short owned

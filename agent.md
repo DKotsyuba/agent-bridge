@@ -44,8 +44,8 @@ subsequent custody and native effects. See
 
 ## Commands
 
-Use Rust `1.98.1` (`rust-toolchain.toml`), fetch once with
-`cargo +1.98.1 fetch --locked`, and run subsequent Cargo commands `--offline`.
+Use Rust `1.101.0` (`rust-toolchain.toml`), fetch once with
+`cargo +1.101.0 fetch --locked`, and run subsequent Cargo commands `--offline`.
 Run the full gate suite listed in [AGENTS.md](AGENTS.md) and
 [CONTRIBUTING.md](CONTRIBUTING.md#build-and-check) (`fmt`, strict `clippy`,
 `cargo nextest run --offline --workspace --no-fail-fast`,
@@ -57,7 +57,7 @@ into one `tests/it/main.rs` binary, filter narrow runs by test name rather than
 `--test <file>`:
 
 ```sh
-cargo +1.98.1 nextest run --offline -p bridge-core -E 'test(dispatch::)'
+cargo +1.101.0 nextest run --offline -p bridge-core -E 'test(dispatch::)'
 ```
 
 Keep `TMPDIR`, `TMP`, and `TEMP` on a short owned disk path (never `/dev/shm`

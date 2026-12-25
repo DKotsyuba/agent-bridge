@@ -1333,7 +1333,7 @@ pub(crate) fn run(
             }) => {
                 if worker
                     .active_handlers
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                         (n < MAX_HANDLERS).then_some(n + 1)
                     })
                     .is_err()
