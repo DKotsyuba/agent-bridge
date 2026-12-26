@@ -2,7 +2,7 @@
 
 Command-line tools, daemon entry points, root MCP tools, diagnostics observer,
 and producer API v1 examples verified against current `main` source (Cargo
-version `0.13.0`, storage schema 11). Published `v0.13.0` release archives differ
+version `0.13.1`, storage schema 11). Published `v0.13.1` release archives differ
 from `main`; verify any prebuilt bundle with `bridge version` and its manifest.
 
 All `bridge` CLI commands print JSON to stdout (except `bridge observe`, which
@@ -24,7 +24,7 @@ Example output (target and `build_label` match the compiled build):
 ```json
 {
   "product": "agent-bridge",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "build_label": "dev",
   "target": "x86_64-linux",
   "core_schema": 11

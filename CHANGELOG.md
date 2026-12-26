@@ -6,11 +6,20 @@ source, and the crates are not published to crates.io.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-26
+
 ### Changed
 
 - Rust 1.101.0 builds and checks the project. New dependency releases are resolved
   only after they are a week old. Unused dependencies fail the lint check. Release
   binaries no longer contain build machine paths.
+
+### Fixed
+
+- A detached backend that verifies callers with `consume_assertion` no longer
+  stops after 1,024 calls until Bridge restarts. A consumed assertion now frees
+  its slot ten minutes after its expiry. Until then an exact retry still returns
+  the original receipt.
 
 ## [0.13.0] - 2026-12-23
 

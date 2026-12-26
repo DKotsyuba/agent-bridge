@@ -1,7 +1,7 @@
 # Agent Bridge documentation
 
-Documentation map for current `main` source (Cargo version `0.13.0`, storage
-schema 11, producer API v1, Rust `1.101.0`). Published `v0.13.0` release archives
+Documentation map for current `main` source (Cargo version `0.13.1`, storage
+schema 11, producer API v1, Rust `1.101.0`). Published `v0.13.1` release archives
 differ from `main`; verify the release manifest and changelog of any prebuilt
 archive before assuming unreleased changes on `main` are included.
 

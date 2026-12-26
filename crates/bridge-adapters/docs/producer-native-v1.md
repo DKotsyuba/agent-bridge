@@ -196,7 +196,8 @@ Consumption spends the separate assertion once. Exact same consumer, request
 identity and intention recover only the original result/expiry; they never admit
 a second job or renew authority. Expired, revoked, wrong-audience/invocation and
 new-consumer attempts explicitly refuse. Current/historical consumption outcomes
-are distinguished. Historical receipt recovery is not fresh admission authority.
+are distinguished. The issuer keeps a consumed assertion for ten minutes after its
+expiry and then reuses its slot; a later retry is refused as `needs_new_attestation`. Historical receipt recovery is not fresh admission authority.
 The producer remains responsible for domain idempotency and its local admission.
 
 Bridge restart loses all ephemeral assertions and uncommitted source evidence;
