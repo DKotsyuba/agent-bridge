@@ -6,6 +6,8 @@ source, and the crates are not published to crates.io.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-26
+
 ### Changed
 
 - Rust 1.101.0 builds and checks the project. New dependency releases are resolved
