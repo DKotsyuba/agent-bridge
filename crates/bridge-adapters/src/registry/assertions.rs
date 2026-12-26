@@ -7,6 +7,18 @@ use bridge_protocol::{
     RegistrationReceipt, Secret,
 };
 
+/// How long a consumed assertion stays after its expiry, so that a retried
+/// consumption still recovers its receipt. Afterwards its slot is reused: the
+/// random key is never issued again, so a late retry finds nothing and is refused.
+const CONSUMED_RETENTION_MS: u64 = 10 * 60_000;
+
+/// Whether an assertion still occupies a slot at `now_ms`. An unused one is
+/// worthless at its expiry; a consumed one is kept for [`CONSUMED_RETENTION_MS`] more.
+fn occupies_slot(consumed: bool, expires_at_ms: u64, now_ms: u64) -> bool {
+    let retention = if consumed { CONSUMED_RETENTION_MS } else { 0 };
+    expires_at_ms.saturating_add(retention) > now_ms
+}
+
 /// Cache entry fixed at issuance, including actual caller revocation evidence.
 #[derive(Debug, Clone)]
 pub(super) struct AssertionRecord {
@@ -25,7 +37,7 @@ pub(super) struct AssertionRecord {
 impl Registry {
     /// Reserves bounded assertion capacity before claiming native evidence.
     /// Name/producer must have explicit deployment audience configuration.
-    /// Exhaustion refuses instead of evicting immutable consumed receipts.
+    /// Exhaustion refuses instead of evicting a receipt inside its retention.
     pub(crate) fn reserve_assertion_slot(
         &mut self,
         producer: &str,
@@ -43,10 +55,13 @@ impl Registry {
                 "assertion_audience_mismatch".into(),
             ));
         }
-        // Expired unused random issuer keys can never be reissued; consumed facts
-        // remain immutable until issuer boot ends, under the same hard bound.
-        self.assertions
-            .retain(|_, entry| entry.consumed.is_some() || entry.context.expires_at_ms > now_ms);
+        self.assertions.retain(|_, entry| {
+            occupies_slot(
+                entry.consumed.is_some(),
+                entry.context.expires_at_ms,
+                now_ms,
+            )
+        });
         let owner = (producer.to_string(), request_id.to_string());
         if self.assertion_slots.contains(&owner) {
             return Ok(());
@@ -293,5 +308,20 @@ impl Registry {
             self.verify_digest(&executable.path, &executable.sha256)
                 .is_ok()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumed_assertions_free_their_slot_after_the_retention() {
+        let expiry = 1_000;
+        assert!(occupies_slot(false, expiry, expiry - 1));
+        assert!(!occupies_slot(false, expiry, expiry));
+        let end = expiry + CONSUMED_RETENTION_MS;
+        assert!(occupies_slot(true, expiry, end - 1));
+        assert!(!occupies_slot(true, expiry, end));
     }
 }
