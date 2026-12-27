@@ -8885,7 +8885,7 @@ fn a_restarted_daemon_delivers_again_after_a_compaction_it_missed() {
         compact["stdout"]
             .as_str()
             .unwrap()
-            .contains("could not complete"),
+            .contains("Bridge channel exchange failed"),
         "{compact}"
     );
     lab.restart();

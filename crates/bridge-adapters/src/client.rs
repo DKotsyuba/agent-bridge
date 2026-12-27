@@ -48,10 +48,15 @@ pub const MAX_HOOK_INPUT_BYTES: usize = 64 * 1024;
 /// Local input limit for an opted-in primary Run receipt event, in bytes.
 const MAX_RUN_HOOK_INPUT_BYTES: usize = 1024 * 1024;
 
+/// Local-only Codex results may include large tool responses.
+const MAX_CODEX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Read ceiling before the event is known. The client checks eligibility for
 /// the larger budget after decoding and before contacting the daemon.
 pub fn hook_input_read_limit(harness: Harness, generation: Option<u64>) -> usize {
-    if generation.is_some() && matches!(harness, Harness::CLAUDE_CODE | Harness::CODEX) {
+    if harness == Harness::CODEX && generation.is_none() {
+        MAX_CODEX_RESULT_BYTES
+    } else if generation.is_some() && matches!(harness, Harness::CLAUDE_CODE | Harness::CODEX) {
         MAX_RUN_HOOK_INPUT_BYTES
     } else {
         MAX_HOOK_INPUT_BYTES
@@ -309,7 +314,7 @@ impl ChannelClient {
     ///
     /// A write or flush failure is never confirmed (Bridge records an
     /// unknown outcome). The payload must be a JSON object of at most
-    /// [`MAX_HOOK_INPUT_BYTES`].
+    /// [`MAX_HOOK_INPUT_BYTES`], except for bounded Codex post-tool results.
     pub fn run_hook(&self, harness: Harness, input: &[u8], out: &mut dyn Write) -> HookRun {
         self.hook(harness, input, out, None, None)
     }
@@ -365,24 +370,47 @@ impl ChannelClient {
             return HookRun::Failed("hook payload too large".into());
         }
         let expanded = input.len() > MAX_HOOK_INPUT_BYTES;
-        let mut payload: serde_json::Value = if expanded {
-            match pull::run_bind::strict_hook_object(input, MAX_RUN_HOOK_INPUT_BYTES) {
-                Some(value) if pull::run_bind::is_receipt_event(&value) => value,
-                _ => return HookRun::Failed("hook payload too large".into()),
-            }
-        } else {
-            match serde_json::from_slice(input) {
-                Ok(value @ serde_json::Value::Object(_)) => value,
-                _ => return HookRun::Failed("hook payload is not a JSON object".into()),
-            }
-        };
-        let wire = registry_payload(&payload);
+        let mut payload: serde_json::Value =
+            if expanded && generation.is_none() && harness == Harness::CODEX {
+                let Some(value) = pull::run_bind::strict_hook_object(input, MAX_CODEX_RESULT_BYTES)
+                else {
+                    return HookRun::Failed("invalid expanded hook JSON".into());
+                };
+                if value["hook_event_name"] != "PostToolUse" || value.get("tool_response").is_none()
+                {
+                    return HookRun::Failed("hook payload too large".into());
+                }
+                value
+            } else if expanded {
+                match pull::run_bind::strict_hook_object(input, MAX_RUN_HOOK_INPUT_BYTES) {
+                    Some(value) if pull::run_bind::is_receipt_event(&value) => value,
+                    _ => return HookRun::Failed("hook payload too large".into()),
+                }
+            } else {
+                match serde_json::from_slice(input) {
+                    Ok(value @ serde_json::Value::Object(_)) => value,
+                    _ => return HookRun::Failed("hook payload is not a JSON object".into()),
+                }
+            };
+        let mut wire = registry_payload(&payload);
+        if harness == Harness::CODEX {
+            select_child_transcript(&payload, &mut wire);
+        }
         let offer = pull_generation(harness, generation);
         let exchanged = match offer {
-            None => self.exchange(&ChannelRequest::Hook {
-                harness,
-                payload: wire,
-            }),
+            None => {
+                let request = ChannelRequest::Hook {
+                    harness,
+                    payload: wire,
+                };
+                if expanded
+                    && serde_json::to_vec(&request)
+                        .map_or(true, |line| line.len() >= MAX_HOOK_INPUT_BYTES)
+                {
+                    return HookRun::Failed("hook admission frame too large".into());
+                }
+                self.exchange(&request)
+            }
             Some(generation) => {
                 if !expanded {
                     pull::run_bind::discard_ambiguous_receipt(input, &mut payload);
@@ -467,6 +495,21 @@ fn is_applied(input: &mut dyn BufRead) -> bool {
         && line == APPLIED.as_bytes()
 }
 
+/// Codex may send the parent rollout in transcript_path. Only project the
+/// child's own rollout into this field. The daemon independently checks store
+/// containment and the session metadata before accepting a wake proof.
+fn select_child_transcript(native: &serde_json::Value, wire: &mut serde_json::Value) {
+    let Some(id) = native["agent_id"].as_str().filter(|id| !id.is_empty()) else {
+        return;
+    };
+    let suffix = format!("-{id}.jsonl");
+    let path = ["agent_transcript_path", "transcript_path"]
+        .into_iter()
+        .filter_map(|key| native[key].as_str())
+        .find(|p| std::path::Path::new(p).is_absolute() && p.ends_with(&suffix));
+    wire["transcript_path"] = path.into();
+}
+
 /// Native hook fields the registry reads, copied to the channel with their
 /// original JSON values and types (a malformed value still fails admission).
 const REGISTRY_FIELDS: [&str; 8] = [
@@ -484,7 +527,7 @@ const REGISTRY_FIELDS: [&str; 8] = [
 /// [`REGISTRY_FIELDS`] entry the native payload has, unchanged, plus
 /// `agent_transcript_path: true` when the native value is present and not
 /// null. That marker is all the daemon reads of the child transcript path (a
-/// non-null child-context marker); the path itself stays local. Prompts, tool
+/// non-null child-context marker). Codex child rollout selection follows separately. Prompts, tool
 /// input and output, `cwd`, `turn_id`, `agent_type` and every other field are
 /// never sent.
 fn registry_payload(payload: &serde_json::Value) -> serde_json::Value {
@@ -695,6 +738,29 @@ mod tests {
         assert_eq!(
             run_codex(&input),
             HookRun::Failed("hook admission frame too large".into())
+        );
+    }
+
+    /// A plain Codex result has a separate local ceiling with strict JSON
+    /// decoding, no change to Pull eligibility and no expansion for other events.
+    #[test]
+    fn codex_result_bounds() {
+        let client = ChannelClient::new("", Duration::from_secs(1));
+        let run = |bytes: &[u8]| client.run_hook(Harness::CODEX, bytes, &mut std::io::sink());
+        let mut data = br#"{"hook_event_name":"PostToolUse","tool_response":"ok"}"#.to_vec();
+        data.resize(MAX_CODEX_RESULT_BYTES, b' ');
+        assert_eq!(
+            run(&data),
+            HookRun::Failed("socket has no directory".into())
+        );
+        data.push(b' ');
+        assert_eq!(run(&data), HookRun::Failed("hook payload too large".into()));
+        let mut duplicate =
+            br#"{"hook_event_name":"PostToolUse","tool_response":1,"tool_response":2}"#.to_vec();
+        duplicate.resize(MAX_HOOK_INPUT_BYTES + 1, b' ');
+        assert_eq!(
+            run(&duplicate),
+            HookRun::Failed("invalid expanded hook JSON".into())
         );
     }
 

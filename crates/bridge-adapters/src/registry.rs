@@ -25,8 +25,8 @@
 //!   prompt/tool events are active, the owner's `Stop` is idle, permission
 //!   and question prompts are awaiting input, `SessionEnd` and a dead
 //!   incarnation are unknown. A new or renewed binding starts unknown and
-//!   leaves it only on such a positive owner event (a first `SubagentStop`,
-//!   a child's event or an unrelated notification never makes it idle).
+//!   leaves it only on such a positive owner event (a shared-address child stop
+//!   or an unrelated notification never makes it idle).
 //!   Unknown is never inactive.
 //! - **Component evidence.** Bridge's own privileged components (relays, owner
 //!   relays, backend audiences) are qualified by the real SHA-256 of their exact
@@ -3043,6 +3043,7 @@ impl Registry {
                 if binding.pending {
                     continue;
                 }
+                discard_foreign_rollout(&mut binding);
                 let state = binding.incarnation_state();
                 #[cfg(target_os = "linux")]
                 let legacy = binding.birth.is_none() && binding.physical_peer().is_none();
@@ -4059,7 +4060,12 @@ impl Registry {
         let retained_path = transcript
             .as_ref()
             .is_none_or(|path| binding.transcript.as_ref() == Some(path));
-        if transcript.is_some() {
+        if harness == Harness::CODEX && role == ActorRole::Child {
+            let suffix = format!("-{}.jsonl", binding.address.native_session_id);
+            binding.transcript = transcript
+                .or_else(|| binding.transcript.take())
+                .filter(|path| path.to_str().is_some_and(|p| p.ends_with(&suffix)));
+        } else if transcript.is_some() {
             binding.transcript = transcript;
         }
         if kind == HookKind::SessionEnd && role == ActorRole::Root {
@@ -4091,7 +4097,7 @@ impl Registry {
         binding.lifecycle = next_lifecycle(binding.lifecycle, kind, role, &matched.policy, payload);
         // ponytail: one bounded transcript read per idle hook under the lock (head line up to 1 MiB, last 64 KiB); stamp from a worker if hook rates ever matter.
         // The proof is re-stamped only by a positive owner idle event, never by an
-        // event that merely leaves an earlier `Inactive` in place (a subagent stop,
+        // event that merely leaves an earlier `Inactive` in place (a shared-address subagent stop,
         // a Claude child's stop, an unrelated notification): those keep the proof
         // stamped at the real idle, and any non-idle lifecycle clears it.
         binding.wake = if harness != Harness::CODEX
@@ -4965,6 +4971,47 @@ fn starts_own_session(
         && payload.source.as_deref() != Some("compact")
 }
 
+/// Old Codex hooks could leave a parent's rollout attached to a child.
+/// Discard contradictory evidence on restore without asserting idle or
+/// clearing a permission hold. Never guess a replacement file.
+fn discard_foreign_rollout(binding: &mut Binding) {
+    if binding.address.harness != Harness::CODEX {
+        return;
+    }
+    let Some(name) = binding
+        .transcript
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+    else {
+        return;
+    };
+    if !name.starts_with("rollout-")
+        || !name.ends_with(".jsonl")
+        || name.ends_with(&format!("-{}.jsonl", binding.address.native_session_id))
+    {
+        return;
+    }
+    binding.transcript = None;
+    binding.desktop_idle_message = false;
+    binding.desktop_idle_transcript = None;
+    binding.wake = None;
+    if matches!(binding.lifecycle, Lifecycle::Active | Lifecycle::Inactive) {
+        binding.lifecycle = Lifecycle::Unknown;
+    }
+}
+
+/// Codex reports a child turn ending on the child address. A root event
+/// or a shared-address child cannot establish idle with SubagentStop.
+fn codex_child_stop(role: ActorRole, policy: &HarnessPolicy, payload: &HookPayload) -> bool {
+    policy.harness == Harness::CODEX
+        && role == ActorRole::Child
+        && payload
+            .agent_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != payload.session_id)
+}
+
 /// Whether one hook event is a *positive* owner idle observation: exactly the
 /// events [`next_lifecycle`] turns into `Inactive` by themselves (the owner's own
 /// session start, the owner's `Stop` and its idle-prompt notification). An event
@@ -4980,6 +5027,7 @@ fn is_positive_idle_event(
             policy.harness != Harness::OPENCODE && starts_own_session(kind, role, policy, payload)
         }
         HookKind::Stop => owns_address(role, policy),
+        HookKind::SubagentStop => codex_child_stop(role, policy, payload),
         HookKind::Notification => {
             owns_address(role, policy)
                 && payload.notification_type.as_deref() == Some("idle_prompt")
@@ -4996,7 +5044,7 @@ fn is_positive_idle_event(
 /// notification and non-`compact` `SessionStart` are idle; the owner's
 /// `SessionEnd`, an OpenCode child's own `SessionEnd` and an OpenCode
 /// `SessionStart` other than `compact` are unknown. Every other event
-/// (`SubagentStop`, a Claude child's `Stop`, `SessionStart`, `SessionEnd` or idle
+/// (unowned `SubagentStop`, a Claude child's `Stop`, `SessionStart`, `SessionEnd` or idle
 /// notification, other notification types, a `compact` restart) keeps `current`,
 /// which for a new or renewed binding is unknown: only the owner's own events may
 /// establish idle.
@@ -5038,6 +5086,7 @@ fn next_lifecycle(
             _ => current,
         },
         HookKind::Stop if owner => Lifecycle::Inactive,
+        HookKind::SubagentStop if codex_child_stop(role, policy, payload) => Lifecycle::Inactive,
         HookKind::Stop | HookKind::SubagentStop => current,
         // An OpenCode child's end is its own address ending (it is retired).
         HookKind::SessionEnd if owner || harness == Harness::OPENCODE => Lifecycle::Unknown,
@@ -5344,6 +5393,15 @@ mod tests {
             role: None,
             supervised: None,
         };
+        let mut legacy = binding.clone();
+        legacy.lifecycle = Lifecycle::Active;
+        legacy.transcript = Some("/tmp/store/sessions/rollout-other.jsonl".into());
+        discard_foreign_rollout(&mut legacy);
+        assert_eq!(legacy.lifecycle, Lifecycle::Unknown);
+        assert!(legacy.transcript.is_none() && !legacy.desktop_idle_message);
+        legacy.transcript = Some("/tmp/store/sessions/rollout-idle.jsonl".into());
+        discard_foreign_rollout(&mut legacy);
+        assert!(legacy.transcript.is_some());
         let candidate = MessageCandidate {
             binding: binding.clone(),
             owner_uid: 0,
@@ -7791,6 +7849,23 @@ mod tests {
             ),
         ] {
             assert_eq!(policy.child_address(), child, "{:?}", policy.harness);
+            let payload: HookPayload = serde_json::from_value(serde_json::json!({
+                "session_id": "root", "agent_id":"child", "hook_event_name":"SubagentStop"
+            }))
+            .unwrap();
+            for role in [ActorRole::Child, ActorRole::Root] {
+                let idle = role == ActorRole::Child && policy.harness == Harness::CODEX;
+                let kind = HookKind::SubagentStop;
+                assert_eq!(is_positive_idle_event(kind, role, &policy, &payload), idle);
+                assert_eq!(
+                    next_lifecycle(Lifecycle::Active, kind, role, &policy, &payload),
+                    if idle {
+                        Lifecycle::Inactive
+                    } else {
+                        Lifecycle::Active
+                    }
+                );
+            }
             assert_eq!(
                 owns_address(ActorRole::Child, &policy),
                 owns,

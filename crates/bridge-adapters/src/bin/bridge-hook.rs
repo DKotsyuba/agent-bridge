@@ -89,8 +89,18 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stderr().lock(), "bridge-hook: refused ({class})");
             stdout.warning(harness, "Bridge refused the hook event");
         }
-        HookRun::Failed(_) => {
-            let message = "could not complete the Bridge hook event";
+        HookRun::Failed(reason) => {
+            // Never print arbitrary parser, channel or OS error strings.
+            let message = match reason.as_str() {
+                "hook payload too large" => "hook payload exceeds the input limit for this event",
+                "hook admission frame too large" => "hook metadata exceeds the channel limit",
+                "invalid expanded hook JSON" => "invalid or duplicate fields in large hook JSON",
+                "hook payload is not a JSON object" => "hook input is not a JSON object",
+                "reply digest mismatch; nothing printed" => "Bridge reply digest mismatch",
+                "tool_input is not an object" => "tool input is not an object",
+                "unexpected channel response" => "unexpected Bridge channel response",
+                _ => "Bridge channel exchange failed",
+            };
             hook_notice(message);
             stdout.warning(harness, message);
         }

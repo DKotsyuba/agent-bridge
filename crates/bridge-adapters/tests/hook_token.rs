@@ -19,7 +19,7 @@ fn hook_failure_reports_without_blocking_or_writing_stdout() {
     assert_eq!(reply["stdout"], "");
     assert_eq!(
         reply["stderr"],
-        "bridge-hook: could not complete the Bridge hook event — the host can continue.\n"
+        "bridge-hook: Bridge channel exchange failed — the host can continue.\n"
     );
     harness.stop();
 }
@@ -38,13 +38,13 @@ fn hook_failure_reports_a_native_warning() {
         assert_eq!(reply["status"], 0);
         assert_eq!(
             reply["stderr"],
-            "bridge-hook: could not complete the Bridge hook event — the host can continue.\n"
+            "bridge-hook: Bridge channel exchange failed — the host can continue.\n"
         );
         let output: Value = serde_json::from_str(reply["stdout"].as_str().unwrap()).unwrap();
         assert_eq!(
             output,
             json!({
-                "systemMessage": "bridge-hook: could not complete the Bridge hook event — the host can continue."
+                "systemMessage": "bridge-hook: Bridge channel exchange failed — the host can continue."
             })
         );
         harness.stop();
@@ -341,7 +341,6 @@ fn bridge_hook_initial_frames_carry_only_registry_payload() {
         "message": "RAW_TOOL_INPUT_SENTINEL",
         "nested": {"note": "NESTED_INPUT_SENTINEL"}
     }));
-    let expected = rich_registry_payload();
     let busy =
         r#"{"result":"refused","class":"unavailable","detail":"capacity_exhausted"}"#.to_owned();
     let ok = r#"{"result":"ok"}"#.to_owned();
@@ -357,6 +356,11 @@ fn bridge_hook_initial_frames_carry_only_registry_payload() {
             false,
         ),
     ] {
+        let mut expected = rich_registry_payload();
+        if harness == "codex" {
+            // The synthetic child has no matching rollout. Never use the parent.
+            expected["transcript_path"] = Value::Null;
+        }
         let replies = if busy_retry {
             vec![busy.clone(), ok.clone()]
         } else {
@@ -484,7 +488,6 @@ fn bridge_hook_token_reply_roundtrips_original_local_input() {
         "nested": {"keep": true, "items": [1, "two", "NESTED_INPUT_SENTINEL"]}
     });
     let input = rich_hook_input(local_input.clone());
-    let expected = rich_registry_payload();
     let token = "a".repeat(64);
     let reply = json!({"result": "call_token", "token": token}).to_string();
 
@@ -492,6 +495,11 @@ fn bridge_hook_token_reply_roundtrips_original_local_input() {
         ("claude-code", &[][..], false),
         ("codex", &["--pull-gen", "7"][..], true),
     ] {
+        let mut expected = rich_registry_payload();
+        if harness == "codex" {
+            // The synthetic child has no matching rollout. Never use the parent.
+            expected["transcript_path"] = Value::Null;
+        }
         let (output, frames) = scripted_hook(harness, extra, &input, vec![reply.clone()]);
         assert_eq!(
             output.status.code(),
@@ -741,4 +749,26 @@ fn bridge_hook_preserves_plain_64_kib_input_bound() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stdout.contains("systemMessage"), "{stdout:?}");
     assert!(stderr.contains("bridge-hook:"), "{stderr:?}");
+}
+
+/// Large local results are discarded and the child gets only its own rollout.
+#[test]
+fn codex_large_result_and_child_path() {
+    let mut value = json!({"hook_event_name":"PostToolUse","session_id":"root","agent_id":"child",
+        "transcript_path":"/sessions/rollout-root.jsonl","tool_response":"x".repeat(350_156)});
+    for path in [Value::Null, json!("/sessions/rollout-child.jsonl")] {
+        value["agent_transcript_path"] = path.clone();
+        let (output, frames) =
+            scripted_hook("codex", &[], &value, vec![r#"{"result":"ok"}"#.into()]);
+        assert!(output.status.success() && output.stdout.is_empty() && output.stderr.is_empty());
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].len() < 1024);
+        let frame: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(frame["payload"]["transcript_path"], path);
+        assert!(frame["payload"].get("tool_response").is_none());
+    }
+    value["session_id"] = "s".repeat(65536).into();
+    let (output, frames) = unanswered_hook("codex", &[], &value);
+    assert!(frames.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("metadata exceeds"));
 }
