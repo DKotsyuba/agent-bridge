@@ -6,6 +6,17 @@ source, and the crates are not published to crates.io.
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-28
+
+### Fixed
+
+- Codex hooks without Pull accept tool results up to 4 MiB locally. For
+  expanded results, only metadata fitting the 64 KiB frame reaches Bridge.
+  Hook warnings distinguish size, parsing and channel failures.
+- A Codex subagent's stop event marks its own thread idle. Child bindings
+  no longer inherit the parent rollout. On restart, Bridge discards mismatched
+  rollout paths and waits for fresh evidence of activity or idleness.
+
 ## [0.13.1] - 2026-12-26
 
 ### Changed
