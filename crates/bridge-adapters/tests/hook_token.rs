@@ -721,6 +721,62 @@ fn bridge_hook_large_opted_in_codex_tool_result_is_admitted() {
     }
 }
 
+/// A large Codex tool call is admitted with and without Pull, keeping its input
+/// local; a token reply to it is refused without printing the token or input.
+#[test]
+fn bridge_hook_large_codex_tool_input_is_admitted() {
+    const MARKER: &str = "SYNTHETIC_TOOL_INPUT_SENTINEL_84";
+    let token = "f".repeat(64);
+    let offers: [&[&str]; 2] = [&[], &["--pull-gen", "12"]];
+    for (args, bytes) in offers
+        .into_iter()
+        .flat_map(|args| [95, 209, 2048].map(|kib| (args, kib * 1024)))
+    {
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "session-input-large",
+            "tool_use_id": "call-input-large",
+            "tool_name": "mcp__agent-memory__memory_note_update_batch",
+            "tool_input": {"body": format!("{MARKER}{}", "x\n".repeat(bytes / 2))}
+        });
+        let (output, frames) =
+            scripted_hook("codex", args, &payload, vec![r#"{"result":"ok"}"#.into()]);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        assert_eq!(frames.len(), 1);
+        let frame: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(
+            frame["payload"],
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "session-input-large",
+                "tool_use_id": "call-input-large",
+                "tool_name": "mcp__agent-memory__memory_note_update_batch"
+            })
+        );
+        assert!(!frames[0].contains(MARKER));
+
+        let (output, frames) = scripted_hook(
+            "codex",
+            args,
+            &payload,
+            vec![json!({"result": "call_token", "token": token}).to_string()],
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(frames.len(), 1);
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(printed.contains("unexpected Bridge channel response"));
+        for hidden in [token.as_str(), MARKER, "updatedInput"] {
+            assert!(!printed.contains(hidden), "{hidden} printed");
+        }
+    }
+}
+
 /// Ordinary non-opted hooks keep the 64 KiB input bound: an input of exactly
 /// 64 KiB is admitted with a reduced frame, and 64 KiB + 1 byte is refused
 /// before any socket exchange.

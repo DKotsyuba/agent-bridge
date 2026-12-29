@@ -48,15 +48,16 @@ pub const MAX_HOOK_INPUT_BYTES: usize = 64 * 1024;
 /// Local input limit for an opted-in primary Run receipt event, in bytes.
 const MAX_RUN_HOOK_INPUT_BYTES: usize = 1024 * 1024;
 
-/// Local input limit for a Codex `PostToolUse` carrying `tool_response`, with
-/// or without Pull; the result itself never reaches the channel.
-const MAX_CODEX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+/// Local input limit for a Codex `PreToolUse` carrying `tool_input` or
+/// `PostToolUse` carrying `tool_response`, with or without Pull; neither value
+/// ever reaches the channel.
+const MAX_CODEX_TOOL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Read ceiling before the event is known. The client checks eligibility for
 /// the larger budget after decoding and before contacting the daemon.
 pub fn hook_input_read_limit(harness: Harness, generation: Option<u64>) -> usize {
     if harness == Harness::CODEX {
-        MAX_CODEX_RESULT_BYTES
+        MAX_CODEX_TOOL_BYTES
     } else if generation.is_some() && harness == Harness::CLAUDE_CODE {
         MAX_RUN_HOOK_INPUT_BYTES
     } else {
@@ -315,9 +316,12 @@ impl ChannelClient {
     ///
     /// A write or flush failure is never confirmed (Bridge records an
     /// unknown outcome). The payload must be a JSON object of at most
-    /// [`MAX_HOOK_INPUT_BYTES`], except for a Codex `PostToolUse` carrying
-    /// `tool_response`: up to 4 MiB, strict JSON, with the reduced channel frame
-    /// still within [`MAX_HOOK_INPUT_BYTES`].
+    /// [`MAX_HOOK_INPUT_BYTES`], except for a Codex `PreToolUse` carrying
+    /// `tool_input` or `PostToolUse` carrying `tool_response`: up to 4 MiB,
+    /// strict JSON, with the reduced channel frame still within
+    /// [`MAX_HOOK_INPUT_BYTES`]. Such an expanded event never takes a hook
+    /// token: a token reply to it prints nothing and reports
+    /// [`HookRun::Failed`].
     pub fn run_hook(&self, harness: Harness, input: &[u8], out: &mut dyn Write) -> HookRun {
         self.hook(harness, input, out, None, None)
     }
@@ -346,9 +350,9 @@ impl ChannelClient {
     /// ordinary reply is handled, after the hook checked the plan against its
     /// own event (`pull::plan_jobs`); a refused or failed plan prints nothing
     /// and reports [`HookRun::Failed`]. A primary Run `PostToolUse` with a
-    /// nonblank call ID can carry up to 1 MiB of local input, and any other
-    /// Codex `PostToolUse` carrying `tool_response` up to 4 MiB, both keeping
-    /// the ordinary channel budget.
+    /// nonblank call ID can carry up to 1 MiB of local input, and a Codex
+    /// `PreToolUse` carrying `tool_input` or any other `PostToolUse` carrying
+    /// `tool_response` up to 4 MiB, all keeping the ordinary channel budget.
     pub fn run_hook_with_pull(
         &self,
         harness: Harness,
@@ -383,9 +387,12 @@ impl ChannelClient {
             let eligible = if generation.is_some() && pull::run_bind::is_receipt_event(&value) {
                 input.len() <= MAX_RUN_HOOK_INPUT_BYTES
             } else {
-                harness == Harness::CODEX
-                    && value["hook_event_name"] == "PostToolUse"
-                    && value.get("tool_response").is_some()
+                let local = match value["hook_event_name"].as_str() {
+                    Some("PreToolUse") => "tool_input",
+                    Some("PostToolUse") => "tool_response",
+                    _ => return HookRun::Failed("hook payload too large".into()),
+                };
+                harness == Harness::CODEX && value.get(local).is_some()
             };
             if !eligible {
                 return HookRun::Failed("hook payload too large".into());
@@ -747,11 +754,11 @@ mod tests {
         );
     }
 
-    /// A Codex result has a separate local ceiling with strict JSON decoding,
-    /// with or without Pull, and no expansion for other events or harnesses. A
-    /// Run receipt event under Pull keeps its 1 MiB limit.
+    /// A Codex tool input or result has a separate local ceiling with strict
+    /// JSON decoding, with or without Pull, and no expansion for other events
+    /// or harnesses. A Run receipt event under Pull keeps its 1 MiB limit.
     #[test]
-    fn codex_result_bounds() {
+    fn codex_tool_bounds() {
         let client = ChannelClient::new("", Duration::from_secs(1));
         let run = |harness, generation, input: &[u8]| {
             client.hook(harness, input, &mut std::io::sink(), generation, None)
@@ -765,25 +772,35 @@ mod tests {
         };
         let result = r#"{"hook_event_name":"PostToolUse","tool_name":"exec","tool_response":"ok"}"#;
         let receipt = r#"{"hook_event_name":"PostToolUse","tool_name":"mcp__agent_run__start","tool_use_id":"call-1","tool_response":"ok"}"#;
+        let call = r#"{"hook_event_name":"PreToolUse","tool_name":"exec","tool_input":{}}"#;
         for generation in [None, Some(12)] {
             let codex = |data: &[u8]| run(Harness::CODEX, generation, data);
-            let mut data = padded(result, MAX_CODEX_RESULT_BYTES);
+            let mut data = padded(result, MAX_CODEX_TOOL_BYTES);
+            assert_eq!(codex(&data), reached_admission);
+            data.push(b' ');
+            assert_eq!(codex(&data), too_large);
+            let mut data = padded(call, MAX_CODEX_TOOL_BYTES);
             assert_eq!(codex(&data), reached_admission);
             data.push(b' ');
             assert_eq!(codex(&data), too_large);
             for harness in [Harness::CLAUDE_CODE, Harness::OPENCODE] {
-                let data = padded(result, MAX_HOOK_INPUT_BYTES + 1);
-                assert_eq!(run(harness, generation, &data), too_large);
+                for event in [result, call] {
+                    let data = padded(event, MAX_HOOK_INPUT_BYTES + 1);
+                    assert_eq!(run(harness, generation, &data), too_large);
+                }
             }
             for other in [
                 r#"{"hook_event_name":"PreToolUse","tool_response":"ok"}"#,
                 r#"{"hook_event_name":"PostToolUse"}"#,
+                r#"{"hook_event_name":"PostToolUse","tool_input":{}}"#,
+                r#"{"hook_event_name":"UserPromptSubmit","tool_input":{}}"#,
             ] {
                 assert_eq!(codex(&padded(other, MAX_HOOK_INPUT_BYTES + 1)), too_large);
             }
             for bad in [
                 r#"{"hook_event_name":"PostToolUse","tool_response":1,"tool_response":2}"#,
                 r#"{"hook_event_name":"PostToolUse","tool_response":"#,
+                r#"{"hook_event_name":"PreToolUse","tool_input":{"a":1,"a":2}}"#,
             ] {
                 assert_eq!(
                     codex(&padded(bad, MAX_HOOK_INPUT_BYTES + 1)),

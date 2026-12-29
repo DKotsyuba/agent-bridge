@@ -398,17 +398,21 @@ A plan with wrong fields, tool, host, role, child marker, session or call id
 is refused whole, and a hook predating the projection refuses it too, so
 nothing runs and queued push waits.
 
-For Codex, with or without Pull, a duplicate-free `PostToolUse` object
-containing `tool_response` can be up to 4 MiB locally (with Pull, a primary Run
-receipt event keeps the 1 MiB limit below). The result stays local and the
-reduced frame including its newline must fit 64 KiB for expanded inputs.
+For Codex, with or without Pull, a duplicate-free `PreToolUse` object
+containing `tool_input` or `PostToolUse` object containing `tool_response` can
+be up to 4 MiB locally (with Pull, a primary Run receipt event keeps the 1 MiB
+limit below). The input or result stays local and the reduced frame including
+its newline must fit 64 KiB for expanded inputs. An expanded call is never
+rewritten: should the daemon answer it with a hook token (a Bridge root tool of
+a profile accepting `hook_token`), the hook prints no `updatedInput` or token,
+only a warning, and the token stays unused.
 A Codex child uses only a matching rollout from `agent_transcript_path` or
 `transcript_path`. Its own `SubagentStop` marks only that child idle.
 A restored binding with a foreign rollout loses that path and its active
 or idle status until fresh evidence arrives.
 
 For Pull, input limits are layered: ordinary native hook input is capped at 64 KiB.
-Apart from the Codex tool results above, only an opted-in Claude Code or Codex
+Apart from the Codex tool events above, only an opted-in Claude Code or Codex
 hook with a valid `--pull-gen <G>` accepts input over 64 KiB, up to 1 MiB, as a
 strict duplicate-free JSON object for a primary Run receipt event (`PostToolUse`, one
 exact Run start tool, nonblank string `tool_use_id`, absent/null child

@@ -14,6 +14,10 @@ source, and the crates are not published to crates.io.
   `PostToolUse` carrying `tool_response` is accepted up to 4 MiB locally, as
   without Pull; only metadata fitting the 64 KiB frame reaches Bridge. A primary
   Run receipt event keeps its 1 MiB limit.
+- Codex hooks, with or without `--pull-gen`, no longer reject a large tool call.
+  A `PreToolUse` carrying `tool_input` is accepted up to 4 MiB locally; the
+  input never reaches Bridge, and only metadata fitting the 64 KiB frame does.
+  A hook payload over 64 KiB is never rewritten with a hook token.
 
 ## [0.13.2] - 2026-12-28
 
