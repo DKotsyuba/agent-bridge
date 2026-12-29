@@ -6,6 +6,8 @@ source, and the crates are not published to crates.io.
 
 ## [Unreleased]
 
+## [0.13.3] - 2026-12-29
+
 ### Fixed
 
 - Codex hooks with `--pull-gen` no longer reject large tool results. A
