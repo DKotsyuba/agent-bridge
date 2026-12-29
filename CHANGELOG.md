@@ -6,6 +6,13 @@ source, and the crates are not published to crates.io.
 
 ## [Unreleased]
 
+### Fixed
+
+- Codex hooks with `--pull-gen` no longer reject large tool results. A
+  `PostToolUse` carrying `tool_response` is accepted up to 4 MiB locally, as
+  without Pull; only metadata fitting the 64 KiB frame reaches Bridge. A primary
+  Run receipt event keeps its 1 MiB limit.
+
 ## [0.13.2] - 2026-12-28
 
 ### Fixed

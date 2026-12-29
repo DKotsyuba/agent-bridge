@@ -683,6 +683,44 @@ fn bridge_hook_large_opted_in_run_post_tool_use_is_projected_and_bounded() {
     assert!(stderr.contains("bridge-hook:"), "{stderr:?}");
 }
 
+/// A large Codex command result passes an opted-in hook with only its registry
+/// selectors on the wire.
+#[test]
+fn bridge_hook_large_opted_in_codex_tool_result_is_admitted() {
+    const MARKER: &str = "SYNTHETIC_EXEC_RESULT_SENTINEL_83";
+    for bytes in [73 * 1024, 163 * 1024, 2 * 1024 * 1024] {
+        let payload = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-exec-large",
+            "tool_use_id": "call-exec-large",
+            "tool_name": "exec",
+            "tool_input": {"command": MARKER},
+            "tool_response": format!("{MARKER}{}", "x\n".repeat(bytes / 2))
+        });
+        let (output, frames) = scripted_hook(
+            "codex",
+            &["--pull-gen", "12"],
+            &payload,
+            vec![r#"{"result":"ok"}"#.into()],
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        assert_eq!(frames.len(), 1);
+        let frame = frame_with_keys(&frames[0], &["op", "harness", "payload", "pull"]);
+        assert_eq!(frame["pull"], json!({"v": 1, "gen": 12}));
+        assert_eq!(
+            frame["payload"],
+            json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "session-exec-large",
+                "tool_use_id": "call-exec-large",
+                "tool_name": "exec"
+            })
+        );
+    }
+}
+
 /// Ordinary non-opted hooks keep the 64 KiB input bound: an input of exactly
 /// 64 KiB is admitted with a reduced frame, and 64 KiB + 1 byte is refused
 /// before any socket exchange.

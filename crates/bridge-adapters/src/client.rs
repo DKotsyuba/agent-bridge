@@ -48,15 +48,16 @@ pub const MAX_HOOK_INPUT_BYTES: usize = 64 * 1024;
 /// Local input limit for an opted-in primary Run receipt event, in bytes.
 const MAX_RUN_HOOK_INPUT_BYTES: usize = 1024 * 1024;
 
-/// Local-only Codex results may include large tool responses.
+/// Local input limit for a Codex `PostToolUse` carrying `tool_response`, with
+/// or without Pull; the result itself never reaches the channel.
 const MAX_CODEX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Read ceiling before the event is known. The client checks eligibility for
 /// the larger budget after decoding and before contacting the daemon.
 pub fn hook_input_read_limit(harness: Harness, generation: Option<u64>) -> usize {
-    if harness == Harness::CODEX && generation.is_none() {
+    if harness == Harness::CODEX {
         MAX_CODEX_RESULT_BYTES
-    } else if generation.is_some() && matches!(harness, Harness::CLAUDE_CODE | Harness::CODEX) {
+    } else if generation.is_some() && harness == Harness::CLAUDE_CODE {
         MAX_RUN_HOOK_INPUT_BYTES
     } else {
         MAX_HOOK_INPUT_BYTES
@@ -314,7 +315,9 @@ impl ChannelClient {
     ///
     /// A write or flush failure is never confirmed (Bridge records an
     /// unknown outcome). The payload must be a JSON object of at most
-    /// [`MAX_HOOK_INPUT_BYTES`], except for bounded Codex post-tool results.
+    /// [`MAX_HOOK_INPUT_BYTES`], except for a Codex `PostToolUse` carrying
+    /// `tool_response`: up to 4 MiB, strict JSON, with the reduced channel frame
+    /// still within [`MAX_HOOK_INPUT_BYTES`].
     pub fn run_hook(&self, harness: Harness, input: &[u8], out: &mut dyn Write) -> HookRun {
         self.hook(harness, input, out, None, None)
     }
@@ -343,8 +346,9 @@ impl ChannelClient {
     /// ordinary reply is handled, after the hook checked the plan against its
     /// own event (`pull::plan_jobs`); a refused or failed plan prints nothing
     /// and reports [`HookRun::Failed`]. A primary Run `PostToolUse` with a
-    /// nonblank call ID can carry up to 1 MiB of local input while keeping the
-    /// ordinary channel budget.
+    /// nonblank call ID can carry up to 1 MiB of local input, and any other
+    /// Codex `PostToolUse` carrying `tool_response` up to 4 MiB, both keeping
+    /// the ordinary channel budget.
     pub fn run_hook_with_pull(
         &self,
         harness: Harness,
@@ -370,28 +374,29 @@ impl ChannelClient {
             return HookRun::Failed("hook payload too large".into());
         }
         let expanded = input.len() > MAX_HOOK_INPUT_BYTES;
-        let mut payload: serde_json::Value =
-            if expanded && generation.is_none() && harness == Harness::CODEX {
-                let Some(value) = pull::run_bind::strict_hook_object(input, MAX_CODEX_RESULT_BYTES)
-                else {
-                    return HookRun::Failed("invalid expanded hook JSON".into());
-                };
-                if value["hook_event_name"] != "PostToolUse" || value.get("tool_response").is_none()
-                {
-                    return HookRun::Failed("hook payload too large".into());
-                }
-                value
-            } else if expanded {
-                match pull::run_bind::strict_hook_object(input, MAX_RUN_HOOK_INPUT_BYTES) {
-                    Some(value) if pull::run_bind::is_receipt_event(&value) => value,
-                    _ => return HookRun::Failed("hook payload too large".into()),
-                }
-            } else {
-                match serde_json::from_slice(input) {
-                    Ok(value @ serde_json::Value::Object(_)) => value,
-                    _ => return HookRun::Failed("hook payload is not a JSON object".into()),
-                }
+        let mut payload: serde_json::Value = if expanded {
+            let limit = hook_input_read_limit(harness, generation);
+            let Some(value) = pull::run_bind::strict_hook_object(input, limit) else {
+                return HookRun::Failed("invalid expanded hook JSON".into());
             };
+            // An opted-in Run receipt keeps its own, smaller limit.
+            let eligible = if generation.is_some() && pull::run_bind::is_receipt_event(&value) {
+                input.len() <= MAX_RUN_HOOK_INPUT_BYTES
+            } else {
+                harness == Harness::CODEX
+                    && value["hook_event_name"] == "PostToolUse"
+                    && value.get("tool_response").is_some()
+            };
+            if !eligible {
+                return HookRun::Failed("hook payload too large".into());
+            }
+            value
+        } else {
+            match serde_json::from_slice(input) {
+                Ok(value @ serde_json::Value::Object(_)) => value,
+                _ => return HookRun::Failed("hook payload is not a JSON object".into()),
+            }
+        };
         let mut wire = registry_payload(&payload);
         if harness == Harness::CODEX {
             select_child_transcript(&payload, &mut wire);
@@ -690,8 +695,9 @@ mod tests {
     use std::path::PathBuf;
     use std::thread::JoinHandle;
 
-    /// Expanded input reaches admission only for an opted-in primary Run
-    /// event, within both its local limit and its serialized channel budget.
+    /// Without a Codex tool result, expanded input reaches admission only for
+    /// an opted-in primary Run event, within both its local limit and its
+    /// serialized channel budget.
     #[test]
     fn expanded_run_input_keeps_both_limits() {
         let client = ChannelClient::new("", Duration::from_secs(1));
@@ -741,27 +747,53 @@ mod tests {
         );
     }
 
-    /// A plain Codex result has a separate local ceiling with strict JSON
-    /// decoding, no change to Pull eligibility and no expansion for other events.
+    /// A Codex result has a separate local ceiling with strict JSON decoding,
+    /// with or without Pull, and no expansion for other events or harnesses. A
+    /// Run receipt event under Pull keeps its 1 MiB limit.
     #[test]
     fn codex_result_bounds() {
         let client = ChannelClient::new("", Duration::from_secs(1));
-        let run = |bytes: &[u8]| client.run_hook(Harness::CODEX, bytes, &mut std::io::sink());
-        let mut data = br#"{"hook_event_name":"PostToolUse","tool_response":"ok"}"#.to_vec();
-        data.resize(MAX_CODEX_RESULT_BYTES, b' ');
-        assert_eq!(
-            run(&data),
-            HookRun::Failed("socket has no directory".into())
-        );
-        data.push(b' ');
-        assert_eq!(run(&data), HookRun::Failed("hook payload too large".into()));
-        let mut duplicate =
-            br#"{"hook_event_name":"PostToolUse","tool_response":1,"tool_response":2}"#.to_vec();
-        duplicate.resize(MAX_HOOK_INPUT_BYTES + 1, b' ');
-        assert_eq!(
-            run(&duplicate),
-            HookRun::Failed("invalid expanded hook JSON".into())
-        );
+        let run = |harness, generation, input: &[u8]| {
+            client.hook(harness, input, &mut std::io::sink(), generation, None)
+        };
+        let too_large = HookRun::Failed("hook payload too large".into());
+        let reached_admission = HookRun::Failed("socket has no directory".into());
+        let padded = |event: &str, size| {
+            let mut data = event.as_bytes().to_vec();
+            data.resize(size, b' ');
+            data
+        };
+        let result = r#"{"hook_event_name":"PostToolUse","tool_name":"exec","tool_response":"ok"}"#;
+        let receipt = r#"{"hook_event_name":"PostToolUse","tool_name":"mcp__agent_run__start","tool_use_id":"call-1","tool_response":"ok"}"#;
+        for generation in [None, Some(12)] {
+            let codex = |data: &[u8]| run(Harness::CODEX, generation, data);
+            let mut data = padded(result, MAX_CODEX_RESULT_BYTES);
+            assert_eq!(codex(&data), reached_admission);
+            data.push(b' ');
+            assert_eq!(codex(&data), too_large);
+            for harness in [Harness::CLAUDE_CODE, Harness::OPENCODE] {
+                let data = padded(result, MAX_HOOK_INPUT_BYTES + 1);
+                assert_eq!(run(harness, generation, &data), too_large);
+            }
+            for other in [
+                r#"{"hook_event_name":"PreToolUse","tool_response":"ok"}"#,
+                r#"{"hook_event_name":"PostToolUse"}"#,
+            ] {
+                assert_eq!(codex(&padded(other, MAX_HOOK_INPUT_BYTES + 1)), too_large);
+            }
+            for bad in [
+                r#"{"hook_event_name":"PostToolUse","tool_response":1,"tool_response":2}"#,
+                r#"{"hook_event_name":"PostToolUse","tool_response":"#,
+            ] {
+                assert_eq!(
+                    codex(&padded(bad, MAX_HOOK_INPUT_BYTES + 1)),
+                    HookRun::Failed("invalid expanded hook JSON".into())
+                );
+            }
+        }
+        let over = padded(receipt, MAX_RUN_HOOK_INPUT_BYTES + 1);
+        assert_eq!(run(Harness::CODEX, Some(12), &over), too_large);
+        assert_eq!(run(Harness::CODEX, None, &over), reached_admission);
     }
 
     /// A fresh private directory (mode 0700) under `TMPDIR`.
